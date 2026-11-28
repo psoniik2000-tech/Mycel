@@ -528,6 +528,20 @@ impl Node {
             .await?
             .context("no such username")?;
         rec.check()?;
+        let (peer, owner) = (self.account_of(&rec.key), rec.owner());
+        ensure!(
+            peer != self.account() && owner != self.account() && rec.key != self.device_id(),
+            "this is you"
+        );
+        let known = {
+            let st = self.st.lock().unwrap();
+            [owner, peer]
+                .into_iter()
+                .find(|p| st.gid(&Some(*p)).is_ok())
+        };
+        if let Some(partner) = known {
+            return Ok(partner);
+        }
         // A mirror can still point to an older device between directory syncs.
         let mut lookups: n0_future::FuturesUnordered<_> = server
             .split_whitespace()
@@ -548,20 +562,6 @@ impl Node {
             }
         })
         .await;
-        let (peer, owner) = (self.account_of(&rec.key), rec.owner());
-        ensure!(
-            peer != self.account() && owner != self.account() && rec.key != self.device_id(),
-            "this is you"
-        );
-        let known = {
-            let st = self.st.lock().unwrap();
-            [owner, peer]
-                .into_iter()
-                .find(|p| st.gid(&Some(*p)).is_ok())
-        };
-        if let Some(partner) = known {
-            return Ok(partner);
-        }
         self.join(&rec.link).await?;
         Ok(self.account_of(&rec.key))
     }

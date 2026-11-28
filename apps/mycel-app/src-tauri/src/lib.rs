@@ -441,6 +441,8 @@ extern "system" fn Java_org_mycel_app_Push_act<'l>(
 struct Msg {
     id: String,
     author: String,
+    #[serde(rename = "authorName")]
+    author_name: Option<String>,
     mine: bool,
     text: String,
     /// The sticker's id (`<set>/<name>`); `text` is then its emoji.
@@ -478,10 +480,16 @@ struct Ctx<'a> {
     pins: Vec<EventId>,
     reactions: HashMap<EventId, mycel_core::Reactions>,
     by_id: HashMap<EventId, &'a Event>,
+    profiles: &'a HashMap<[u8; 32], mycel_core::Profile>,
 }
 
 impl<'a> Ctx<'a> {
-    fn new(n: &Node, hist: &'a [Event], chat: &str) -> Self {
+    fn new(
+        n: &Node,
+        hist: &'a [Event],
+        chat: &str,
+        profiles: &'a HashMap<[u8; 32], mycel_core::Profile>,
+    ) -> Self {
         let (edits, pins) = edits_and_pins(hist);
         Ctx {
             calls: calls(n, hist, chat),
@@ -489,6 +497,7 @@ impl<'a> Ctx<'a> {
             pins,
             reactions: reactions(hist),
             by_id: hist.iter().map(|e| (e.id, e)).collect(),
+            profiles,
         }
     }
 
@@ -583,6 +592,8 @@ struct SpaceRow {
     name: String,
     /// The password is in the OS keystore: opens without asking.
     remembered: bool,
+    #[serde(rename = "archiveOnly")]
+    archive_only: bool,
 }
 
 #[derive(Serialize)]
@@ -610,6 +621,9 @@ struct Member {
 struct ChatRow {
     /// "" = the space chat, else the partner's short id.
     id: String,
+    name: Option<String>,
+    #[serde(rename = "readOnly")]
+    read_only: bool,
     last: Option<Msg>,
     unread: usize,
     /// No notifications on this device.
@@ -649,13 +663,20 @@ fn chat_of(n: &Node, s: &str) -> R<Chat> {
     if s.is_empty() {
         return Ok(None);
     }
-    // Contacts added by link are not space members (§4.2).
-    let mut all = n
+    // Include history-only chats from a restored backup; they have no current MLS membership.
+    let all = n
         .members()
         .into_iter()
         .chain(n.contacts().unwrap_or_default());
-    let m = all.find(|m| short(m) == s);
-    m.map(Some).ok_or_else(|| "no such member".into())
+    if let Some(m) = all.into_iter().find(|m| short(m) == s) {
+        return Ok(Some(m));
+    }
+    n.dms()
+        .map_err(err)?
+        .into_iter()
+        .find(|m| short(m) == s)
+        .map(Some)
+        .ok_or_else(|| "no such member".into())
 }
 
 /// Display name of a device (notifications).
@@ -676,6 +697,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
         return Some(Msg {
             id: hex(&ev.id),
             author: who(n, &ev.author_device),
+            author_name: cx.profiles.get(&ev.author_device).map(|p| p.0.clone()),
             mine: c.mine,
             text: String::new(),
             sticker: None,
@@ -704,6 +726,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
         return Some(Msg {
             id: hex(&ev.id),
             author: who(n, &ev.author_device),
+            author_name: cx.profiles.get(&ev.author_device).map(|p| p.0.clone()),
             mine: n.account_of(&ev.author_device) == n.account(),
             text,
             sticker: None,
@@ -748,6 +771,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
     Some(Msg {
         id: hex(&ev.id),
         author: who(n, &ev.author_device),
+        author_name: cx.profiles.get(&ev.author_device).map(|p| p.0.clone()),
         mine: n.account_of(&ev.author_device) == n.account(),
         text: cx.text(ev),
         sticker: ev.body.sticker().map(Into::into),
@@ -939,10 +963,14 @@ fn statuses(n: &Node, chat: &Chat) -> Vec<(String, u8)> {
 }
 
 /// A chat's messages as the UI shows them.
-fn chat_msgs(n: &Node, chat: &Chat) -> R<Vec<Msg>> {
+fn chat_msgs(
+    n: &Node,
+    chat: &Chat,
+    profiles: &HashMap<[u8; 32], mycel_core::Profile>,
+) -> R<Vec<Msg>> {
     let st: HashMap<_, _> = statuses(n, chat).into_iter().collect();
     let hist = n.history(chat).map_err(err)?;
-    let cx = Ctx::new(n, &hist, &chat_id(chat));
+    let cx = Ctx::new(n, &hist, &chat_id(chat), profiles);
     Ok(hist
         .iter()
         .filter_map(|e| msg(n, e, &cx))
@@ -961,6 +989,31 @@ fn data_dir(app: &AppHandle) -> R<PathBuf> {
     }
 }
 
+/// Persist the read-only status for history restored before the marker existed.
+fn archive_only(root: &Path, id: &str, node: &Node) -> R<bool> {
+    if spaces::List::load(root)
+        .map_err(|e| e.to_string())?
+        .space(id)
+        .is_some_and(|s| s.archive_only)
+    {
+        return Ok(true);
+    }
+    if node.admin().is_err()
+        && (!node.history(&None).map_err(err)?.is_empty() || !node.dms().map_err(err)?.is_empty())
+    {
+        let mut found = false;
+        spaces::List::edit(root, |list| {
+            if let Some(space) = list.spaces.iter_mut().find(|s| s.id == id) {
+                space.archive_only = true;
+                found = true;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        return Ok(found);
+    }
+    Ok(false)
+}
+
 // Commands that touch the node are async: they run on the tokio runtime, which core needs for spawn.
 #[tauri::command]
 fn status(app: AppHandle, st: State<App>) -> R<Status> {
@@ -968,12 +1021,18 @@ fn status(app: AppHandle, st: State<App>) -> R<Status> {
     let list = spaces::List::load(&root).map_err(|e| e.to_string())?;
     let open = st.0.lock().unwrap();
     let current = open.as_ref().map(|o| o.id.clone());
+    let archive_only = match open.as_ref() {
+        Some(o) => archive_only(&root, &o.id, &o.node)?,
+        None => false,
+    };
     Ok(Status {
         spaces: list
             .spaces
             .into_iter()
             .map(|s| SpaceRow {
                 remembered: vault::load(&root, &s.id).is_some(),
+                archive_only: s.archive_only
+                    || (current.as_deref() == Some(s.id.as_str()) && archive_only),
                 id: s.id,
                 name: s.name,
             })
@@ -982,7 +1041,7 @@ fn status(app: AppHandle, st: State<App>) -> R<Status> {
         dir: spaces::dir(&root, current.as_deref().unwrap_or(""))
             .display()
             .to_string(),
-        in_space: open.as_ref().is_some_and(|o| o.node.admin().is_ok()),
+        in_space: archive_only || open.as_ref().is_some_and(|o| o.node.admin().is_ok()),
         current,
     })
 }
@@ -1017,6 +1076,7 @@ async fn unlock(
             list.spaces.push(spaces::Space {
                 id: id.clone(),
                 name: name.trim().to_string(),
+                archive_only: false,
                 muted: vec![],
                 pinned: vec![],
                 archived: vec![],
@@ -1040,7 +1100,8 @@ async fn unlock(
                 )
             });
     if let Some((_, true, _)) = open {
-        return Ok(st.node()?.admin().is_ok());
+        let node = st.node()?;
+        return Ok(node.admin().is_ok() || archive_only(&root, &id, &node)?);
     }
     let pw = match (&password, open) {
         (Some(p), _) => p.clone(),
@@ -1057,8 +1118,9 @@ async fn unlock(
     if let Some(o) = bg {
         if o.anchor == anchor && o.n0 == n0 && o.relays == relays && o.mailbox == mailbox {
             let admin = o.node.admin().is_ok();
+            let archive = archive_only(&root, &id, &o.node)?;
             *st.0.lock().unwrap() = Some(o);
-            return Ok(admin);
+            return Ok(admin || archive);
         }
         let _ = o.node.call_end();
         o.node.close().await;
@@ -1116,6 +1178,7 @@ async fn unlock(
     }
     node.set_active(app.state::<Visible>().0.load(Ordering::Relaxed));
     let in_space = node.admin().is_ok();
+    let archive = archive_only(&root, &id, &node)?;
     let space = id.clone();
     *st.0.lock().unwrap() = Some(Open {
         node: node.clone(),
@@ -1216,7 +1279,7 @@ async fn unlock(
             };
         }
     });
-    Ok(in_space)
+    Ok(in_space || archive)
 }
 
 /// Windows Firewall blocks the anchor's port on a "Public" network: adds an inbound rule once
@@ -1416,13 +1479,21 @@ async fn anchor_check(st: State<'_, App>) -> R<(bool, bool, bool)> {
 }
 
 #[tauri::command]
-async fn create_space(st: State<'_, App>) -> R<()> {
-    st.node()?.create_space().map_err(err)
+async fn create_space(app: AppHandle, st: State<'_, App>) -> R<()> {
+    let (node, id) = st.open()?;
+    if archive_only(&data_dir(&app)?, &id, &node)? {
+        return Err("Восстановленная история доступна только для чтения".into());
+    }
+    node.create_space().map_err(err)
 }
 
 #[tauri::command]
-async fn join(st: State<'_, App>, link: String) -> R<()> {
-    st.node()?.join(&link).await.map_err(|e| {
+async fn join(app: AppHandle, st: State<'_, App>, link: String) -> R<()> {
+    let (n, id) = st.open()?;
+    if archive_only(&data_dir(&app)?, &id, &n)? {
+        return Err("Восстановленная история доступна только для чтения".into());
+    }
+    n.join(&link).await.map_err(|e| {
         let t = err(e);
         let why = if t.starts_with(mycel_core::JOIN_BAD_LINK) {
             "Это не ссылка-приглашение Mycel: скопируйте её целиком"
@@ -1509,7 +1580,9 @@ async fn safety_code(st: State<'_, App>, id: String) -> R<Invite> {
 #[tauri::command]
 async fn history(st: State<'_, App>, chat: String) -> R<Vec<Msg>> {
     let n = &st.node()?;
-    chat_msgs(n, &chat_of(n, &chat)?)
+    let chat = chat_of(n, &chat)?;
+    let profiles = n.profiles().map_err(err)?;
+    chat_msgs(n, &chat, &profiles)
 }
 
 /// The chat is open and the window visible: Read receipt up to its newest message (§7.4).
@@ -1523,16 +1596,30 @@ async fn mark_read(st: State<'_, App>, chat: String) -> R<()> {
 #[tauri::command]
 async fn chats(app: AppHandle, st: State<'_, App>) -> R<Vec<ChatRow>> {
     let (n, space) = &st.open()?;
+    let profiles = n.profiles().map_err(err)?;
     let spaces = spaces::List::load(&data_dir(&app)?).map_err(|e| e.to_string())?;
     let flags = spaces.space(space);
+    let archive_only = flags.is_some_and(|s| s.archive_only);
+    let members = n.members();
     let mut list = vec![None];
     list.extend(n.dms().map_err(err)?.into_iter().map(Some));
     list.iter()
         .map(|c| {
             let id = chat_id(c);
-            let msgs = chat_msgs(n, c)?;
-            let new: HashSet<_> = n.unread(c).map_err(err)?.iter().map(|i| hex(i)).collect();
+            let msgs = chat_msgs(n, c, &profiles)?;
+            let read_only = archive_only
+                || c.as_ref()
+                    .is_some_and(|id| !members.contains(id) && n.chat_members(&Some(*id)).is_err());
+            let new: HashSet<_> = if read_only {
+                HashSet::new()
+            } else {
+                n.unread(c).map_err(err)?.iter().map(|i| hex(i)).collect()
+            };
             Ok(ChatRow {
+                name: c
+                    .as_ref()
+                    .and_then(|id| profiles.get(id).map(|p| p.0.clone())),
+                read_only,
                 // Only messages the feed shows (a call without its view is not one).
                 unread: msgs.iter().filter(|m| new.contains(&m.id)).count(),
                 mention: new
@@ -2217,7 +2304,7 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
     let (n, space) = &st.open()?;
     let list = spaces::List::load(&data_dir(&app)?).map_err(|e| e.to_string())?;
     let removed = list.space(space).map_or(&[][..], |s| &s.removed);
-    let (me, admin) = (n.account(), n.admin().map_err(err)?);
+    let (me, admin) = (n.account(), n.admin().ok());
     let mut prof = n.profiles().map_err(err)?;
     // Space members, then contacts added by link (§4.2).
     let mut all = n.members();
@@ -2242,7 +2329,7 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
                 removed: removed.contains(&short(m)),
                 id: short(m),
                 me: *m == me,
-                admin: *m == admin,
+                admin: Some(*m) == admin,
                 avatar: p.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
                 color: p.as_ref().map(|p| p.2),
                 name: p.map(|p| p.0),
@@ -2266,6 +2353,13 @@ async fn close_space(st: State<'_, App>) -> R<()> {
 #[tauri::command]
 async fn remove_space(app: AppHandle, st: State<'_, App>, id: String) -> R<()> {
     let root = data_dir(&app)?;
+    if spaces::List::load(&root)
+        .map_err(|e| e.to_string())?
+        .space(&id)
+        .is_none()
+    {
+        return Ok(());
+    }
     if st.is_open(&id) {
         st.close().await;
     }
@@ -2437,6 +2531,7 @@ async fn restore_backup(app: AppHandle, path: String, password: String, phrase: 
                 list.spaces.push(spaces::Space {
                     id: id.clone(),
                     name: name.into(),
+                    archive_only: true,
                     muted: vec![],
                     pinned: vec![],
                     archived: vec![],
@@ -2506,6 +2601,7 @@ fn esc(s: &str) -> String {
 async fn export_chat(st: State<'_, App>, chat: String, to: Option<String>) -> R<String> {
     let n = &st.node()?;
     let c = chat_of(n, &chat)?;
+    let profiles = n.profiles().map_err(err)?;
     let title = match &c {
         None => "Общий чат".to_string(),
         Some(d) => name_of(n, d),
@@ -2523,10 +2619,14 @@ async fn export_chat(st: State<'_, App>, chat: String, to: Option<String>) -> R<
          p{{margin:.6em 0}}small{{color:#888}}img,video{{max-width:100%}}</style><h1>{t}</h1>",
         t = esc(&title)
     );
-    for m in chat_msgs(n, &c)? {
+    for m in chat_msgs(n, &c, &profiles)? {
         html += &format!(
             "<p><b>{}</b> <small data-ts={}></small><br>",
-            esc(&m.author),
+            esc(if m.mine {
+                "Вы"
+            } else {
+                m.author_name.as_deref().unwrap_or("Собеседник")
+            }),
             m.ts
         );
         if let Some(md) = &m.media {

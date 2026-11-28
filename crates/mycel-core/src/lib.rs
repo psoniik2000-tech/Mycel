@@ -98,8 +98,10 @@ type LinkPack = (
     Vec<(Vec<u8>, Event)>,
     Vec<u8>,
 );
-/// Largest history a linked device gets at once (the join answer is at most 16 MiB).
+/// History plus profile snapshot sent to a linked device (the join answer is at most 16 MiB).
 const LINK_HISTORY: usize = 8 << 20;
+/// Latest signed profiles beyond the history window keep old chat names after a device link.
+const LINK_PROFILE_HISTORY: usize = 1 << 20;
 
 fn chat_key(c: &Chat) -> &[u8] {
     c.as_ref().map_or(&[], |p| &p[..])
@@ -1001,16 +1003,42 @@ impl Node {
             devices,
         })?;
         // Newest history first up to the size limit, then back in order.
+        let events = self.all_events()?;
         let mut history = vec![];
         let mut size = 0;
-        for (c, e) in self.all_events()?.into_iter().rev() {
-            size += postcard::to_allocvec(&e)?.len();
+        for (c, e) in events.iter().rev() {
+            size += postcard::to_allocvec(e)?.len();
             if size > LINK_HISTORY {
                 break;
             }
-            history.push((chat_key(&c).to_vec(), e));
+            history.push((chat_key(c).to_vec(), e.clone()));
         }
         history.reverse();
+        let included: HashSet<_> = history.iter().map(|(_, e)| e.id).collect();
+        let mut profiles: HashMap<[u8; 32], (Chat, Event)> = HashMap::new();
+        for (chat, ev) in events {
+            if matches!(&ev.body, EventBody::Profile { .. })
+                && profiles
+                    .get(&ev.author_device)
+                    .is_none_or(|(_, old)| old.timestamp_ms <= ev.timestamp_ms)
+            {
+                profiles.insert(ev.author_device, (chat, ev));
+            }
+        }
+        let mut profiles: Vec<_> = profiles.into_values().collect();
+        profiles.sort_by_key(|(_, ev)| ev.author_device);
+        let mut profile_size = 0;
+        for (chat, ev) in profiles {
+            if included.contains(&ev.id) {
+                continue;
+            }
+            let len = postcard::to_allocvec(&(chat_key(&chat), &ev))?.len();
+            if len > LINK_PROFILE_HISTORY.saturating_sub(profile_size) {
+                continue;
+            }
+            profile_size += len;
+            history.push((chat_key(&chat).to_vec(), ev));
+        }
         let peers = {
             let st = self.st.lock().unwrap();
             let mut l: Vec<SignedAddr> = st
@@ -1816,6 +1844,10 @@ impl Node {
     /// Sends one Read receipt up to the chat's newest message or call from someone else, unless one already
     /// covers it (§7.4). The UI calls it while the chat is open and the window visible.
     pub fn mark_read(&self, chat: &Chat) -> Result<()> {
+        // Imported history may have no MLS group; reading it must not try to send a receipt.
+        if self.st.lock().unwrap().gid(chat).is_err() {
+            return Ok(());
+        }
         let mine = self.mine();
         let hist = self.history(chat)?;
         let Some(last) = hist
@@ -3276,6 +3308,7 @@ mod tests {
             .await
             .unwrap();
         a.create_space().unwrap();
+        a.set_profile("Ирина", "", 1).unwrap();
         let ev = a.send_text(&None, "hi", None).unwrap();
         let mut dm = ev.clone();
         dm.id = [9; 32];
@@ -3305,9 +3338,12 @@ mod tests {
 
         let (b, _rx) = Node::open(&to, "pw", &Opts::default()).await.unwrap();
         assert_ne!(b.device_id(), old, "a restored device has a new key");
-        assert!(b.admin().is_err(), "and joins its space again");
+        assert!(b.admin().is_err(), "history has no live space");
+        assert_eq!(b.profiles().unwrap()[&old].0, "Ирина");
         assert!(b.history(&None).unwrap().contains(&ev));
         assert_eq!(b.dms().unwrap(), vec![[7; 32]]);
+        b.mark_read(&None).unwrap();
+        b.mark_read(&Some([7; 32])).unwrap();
         assert_eq!(b.history(&Some([7; 32])).unwrap(), vec![dm]);
         b.close().await;
     }

@@ -23,13 +23,13 @@ import { CallMedia, camError, Peer, ring } from "./call";
 import { Signal, VoiceSettings } from "./voice";
 import { groupTitle, mode, ModeChoice, ModeSettings, setMode, simple, SIMPLE_NAME } from "./simple";
 import { Appearance, msgSize } from "./look";
-import { Accounts, DirSearch, JoinGroup, joinLink, keepRegistered, NewGroup, QuickStart, refreshRegistration, SpaceRows, Username, UsernameBanner, UsernameSettings, withBox, withServer } from "./directory";
+import { Accounts, clearUsernames, DirSearch, JoinGroup, joinLink, keepRegistered, NewGroup, QuickStart, refreshRegistration, SpaceRows, Username, UsernameBanner, UsernameSettings, withBox, withServer } from "./directory";
 import { lastSeen, PrivacySettings } from "./privacy";
 import { mentionIds, mentionText, useMention } from "./mention";
 import { ForwardList } from "./forward";
 
 // status (own messages, §7.4): 0 ⏱ sending, 1 ✓ some member has it, 2 ✓✓ every member has it.
-type Msg = { id: string; author: string; mine: boolean; text: string; sticker?: string | null; ts: number; status: number; media: Media | null; call: CallView | null;
+type Msg = { id: string; author: string; authorName?: string | null; mine: boolean; text: string; sticker?: string | null; ts: number; status: number; media: Media | null; call: CallView | null;
   reply: { id: string; author: string; text: string } | null; edited: boolean; pinned: boolean;
   reactions: [string, string[]][];
   // ttl: seconds after ts it disappears (0 = never); fwd: «Переслано от …»; service: a line like «X включил(а) автоудаление».
@@ -39,8 +39,8 @@ type CallView = { id: string; video: boolean; author: string; chat: string; mine
 type CallSignal = { id: string; action: "offer" | "accept" | "reject" | "end"; video: boolean; author: string; device: string; chat: string; ts: number };
 type Active = { id: string; video: boolean; started: number; peers: string[]; chat: string };
 type Member = { id: string; me: boolean; admin: boolean; name: string | null; avatar: string; color: number | null; link: "direct" | "relay" | null; online: boolean; seen: number | null; hidden: boolean; removed: boolean };
-type ChatRow = { id: string; last: Msg | null; unread: number; muted: boolean; mention: boolean; pin: number | null; archived: boolean };
-type Space = { id: string; name: string; remembered: boolean };
+type ChatRow = { id: string; name?: string | null; readOnly?: boolean; last: Msg | null; unread: number; muted: boolean; mention: boolean; pin: number | null; archived: boolean };
+type Space = { id: string; name: string; remembered: boolean; archiveOnly?: boolean };
 type Status = { spaces: Space[]; last: string | null; current: string | null; dir: string; in_space: boolean };
 type Tab = "chats" | "people" | "groups" | "calls" | "settings";
 // What the user came to do, picked before the password (unknown: Onboard offers both).
@@ -61,6 +61,7 @@ const PALETTE = [210, 0, 25, 45, 130, 175, 265, 320];
 const [people, setPeople] = createSignal<Member[]>([]);
 const memberOf = (id: string) => people().find((m) => m.id === id);
 const nameOf = (id: string) => memberOf(id)?.name ?? (simple() ? "Участник" : `Участник ${id}`);
+const authorName = (m: Msg) => memberOf(m.author)?.name || m.authorName || "Собеседник";
 // The open space: the personal one has no common chat, in any other it is the group's chat.
 const [openName, setOpenName] = createSignal("");
 const personal = () => openName() === SIMPLE_NAME;
@@ -244,7 +245,7 @@ function Devices() {
           </div>
         )}
       </For>
-      <Show when={amRoot()}>
+      <Show when={amRoot()} fallback={<Show when={list().length}><p class="muted">Новый QR или ссылку можно создать на устройстве с пометкой «основное».</p></Show>}>
         <button onClick={link}><Plus size={18} /> Добавить устройство</button>
       </Show>
       <Show when={inv()}>
@@ -314,8 +315,11 @@ function NetDot(p: { n: number }) {
 export default function App() {
   const [status, setStatus] = createSignal<Status>();
   // lock: the password of `space` (none = a new space); spaces: the list (empty on first start: just create / join).
-  const [stage, setStage] = createSignal<"spaces" | "lock" | "onboard" | "main">();
+  const [stage, setStage] = createSignal<"spaces" | "opening" | "lock" | "onboard" | "main">();
   const [space, setSpace] = createSignal<Space>();
+  const [returnTo, setReturnTo] = createSignal<Space>();
+  const [canceling, setCanceling] = createSignal(false);
+  const [unlockError, setUnlockError] = createSignal("");
   const [how, setHow] = createSignal<How>();
   const [invite, setInvite] = createSignal("");
   const [restoring, setRestoring] = createSignal(false);
@@ -326,24 +330,34 @@ export default function App() {
   });
   const refresh = async () => {
     const s = await invoke<Status>("status");
-    setStatus(s);
+    if (spaceId !== (s.current ?? "")) {
+      clearUsernames();
+      setPeople([]);
+    }
     spaceId = s.current ?? "";
+    setStatus(s);
     return s;
   };
   const opened = async (inSpace: boolean) => {
-    await refresh();
+    const s = await refresh();
     setStage(inSpace ? "main" : "onboard");
-    if (inSpace) keepRegistered(spaceId);
+    if (inSpace) {
+      setReturnTo(undefined);
+      if (!s.spaces.find((x) => x.id === s.current)?.archiveOnly) keepRegistered(spaceId);
+    }
   };
   // A remembered space opens at once; otherwise (or if the saved password no longer fits) the password screen.
   const enter = async (sp?: Space, h?: How) => {
     setSpace(sp);
     setHow(h);
+    setUnlockError("");
     if (sp?.remembered) {
+      setStage("opening");
       try {
         return await opened(await invoke<boolean>("unlock", { id: sp.id, name: "", password: null, remember: true, n0: n0(sp.id), anchor: anchor(sp.id), relays: withServer(relays(sp.id)), mailbox: withBox(mailbox()) }));
-      } catch {
-        // falls through to the password screen
+      } catch (e) {
+        const detail = errText(e);
+        setUnlockError(detail === "no saved password" ? "Сохранённый пароль недоступен. Введите пароль ещё раз." : `Автоматический вход не удался. ${detail}`);
       }
     }
     setStage("lock");
@@ -353,6 +367,30 @@ export default function App() {
     setPeople([]);
     await refresh();
     setStage("spaces");
+  };
+  const back = async (draft?: string) => {
+    const previous = returnTo();
+    if (!previous) {
+      if (!status()?.spaces.length) setMode(null);
+      setStage("spaces");
+      return;
+    }
+    setCanceling(true);
+    try {
+      if (draft) await invoke("remove_space", { id: draft });
+      const s = await refresh();
+      setReturnTo(undefined);
+      if (s.current === previous.id) setStage("main");
+      else {
+        const account = s.spaces.find((x) => x.id === previous.id);
+        if (account) await enter(account);
+        else setStage("spaces");
+      }
+    } catch (e) {
+      await message(errText(e), { title: "Аккаунт", kind: "error" });
+    } finally {
+      setCanceling(false);
+    }
   };
   const start = async () => {
     const s = await refresh();
@@ -367,7 +405,7 @@ export default function App() {
     // Android may hand the launch link over again later: a used one is skipped.
     if (!url || url === localStorage.getItem("joined")) return;
     // A contact link (§4.2) adds a chat to the open space, nothing closes.
-    if (stage() === "main" && url.startsWith("mycel://contact/")) {
+    if (stage() === "main" && url.startsWith("mycel://contact/") && !status()?.spaces.find((x) => x.id === spaceId)?.archiveOnly) {
       if (!(await ask("Добавить этот контакт?", { title: "Контакт", okLabel: "Добавить", cancelLabel: "Отмена" }))) return;
       localStorage.setItem("joined", url);
       return invoke("join", { link: url }).catch((e) => message(errText(e), { title: "Контакт", kind: "error" }));
@@ -400,18 +438,21 @@ export default function App() {
           <Match when={stage() === "spaces"}>
             <Spaces spaces={s().spaces} onOpen={enter} onNew={(h) => enter(undefined, h)} onRemoved={refresh} />
           </Match>
+          <Match when={stage() === "opening"}>
+            <div class="center"><p role="status">Открываем аккаунт…</p></div>
+          </Match>
           <Match when={stage() === "lock"}>
-            <Lock space={space()} how={how()} link={invite()} count={s().spaces.length} onDone={opened}
-              onBack={() => (s().spaces.length || setMode(null), setStage("spaces"))}
-              onRemoved={async () => (await refresh(), setStage("spaces"))} />
+            <Lock space={space()} how={how()} link={invite()} count={s().spaces.length} onDone={opened} canceling={canceling()} unlockError={unlockError()}
+              onBack={() => back()} onRemoved={async () => { await refresh(); await back(); }} />
           </Match>
           <Match when={stage() === "onboard"}>
-            <Onboard how={how()} setHow={setHow} link={invite()} setLink={setInvite} onDone={() => setStage("main")} />
+            <Onboard how={how()} setHow={setHow} link={invite()} setLink={setInvite} onDone={() => opened(true)}
+              onCancel={returnTo() && s().current && !space() ? () => back(s().current!) : undefined} canceling={canceling()} />
           </Match>
           <Match when={stage() === "main" && s().spaces.find((x) => x.id === s().current)}>
-            {(sp) => /* Another space is another node: Main starts over (chats, messages, listeners). */ <Show when={sp().id} keyed>{(_) => <Main dir={s().dir} theme={theme()} setTheme={setTheme} space={sp()} onLeave={leave} refresh={refresh}
-              onEnter={async (id) => { const sp = (await refresh()).spaces.find((x) => x.id === id); if (sp) enter(sp); }}
-              onAdd={async () => { await invoke("close_space"); setPeople([]); await refresh(); enter(); }} />}</Show>}
+            {(sp) => /* Another space is another node: Main starts over (chats, messages, listeners). */ <Show when={sp().id} keyed>{(_) => <Main dir={s().dir} theme={theme()} setTheme={setTheme} space={sp()} spaces={s().spaces} onLeave={leave} refresh={refresh}
+              onEnter={(id) => { const next = s().spaces.find((x) => x.id === id); if (next) { setReturnTo(sp()); enter(next); } }}
+              onAdd={() => { setReturnTo(sp()); setInvite(""); enter(); }} />}</Show>}
           </Match>
         </Switch>
       )}
@@ -419,7 +460,7 @@ export default function App() {
   );
 }
 
-function Lock(p: { space?: Space; how?: How; link: string; count: number; onDone: (inSpace: boolean) => void; onBack: () => void; onRemoved: () => void }) {
+function Lock(p: { space?: Space; how?: How; link: string; count: number; onDone: (inSpace: boolean) => Promise<void>; onBack: () => void; onRemoved: () => void; canceling: boolean; unlockError: string }) {
   const [forgot, setForgot] = createSignal(false);
   // A new space joined by anything but a contact link is a group, not the personal one.
   const group = p.how === "join" && !p.link.startsWith("mycel://contact/");
@@ -434,15 +475,17 @@ function Lock(p: { space?: Space; how?: How; link: string; count: number; onDone
   const joining = () => !exists() && p.how === "join";
   const submit = async (e: Event) => {
     e.preventDefault();
+    if (busy() || p.canceling) return;
     if (!exists() && !joining() && !name().trim()) return setErr("Введите название");
     if (!exists() && pw() !== pw2()) return setErr("Пароли не совпадают");
     if (!pw()) return setErr("Введите пароль");
     setBusy(true);
     setErr("");
     try {
-      p.onDone(await invoke<boolean>("unlock", { id: p.space?.id ?? null, name: name().trim() || defaultName, password: pw(), remember: remember(), n0: n0(p.space?.id), anchor: anchor(p.space?.id), relays: withServer(relays(p.space?.id)), mailbox: withBox(mailbox()) }));
+      await p.onDone(await invoke<boolean>("unlock", { id: p.space?.id ?? null, name: name().trim() || defaultName, password: pw(), remember: remember(), n0: n0(p.space?.id), anchor: anchor(p.space?.id), relays: withServer(relays(p.space?.id)), mailbox: withBox(mailbox()) }));
     } catch (e) {
-      setErr(exists() ? "Неверный пароль" : errText(e));
+      const detail = errText(e);
+      setErr(detail.startsWith("wrong password or corrupt database") ? "Неверный пароль или повреждённая база данных" : detail);
     }
     setBusy(false);
   };
@@ -466,13 +509,11 @@ function Lock(p: { space?: Space; how?: How; link: string; count: number; onDone
           <input type="checkbox" checked={remember()} onChange={(e) => setRemember(e.currentTarget.checked)} />
           Запомнить на этом устройстве
         </label>
-        <Show when={err()}><p class="error">{err()}</p></Show>
-        <button class="primary" disabled={busy()}>{busy() ? "Открываем…" : exists() ? "Открыть" : "Продолжить"}</button>
-        <Show when={!(simple() && exists())}>
-          <button type="button" onClick={p.onBack}><ArrowLeft size={18} /> {p.count && !simple() ? "Все пространства" : "Назад"}</button>
-        </Show>
+        <Show when={err() || p.unlockError}><p class="error">{err() || p.unlockError}</p></Show>
+        <button class="primary" disabled={busy() || p.canceling}>{busy() ? "Открываем…" : exists() ? "Открыть" : "Продолжить"}</button>
+        <button type="button" disabled={busy() || p.canceling} onClick={p.onBack}><ArrowLeft size={18} /> Назад</button>
         <Show when={exists()}>
-          <button type="button" class="link" onClick={() => setForgot(true)}>Забыли пароль?</button>
+          <button type="button" class="link" disabled={busy() || p.canceling} onClick={() => setForgot(true)}>Забыли пароль?</button>
         </Show>
       </form>
       <Show when={forgot() && p.space}>
@@ -496,13 +537,13 @@ function Spaces(p: { spaces: Space[]; onOpen: (s: Space) => void; onNew: (how: H
         <For each={p.spaces}>
           {(s) => (
             <div class="actions">
-              <button class="grow" onClick={() => p.onOpen(s)}><Hash size={18} /> <span class="ellipsis">{groupTitle(s.name)}</span></button>
+              <button class="grow" onClick={() => p.onOpen(s)}><Hash size={18} /> <span class="ellipsis">{groupTitle(s.name)}{s.archiveOnly ? " · копия" : ""}</span></button>
               <button class="icon" title="Удалить с этого устройства" onClick={() => setDel(s)}><Trash2 size={18} /></button>
             </div>
           )}
         </For>
         <Show when={p.spaces.length}><div class="or"><span>или</span></div></Show>
-        <Show when={!simple() || !p.spaces.some((s) => s.name === SIMPLE_NAME)}>
+        <Show when={!simple() || !p.spaces.some((s) => s.name === SIMPLE_NAME && !s.archiveOnly)}>
           <button class="primary" onClick={() => p.onNew("create")}><Plus size={18} /> {simple() ? "Начать" : p.spaces.length ? "Создать новое" : "Создать пространство"}</button>
         </Show>
         <button onClick={() => p.onNew("join")}><Link size={18} /> Вступить по ссылке</button>
@@ -516,28 +557,47 @@ function Spaces(p: { spaces: Space[]; onOpen: (s: Space) => void; onNew: (how: H
   );
 }
 
-function RemoveSpace(p: { space: Space; forgot?: boolean; onClose: () => void; onDone: () => void }) {
+function RemoveSpace(p: { space: Space; account?: boolean; forgot?: boolean; onClose: () => void; onDone: () => void }) {
   const [err, setErr] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const remove = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      await invoke("remove_space", { id: p.space.id });
+      dropDrafts(p.space.id);
+      localStorage.removeItem(`acct_name:${p.space.id}`);
+      localStorage.removeItem(`dir_user:${p.space.id}`);
+      p.onDone();
+    } catch (e) {
+      setErr(errText(e));
+      setBusy(false);
+    }
+  };
   return (
-    <div class="modal" onClick={(e) => e.target === e.currentTarget && p.onClose()}>
+    <div class="modal" onClick={(e) => !busy() && e.target === e.currentTarget && p.onClose()}>
       <div class="card dialog">
-        <h3>Удалить «{groupTitle(p.space.name)}» с этого устройства?</h3>
+        <h3>{p.space.archiveOnly ? "Удалить копию переписки с этого устройства?" : p.account ? "Удалить аккаунт с этого устройства?" : `Удалить «${groupTitle(p.space.name)}» с этого устройства?`}</h3>
         <Show when={p.forgot}>
           <p class="muted small">
             Пароль восстановить нельзя: им зашифрована вся переписка на этом устройстве. Можно удалить {simple() ? "эти чаты" : "это пространство"} отсюда и
             начать заново или вступить по приглашению.
           </p>
         </Show>
-        <p class="muted small">
+        <Show when={p.space.archiveOnly} fallback={<Show when={p.account} fallback={<p class="muted small">
           Вся переписка и файлы {simple() ? "этих чатов" : "этого пространства"} на этом устройстве будут стёрты. У других участников всё останется. Вернуться можно
           только по новому приглашению.
-        </p>
+        </p>}>
+          <p class="muted small">На этом устройстве будут стёрты ключи аккаунта, переписка и файлы. Если это основное устройство, привязать новые устройства к аккаунту больше не получится.</p>
+        </Show>}>
+          <p class="muted small">Импортированная переписка и файлы в приложении будут удалены.</p>
+        </Show>
         <Show when={err()}><p class="error">{err()}</p></Show>
         <div class="actions">
-          <button class="danger" onClick={() => invoke("remove_space", { id: p.space.id }).then(() => (dropDrafts(p.space.id), p.onDone()), (e) => setErr(errText(e)))}>
+          <button class="danger" disabled={busy()} onClick={remove}>
             <Trash2 size={18} /> Удалить
           </button>
-          <button onClick={p.onClose}>Отмена</button>
+          <button disabled={busy()} onClick={p.onClose}>Отмена</button>
         </div>
       </div>
     </div>
@@ -852,7 +912,7 @@ function LoginSettings(p: { space: Space; refresh: () => void }) {
       <label class="check">
         <input type="checkbox" checked={!p.space.remembered}
           onChange={(e) => invoke("set_remember", { on: !e.currentTarget.checked }).then(p.refresh, (e) => setMsg(errText(e)))} />
-        Требовать пароль при запуске
+        Запрашивать пароль при открытии аккаунта
       </label>
       <form class="section" onSubmit={change}>
         <input type="password" placeholder="Текущий пароль" value={old()} onInput={(e) => setOld(e.currentTarget.value)} />
@@ -946,7 +1006,7 @@ function BackupSettings(p: { chats: string[] }) {
         </div>
       </form>
       <h3>Фраза для резервной копии</h3>
-      <p class="muted">24 слова открывают файл, созданный с этой фразой. Для входа в прежний аккаунт используйте QR или ссылку с устройства, где уже выполнен вход.</p>
+      <p class="muted">24 слова открывают файл, созданный с этой фразой. Для входа в прежний аккаунт нужен QR или ссылка с основного устройства.</p>
       <div class="actions">
         <button onClick={newPhrase}>{hasPhrase() ? "Создать новую фразу" : "Создать фразу восстановления"}</button>
       </div>
@@ -1074,7 +1134,7 @@ function Restore(p: { onClose: () => void }) {
             </Index>
           </div>
         </Show>
-        <p class="muted small">Выберите пароль или 24 слова, которыми зашифровали файл. Для входа в прежний аккаунт нужна ссылка или QR с устройства, где уже выполнен вход.</p>
+        <p class="muted small">Здесь восстанавливается копия переписки. Выберите пароль или 24 слова, которыми зашифровали файл. Для входа в аккаунт нужен QR или ссылка с основного устройства.</p>
         <Show when={err()}><p class="error">{err()}</p></Show>
         <div class="actions">
           <button class="primary" disabled={busy() || !path() || (byPhrase() ? !phraseFilled() : !pw())}>{busy() ? "Подождите…" : "Восстановить"}</button>
@@ -1106,7 +1166,7 @@ async function scanQr(): Promise<string> {
   }
 }
 
-function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink: (v: string) => void; onDone: () => void }) {
+function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink: (v: string) => void; onDone: () => Promise<void>; onCancel?: () => void; canceling: boolean }) {
   const [name, setName] = createSignal("");
   // Set while the camera scanner is open: if it is still set on the next start, the scanner crashed the app.
   const crashed = localStorage.getItem("scanning") === "1";
@@ -1116,6 +1176,7 @@ function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink
   const [stage, setStage] = createSignal("");
   const [other, setOther] = createSignal(false);
   const run = async (what: string, cmd: string, args?: Record<string, unknown>) => {
+    if (busy() || p.canceling) return;
     setBusy(what);
     setErr("");
     // Joining is one call: the hint just follows the clock (the core gives up after 40 s).
@@ -1126,7 +1187,7 @@ function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink
       if (what === "join") localStorage.setItem("joined", p.link.trim()), p.setLink("");
       // Main asks again if this fails.
       await invoke("set_profile", { name: name().trim(), avatar: "", color: Math.floor(Math.random() * PALETTE.length) }).catch(() => {});
-      p.onDone();
+      await p.onDone();
     } catch (e) {
       setErr(errText(e));
     }
@@ -1136,7 +1197,7 @@ function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink
   return (
     <Show when={p.how || other()} fallback={
       <div class="center">
-        <QuickStart space={spaceId} color={Math.floor(Math.random() * PALETTE.length)} onDone={p.onDone} onOther={() => setOther(true)} scan={android ? scanQr : undefined} />
+        <QuickStart space={spaceId} color={Math.floor(Math.random() * PALETTE.length)} onDone={p.onDone} onOther={() => setOther(true)} scan={android ? scanQr : undefined} onCancel={p.onCancel} canceling={p.canceling} />
       </div>
     }>
     <div class="center">
@@ -1172,6 +1233,9 @@ function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink
           <Show when={busy() === "join"}><p class="muted small">{stage()}</p></Show>
         </Show>
         <Show when={err()}><p class="error">{err()}</p></Show>
+        <Show when={p.onCancel}>
+          <button type="button" disabled={!!busy() || p.canceling} onClick={() => p.onCancel?.()}><ArrowLeft size={18} /> Отмена</button>
+        </Show>
         <Show when={p.how}>
           <button type="button" class="link" disabled={!!busy()} onClick={() => (setErr(""), p.setHow(p.how === "join" ? "create" : "join"))}>
             {p.how === "join" ? (simple() ? "Начать самому" : "Лучше создать своё пространство") : "Есть ссылка-приглашение?"}
@@ -1187,8 +1251,10 @@ const [active, setActive] = createSignal<Active>();
 const [tiles, setTiles] = createSignal<Peer[]>([]);
 let media: CallMedia | undefined;
 
-function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; space: Space; onLeave: () => void; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void }) {
+function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void }) {
   const [del, setDel] = createSignal(false);
+  const [deleteAccount, setDeleteAccount] = createSignal<Space>();
+  const archiveOnly = () => !!p.space.archiveOnly;
   const [tab, setTab] = createSignal<Tab>("chats");
   const [chatOpen, setChatOpen] = createSignal(false);
   const [find, setFind] = createSignal<string>(); // chat list search, undefined = closed
@@ -1214,7 +1280,9 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
   // The anchor runs in spaces mode only: switching the mode applies that at once.
   createEffect(on(simple, () => reopen(p.space.id).then(loadChats, (e) => alert(errText(e))), { defer: true }));
   // Unread counts follow our Read receipts: reload them once the receipt is stored.
-  const markRead = () => invoke("mark_read", { chat: chat() }).catch(() => {}).then(loadChats);
+  const markRead = () => {
+    if (!archiveOnly() && !rows().find((r) => r.id === chat())?.readOnly) return invoke("mark_read", { chat: chat() }).catch(() => {}).then(loadChats);
+  };
   const toggleMute = (on: boolean) =>
     invoke("set_muted", { chat: chat(), on }).then(loadChats, (e) => setCallErr("Не удалось изменить уведомления: " + errText(e)));
   createEffect(() => chatVisible() && msgs() && untrack(markRead));
@@ -1258,7 +1326,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     setRowSwipe(undefined);
   };
 
-  const loadMembers = () => invoke<Member[]>("members").then(setPeople);
+  const loadMembers = () => archiveOnly() ? Promise.resolve() : invoke<Member[]>("members").then(setPeople);
   const loadCalls = () => invoke<CallView[]>("calls_list").then(setCallList);
   // Latest call wins; unchanged messages keep their objects, so their bubbles (and media) don't re-render.
   let seq = 0;
@@ -1299,15 +1367,15 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     if (id && memberOf(id)?.me) return;
     setCallErr("");
     try {
-      if (id) await invoke("open_dm", { peer: id });
+      if (id && !archiveOnly() && !rows().find((r) => r.id === id)?.readOnly) await invoke("open_dm", { peer: id });
+      setTab("chats");
+      if (chat() !== id) {
+        setMsgs([]);
+        setChat(id);
+        await reload();
+      }
     } catch (e) {
-      return setCallErr("Не удалось открыть чат: " + errText(e));
-    }
-    setTab("chats");
-    if (chat() !== id) {
-      setMsgs([]);
-      setChat(id);
-      await reload();
+      return message("Не удалось открыть чат: " + errText(e), { kind: "error" });
     }
     if (!chatOpen()) history.pushState(null, "");
     setChatOpen(true);
@@ -1426,7 +1494,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     await reload();
     const onVis = () => {
       invoke("set_visible", { v: !document.hidden });
-      if (!document.hidden) {
+      if (!document.hidden && !archiveOnly()) {
         const id = p.space.id;
         invoke("sync_now").then(() => {
           if (!document.hidden && spaceId === id) return refreshRegistration(id);
@@ -1464,7 +1532,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
   const preview = (r: ChatRow) => {
     const l = r.last;
     if (l?.service) return serviceText(l);
-    return l ? (l.mine ? "Вы: " : !r.id && !l.call ? `${nameOf(l.author)}: ` : "") + (l.call ? callLabel(l.call) : l.media ? label(l.media) : l.sticker ? `${l.text} Стикер` : l.text) : "Сообщений пока нет";
+    return l ? (l.mine ? "Вы: " : !r.id && !l.call ? `${authorName(l)}: ` : "") + (l.call ? callLabel(l.call) : l.media ? label(l.media) : l.sticker ? `${l.text} Стикер` : l.text) : "Сообщений пока нет";
   };
   const sortedRows = () => {
     const q = find()?.trim().toLowerCase();
@@ -1472,7 +1540,11 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     return rows().filter((r) => (q ? `${chatName(r.id)} ${preview(r)}`.toLowerCase().includes(q) : r.archived === arch()))
       .sort((a, b) => (a.pin ?? Infinity) - (b.pin ?? Infinity) || (b.last?.ts ?? 0) - (a.last?.ts ?? 0));
   };
-  const chatName = (id: string) => (id ? nameOf(id) : groupName());
+  const chatName = (id: string) => {
+    if (!id) return groupName();
+    const row = rows().find((r) => r.id === id);
+    return memberOf(id)?.name || row?.name || (row?.readOnly ? "Собеседник" : nameOf(id));
+  };
   const titles = { chats: "Чаты", people: "Контакты", groups: "Группы", calls: "Звонки", settings: "Настройки" };
   const navItem = (t: Tab, label: string, Icon: typeof Users) => (
     <button classList={{ nav: true, active: tab() === t }} onClick={() => { setTab(t); setChatOpen(false); setSub(""); setArch(false); setFind(undefined); }} title={label}>
@@ -1487,9 +1559,11 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
       <nav class="rail">
         <img src={logo} class="rail-logo" alt="Mycel" />
         {navItem("chats", "Чаты", MessageCircle)}
-        {navItem("people", titles.people, Contact)}
-        {navItem("groups", titles.groups, Users)}
-        {navItem("calls", "Звонки", Phone)}
+        <Show when={!archiveOnly()}>
+          {navItem("people", titles.people, Contact)}
+          {navItem("groups", titles.groups, Users)}
+          {navItem("calls", "Звонки", Phone)}
+        </Show>
         {navItem("settings", "Настройки", Settings)}
       </nav>
 
@@ -1511,7 +1585,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
           </Show>
           <Show when={find() !== undefined} fallback={<>
             <h2 class="ellipsis">{tab() === "settings" && sub() ? sub() : tab() === "chats" && arch() ? "Архив" : titles[tab()]}</h2>
-            <NetDot n={peers()} />
+            <Show when={!archiveOnly()}><NetDot n={peers()} /></Show>
             <Show when={tab() === "chats"}><button class="icon" onClick={() => setFind("")} title="Поиск"><Search size={20} /></button></Show>
           </>}>
             <input class="grow find" placeholder="Поиск" value={find()} ref={(el) => queueMicrotask(() => el.focus())}
@@ -1522,7 +1596,10 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
         <Switch>
           <Match when={tab() === "chats"}>
             <div class="scroll">
-              <Show when={!arch() && find() === undefined}>
+              <Show when={archiveOnly() && !arch() && find() === undefined}>
+                <p class="muted small pad">Переписка из резервной копии</p>
+              </Show>
+              <Show when={!archiveOnly() && !arch() && find() === undefined}>
                 <UsernameBanner onOpen={() => (setTab("settings"), openSub("Профиль"))} />
               </Show>
               <Show when={!arch() && !find()?.trim() && archived().length}>
@@ -1577,14 +1654,14 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
                   );
                 }}
               </For>
-              <Show when={!rows().length}><p class="muted small pad">Новый чат: «Контакты» → нажмите на человека → «Написать». Добавить человека — там же</p></Show>
+              <Show when={!rows().length}><p class="muted small pad">{archiveOnly() ? "В этой копии нет переписки" : "Новый чат: «Контакты» → нажмите на человека → «Написать». Добавить человека — там же"}</p></Show>
               <Show when={find()?.trim() && !sortedRows().length}><p class="muted small pad">Ничего не найдено</p></Show>
               <Show when={find()?.trim()}>
-                <DirSearch q={find()!} onOpen={(id) => (setFind(undefined), loadChats(), openChat(id))} />
+                <Show when={!archiveOnly()}><DirSearch q={find()!} onOpen={(id) => (setFind(undefined), loadChats(), openChat(id))} /></Show>
               </Show>
               <Show when={arch() && !find()?.trim() && !archived().length}><p class="muted small pad">Архив пуст</p></Show>
             </div>
-            <Show when={!arch()}><button class="fab" onClick={() => setTab("people")} title="Новый чат"><Pencil size={22} /></button></Show>
+            <Show when={!archiveOnly() && !arch()}><button class="fab" onClick={() => setTab("people")} title="Новый чат"><Pencil size={22} /></button></Show>
             <Show when={rows().find((r) => r.id === rowMenu()?.id)}>
               {(r) => {
                 const full = () => rows().filter((x) => x.pin !== null).length >= 5;
@@ -1639,6 +1716,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
           <Match when={tab() === "settings"}>
             <Show when={sub()} fallback={
               <div class="scroll">
+                <Show when={!archiveOnly()}>
                 <button class="row me-card" onClick={() => openSub("Профиль")}>
                   <Show when={members().find((m) => m.me)}>{(me) => <Avatar id={me().id} />}</Show>
                   <div class="grow">
@@ -1646,22 +1724,32 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
                     <div class="muted small">Имя и аватар<Username id="" me /></div>
                   </div>
                 </button>
+                </Show>
                 <Show when={simple()}>
-                  <Accounts current={p.space.id} personal={SIMPLE_NAME} myName={members().find((m) => m.me)?.name} onEnter={enterSpace} onAdd={() => afterCall(p.onAdd)} />
+                  <Accounts current={p.space.id} accounts={p.spaces.filter((s) => s.name === SIMPLE_NAME)} myName={members().find((m) => m.me)?.name}
+                    onEnter={enterSpace} onAdd={() => afterCall(p.onAdd)} onRemove={setDeleteAccount} />
+                  <Show when={deleteAccount()}>
+                    {(account) => <RemoveSpace account space={account()} onClose={() => setDeleteAccount()} onDone={() => {
+                      const current = account().id === p.space.id;
+                      setDeleteAccount();
+                      if (current) p.onLeave();
+                      else p.refresh();
+                    }} />}
+                  </Show>
                 </Show>
                 <div class="list">
-                  <For each={[
+                  <For each={([
                     ["Оформление", Palette, "Тема, обои, размер текста"],
                     ["Голос и видео", Mic, "Микрофон, камера, громкость"],
                     ["Связь", Wifi, "Серверы, почтовый ящик" + (android || simple() ? "" : ", якорь")],
                     ["Приложение", Monitor, android ? "Обновления" : "Автозапуск, трей, обновления"],
                     ["Устройства", Smartphone, "Телефон и ПК как один аккаунт"],
                     ["Конфиденциальность", EyeOff, "Время захода, звонки, прочтение, поиск"],
-                    ["Вход", LockIcon, "Пароль при запуске"],
+                    ["Вход", LockIcon, "Пароль при открытии аккаунта"],
                     ["Резервная копия", Archive, "Копия, восстановление, экспорт чата"],
                     ["Другие способы", Layers, "Режим пространств, свой сервер"],
                     [simple() ? "Данные" : "Пространство", Database, "Хранение, удаление"],
-                  ] as [string, typeof Mic, string][]}>
+                  ] as [string, typeof Mic, string][]).filter(([title]) => !archiveOnly() || ["Оформление", "Приложение", "Вход", "Резервная копия", "Данные", "Пространство"].includes(title))}>
                     {([t, Icon, hint]) => (
                       <button class="row item" onClick={() => openSub(t)}>
                         <Icon size={22} />
@@ -1731,7 +1819,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
                     <p class="muted">Зашифрованная база хранится здесь:</p>
                     <code class="path">{p.dir}</code>
                     <div class="actions">
-                      <Show when={!simple()}><button onClick={() => afterCall(p.onLeave)}><LogOut size={18} /> Сменить пространство</button></Show>
+                      <Show when={!simple() || archiveOnly()}><button onClick={() => afterCall(p.onLeave)}><LogOut size={18} /> {archiveOnly() ? "К списку аккаунтов и копий" : "Сменить пространство"}</button></Show>
                       <button class="danger" onClick={() => setDel(true)}><Trash2 size={18} /> Удалить с этого устройства</button>
                     </div>
                     <Show when={del()}>
@@ -1748,7 +1836,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
       <Show when={!(personal() && !chat()) && { c: chat() }} keyed
         fallback={<section class="chat"><div class="msgs"><p class="empty muted">Выберите чат или контакт</p></div></section>}>
         {(k) => (
-          <Chat chat={k.c} msgs={msgs()} members={members().length} me={members().find((m) => m.me)?.id ?? ""} admin={members().some((m) => m.me && m.admin)}
+          <Chat chat={k.c} title={chatName(k.c)} readOnly={archiveOnly() || !!rows().find((r) => r.id === k.c)?.readOnly} msgs={msgs()} members={members().length} me={members().find((m) => m.me)?.id ?? ""} admin={members().some((m) => m.me && m.admin)}
             peers={peers()} back={() => history.back()} reload={reload} inCall={!!active()} onCall={(v) => startCall(v)} callErr={callErr()}
             openChat={openChat} onJoin={acceptCall} muted={!!rows().find((r) => r.id === k.c)?.muted} onMute={toggleMute}
             onProfile={() => setProfile(k.c)} onMention={setProfile} onDelete={() => deleteChat(k.c, false)} />
@@ -1981,7 +2069,7 @@ const same = (a?: Msg, b?: Msg) =>
   !!a && !!b && !a.call && !b.call && !a.service && !b.service && a.mine === b.mine && (a.mine || a.author === b.author)
   && dayKey(a.ts) === dayKey(b.ts) && Math.abs(b.ts - a.ts) < 600_000;
 // The node writes «включил(а) …»; own lines read «Вы включили …».
-const serviceText = (m: Msg) => (m.mine ? `Вы ${m.text.replace("ил(а)", "или")}` : `${nameOf(m.author)} ${m.text}`);
+const serviceText = (m: Msg) => (m.mine ? `Вы ${m.text.replace("ил(а)", "или")}` : `${authorName(m)} ${m.text}`);
 const TTLS: [number, string][] = [[0, "Выкл"], [86_400, "1 день"], [604_800, "1 неделя"], [2_592_000, "1 месяц"]];
 const plain = (m: Msg) => m.text || (m.media ? label(m.media) : "");
 type Dialog = { kind: "delete" | "forward"; ids: string[] };
@@ -1990,7 +2078,7 @@ const isPhoto = (path: string) => /\.(jpe?g|png|webp)$/i.test(path);
 const isVideo = (path: string) => /\.(mp4|m4v|webm|mov|mkv)$/i.test(path);
 
 function Chat(p: {
-  chat: string; msgs: Msg[]; members: number; me: string; admin: boolean; peers: number; back: () => void; reload: () => Promise<void>;
+  chat: string; title: string; readOnly: boolean; msgs: Msg[]; members: number; me: string; admin: boolean; peers: number; back: () => void; reload: () => Promise<void>;
   inCall: boolean; onCall: (video: boolean) => void; callErr: string; openChat: (id: string) => void; onJoin: (c: CallView) => void;
   muted: boolean; onMute: (on: boolean) => void; onProfile: () => void; onMention: (id: string) => void; onDelete: () => void;
 }) {
@@ -2012,7 +2100,7 @@ function Chat(p: {
   const [atBottom, setAtBottom] = createSignal(true);
   const [fresh, setFresh] = createSignal(0);
   const [pinIx, setPinIx] = createSignal(0);
-  const name = (id: string) => (id === p.me ? "Вы" : nameOf(id));
+  const name = (id: string) => id === p.me ? "Вы" : memberOf(id)?.name || p.msgs.find((m) => m.author === id && m.authorName)?.authorName || (p.readOnly ? "Собеседник" : nameOf(id));
   const shown = () => {
     const ids = new Set(p.msgs.map((m) => m.id));
     const live = p.msgs.filter((m) => !m.ttl || m.ts + m.ttl * 1000 > clock());
@@ -2122,7 +2210,7 @@ function Chat(p: {
     pressTimer = window.setTimeout(() => ((held = true), (touch = undefined), setMenu({ m, x, y })), 500);
   };
   const swipeMove = (e: PointerEvent, m: Msg) => {
-    if (!touch) return;
+    if (!touch || p.readOnly) return;
     const dx = e.clientX - touch.x;
     // A resting finger jitters: only a real move cancels the hold.
     if (!swipe() && Math.hypot(dx, e.clientY - touch.y) < 10) return;
@@ -2147,7 +2235,7 @@ function Chat(p: {
       e.preventDefault();
       return toggle(m);
     }
-    if (m.id.startsWith("tmp-") || (e.target as Element).closest("button, a, img:not(.sticker-img), video, .wave")) return;
+    if (p.readOnly || m.id.startsWith("tmp-") || (e.target as Element).closest("button, a, img:not(.sticker-img), video, .wave")) return;
     const double = tap.id === m.id && e.timeStamp - tap.at < 350;
     tap = { id: double ? "" : m.id, at: e.timeStamp };
     if (double) act(invoke("react", { id: headOf(m).id, emoji: "❤️" }));
@@ -2225,6 +2313,7 @@ function Chat(p: {
     onCleanup(() => ro.disconnect());
     createEffect(() => (msgSize(), queueMicrotask(() => (fit(), bottom()))));
     const un = await getCurrentWebview().onDragDropEvent((e) => {
+      if (p.readOnly) return;
       if (e.payload.type === "drop") {
         setDrag(false);
         sendFiles(e.payload.paths);
@@ -2232,6 +2321,7 @@ function Chat(p: {
     });
     // Ctrl+V of a screenshot or copied files: the same as attaching them.
     const paste = async (e: ClipboardEvent) => {
+      if (p.readOnly) return;
       const files = [...(e.clipboardData?.files ?? [])];
       if (!files.length) return;
       e.preventDefault();
@@ -2419,6 +2509,7 @@ function Chat(p: {
     if (near()) setFresh(0);
   };
   const grow = () => {
+    if (!input?.isConnected) return;
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
   };
@@ -2455,20 +2546,21 @@ function Chat(p: {
     people: () => (p.chat ? [] : people()), text, input: () => input, avatar: (id) => <Avatar id={id} />,
     insert: (t, caret) => (setText(t), (input.value = t), input.focus(), input.setSelectionRange(caret, caret), grow()),
   });
-  const canAll = (ids: string[]) => p.admin || ids.every((id) => p.msgs.find((m) => m.id === id)?.mine);
+  const canAll = (ids: string[]) => !p.readOnly && (p.admin || ids.every((id) => p.msgs.find((m) => m.id === id)?.mine));
   return (
     <section class="chat">
       <Show when={sel().length} fallback={<header class="bar">
         <button class="icon back" onClick={p.back} title="Назад"><ArrowLeft size={20} /></button>
-        {p.chat ? <Avatar id={p.chat} dot onClick={p.onProfile} /> : <div class="avatar group small-av"><Users size={18} /></div>}
-        <div class="grow ellipsis" classList={{ link: !!p.chat }} onClick={() => p.chat && p.onProfile()}>
-          <b>{p.chat ? nameOf(p.chat) : groupName()}</b>
+        {p.chat ? <Avatar id={p.chat} dot={!p.readOnly} onClick={p.readOnly ? undefined : p.onProfile} /> : <div class="avatar group small-av"><Users size={18} /></div>}
+        <div class="grow ellipsis" classList={{ link: !!p.chat && !p.readOnly }} onClick={() => p.chat && !p.readOnly && p.onProfile()}>
+          <b>{p.title}</b>
           <div class="muted small ellipsis" classList={{ typing: !!typingText(p.chat), online: !!memberOf(p.chat)?.online }} title={p.chat ? linkText(memberOf(p.chat)) : ""}>
-            {typingText(p.chat) || (p.chat ? presence(memberOf(p.chat)) : `${p.members} участн.`)}
+            {p.readOnly ? "История переписки" : typingText(p.chat) || (p.chat ? presence(memberOf(p.chat)) : `${p.members} участн.`)}
           </div>
         </div>
-        <button class="icon" disabled={p.inCall || p.members < 2} onClick={() => p.onCall(false)}
+        <Show when={!p.readOnly}><button class="icon" disabled={p.inCall || p.members < 2} onClick={() => p.onCall(false)}
           title={p.chat ? "Звонок" : "Групповой звонок"}><Phone size={20} /></button>
+        </Show>
         <button class="icon" onClick={() => (setTtlPick(false), setMore(true), invoke<number>("timer", { chat: p.chat }).then(setTtl, () => {}))}
           title="Ещё"><EllipsisVertical size={20} /></button>
         <Show when={more()}>
@@ -2480,16 +2572,18 @@ function Chat(p: {
                     <Timer size={18} /> <span class="grow">{l}</span>{secs === ttl() && <Check size={16} />}</button>}
                 </For>
               }>
-              <button disabled={p.inCall || p.members < 2} onClick={() => p.onCall(true)}><Video size={18} /> {p.chat ? "Видеозвонок" : "Групповой видеозвонок"}</button>
               <button onClick={() => setQuery(query() === undefined ? "" : undefined)}><Search size={18} /> Поиск</button>
+              <Show when={!p.readOnly}>
+              <button disabled={p.inCall || p.members < 2} onClick={() => p.onCall(true)}><Video size={18} /> {p.chat ? "Видеозвонок" : "Групповой видеозвонок"}</button>
               <button onClick={() => p.onMute(!p.muted)}>{p.muted ? <><Bell size={18} /> Включить уведомления</> : <><BellOff size={18} /> Без звука</>}</button>
               <button onClick={(e) => (e.stopPropagation(), setTtlPick(true))}>
                 <Timer size={18} /> <span class="grow">Автоудаление</span><span class="muted">{TTLS.find(([s]) => s === ttl())?.[1] ?? `${ttl()} с`}</span></button>
               <Show when={p.chat}>
                 <button onClick={p.onProfile}><Users size={18} /> Профиль</button>
-                <button class="del" onClick={p.onDelete}><Trash2 size={18} /> Удалить чат</button>
               </Show>
               <div class="muted small more-net"><NetDot n={p.peers} /><Show when={p.chat}><div>{linkText(memberOf(p.chat))}</div></Show></div>
+              </Show>
+              <Show when={p.chat}><button class="del" onClick={p.onDelete}><Trash2 size={18} /> Удалить чат</button></Show>
               </Show>
             </div>
           </div>
@@ -2544,8 +2638,8 @@ function Chat(p: {
                   {m.service ? <div class="call-line"><Timer size={14} />{serviceText(m)}</div> : m.call ? (
                     <div class="call-line" classList={{ missed: m.call.missed }}>
                       {m.call.missed ? <PhoneMissed size={14} /> : m.call.video ? <Video size={14} /> : <Phone size={14} />}
-                      {m.mine || p.chat ? "" : `${nameOf(m.author)} · `}{callLabel(m.call)} · {time(m.ts)}
-                      <Show when={m.call.active && !p.inCall}><button class="link" onClick={() => p.onJoin(m.call!)}>Присоединиться</button></Show>
+                      {m.mine || p.chat ? "" : `${authorName(m)} · `}{callLabel(m.call)} · {time(m.ts)}
+                      <Show when={!p.readOnly && m.call.active && !p.inCall}><button class="link" onClick={() => p.onJoin(m.call!)}>Присоединиться</button></Show>
                     </div>
                   ) : (
                     <div class="msg" data-id={items().map((x) => x.id).join(" ")}
@@ -2572,7 +2666,7 @@ function Chat(p: {
                       <div class="bubble">
                         <Show when={!m.mine && !p.chat && !same(prev(), m)}>
                           <div class="author link" style={{ color: `hsl(${colorOf(m.author)} 50% 50%)` }} title="Написать лично"
-                            onClick={(e) => (e.stopPropagation(), p.openChat(m.author))}>{nameOf(m.author)}</div>
+                            onClick={(e) => (e.stopPropagation(), p.openChat(m.author))}>{authorName(m)}</div>
                         </Show>
                         <Show when={m.fwd}><div class="fwd">Переслано от <b>{m.fwd}</b></div></Show>
                         <Show when={m.reply}>
@@ -2594,12 +2688,12 @@ function Chat(p: {
                             {re() ? head().text.split(re()!).map((s, i) => (i % 2 ? <mark>{rich(s)}</mark> : rich(s))) : p.chat ? rich(head().text) : mentionText(head().text, people(), p.onMention)}
                           </span>
                         </Show>
-                        <Show when={joinLink(head().text ?? "")}><JoinGroup text={head().text} mine={m.mine} /></Show>
+                        <Show when={!p.readOnly && joinLink(head().text ?? "")}><JoinGroup text={head().text} mine={m.mine} /></Show>
                         <Show when={reactionsOf(m).length}>
                           <div class="reacts">
                             <For each={reactionsOf(m)}>
                               {([e, { who, id }]) => (
-                                <button classList={{ on: who.includes(p.me) }} title={who.map(name).join(", ")}
+                                <button disabled={p.readOnly} classList={{ on: who.includes(p.me) }} title={who.map(name).join(", ")}
                                   onClick={(ev) => (ev.stopPropagation(), act(invoke("react", { id, emoji: e })))}>
                                   {rich(e)} {who.length}
                                 </button>
@@ -2612,7 +2706,7 @@ function Chat(p: {
                           <Show when={items().some((x) => x.pinned)}><Pin size={11} /></Show>
                           <Show when={items().some((x) => x.edited)}><span>изменено</span></Show>
                           {time(m.ts)}
-                          <Show when={m.mine}>
+                          <Show when={m.mine && !p.readOnly}>
                             <Switch>
                               <Match when={status() === 0}><span title="Отправляется"><Clock size={14} /></span></Match>
                               <Match when={status() === 1}><span title="Отправлено"><Check size={14} /></span></Match>
@@ -2642,17 +2736,19 @@ function Chat(p: {
           return (
           <div class="overlay" onClick={() => setMenu(undefined)} onContextMenu={(e) => (e.preventDefault(), setMenu(undefined))}>
             <div class="menu" style={{ left: `${Math.min(mn().x, innerWidth - 210)}px`, top: `${Math.min(mn().y, innerHeight - 350)}px` }}>
+              <Show when={!p.readOnly}>
               <div class="emojis">
                 <For each={["👍", "❤️", "😂", "😮", "😢", "🔥"]}>
                   {(e) => <button onClick={() => act(invoke("react", { id: head().id, emoji: e }))}><Emoji e={e} /></button>}
                 </For>
               </div>
               <button onClick={() => startReply(head())}><Reply size={16} /> Ответить</button>
-              <Show when={plain(head())}><button onClick={() => copy([head()])}><Copy size={16} /> Копировать</button></Show>
               <Show when={mn().m.mine && !head().sticker}><button onClick={() => startEdit(head())}><Pencil size={16} /> Редактировать</button></Show>
               <button onClick={() => act(invoke("pin", { id: (pinnedOne() ?? head()).id, pinned: !pinnedOne() }))}>
                 {pinnedOne() ? <PinOff size={16} /> : <Pin size={16} />} {pinnedOne() ? "Открепить" : "Закрепить"}
               </button>
+              </Show>
+              <Show when={plain(head())}><button onClick={() => copy([head()])}><Copy size={16} /> Копировать</button></Show>
               <button onClick={() => setDlg({ kind: "forward", ids: ids() })}><Forward size={16} /> Переслать</button>
               <button onClick={() => setSel(ids())}><CircleCheck size={16} /> Выделить</button>
               <button class="del" onClick={() => setDlg({ kind: "delete", ids: ids() })}><Trash2 size={16} /> Удалить</button>
@@ -2743,6 +2839,7 @@ function Chat(p: {
           <button class="icon" onClick={cancelCompose} title="Отмена (Esc)"><X size={18} /></button>
         </div>
       </Show>
+      <Show when={!p.readOnly}>
       <input ref={picker} type="file" multiple hidden onChange={pick} />
       <div class="composer">
         <button class="icon" onClick={attach} title="Прикрепить файл (или перетащите в окно)"><Paperclip size={22} /></button>
@@ -2816,6 +2913,7 @@ function Chat(p: {
           </button>
         </Show>
       </div>
+      </Show>
     </section>
   );
 }

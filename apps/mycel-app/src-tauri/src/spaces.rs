@@ -10,6 +10,9 @@ use std::sync::Mutex;
 pub struct Space {
     pub id: String,
     pub name: String,
+    /// Imported history without its original MLS group; it must remain read-only.
+    #[serde(default, rename = "archiveOnly")]
+    pub archive_only: bool,
     /// Chats without notifications on this device (the UI's chat ids).
     #[serde(default)]
     pub muted: Vec<String>,
@@ -91,6 +94,7 @@ impl List {
                     Space {
                         id: "main".into(),
                         name: "Моё пространство".into(),
+                        archive_only: false,
                         muted: vec![],
                         pinned: vec![],
                         archived: vec![],

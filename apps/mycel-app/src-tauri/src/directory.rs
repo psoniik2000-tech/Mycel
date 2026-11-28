@@ -171,6 +171,7 @@ async fn side_space(app: &AppHandle, st: &App, name: &str) -> R<(String, Arc<Nod
         l.spaces.push(spaces::Space {
             id: id.clone(),
             name: name.trim().chars().take(64).collect(),
+            archive_only: false,
             muted: vec![],
             pinned: vec![],
             archived: vec![],

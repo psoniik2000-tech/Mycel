@@ -1,7 +1,7 @@
 // Usernames on the main server and Telegram-style groups (DESIGN.md §4.6).
 import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
-import { AtSign, Camera, Check, CircleUser, Hash, LogIn, MessageCircle, Plus, QrCode, UserPlus, Users, X } from "lucide-solid";
+import { AtSign, Camera, Check, CircleUser, Hash, LogIn, MessageCircle, Plus, QrCode, Trash2, UserPlus, Users, X } from "lucide-solid";
 import { rich } from "./rich";
 import { groupTitle } from "./simple";
 
@@ -28,6 +28,7 @@ export const validUsername = (u: string) => /^[a-z0-9_]{5,32}$/.test(norm(u));
 const userKey = (space: string) => `dir_user:${space}`;
 // UI id ("" = me) -> @username (null: none), per run.
 const names = new Map<string, Promise<string | null>>();
+export const clearUsernames = () => names.clear();
 
 /** Registers (or renames to) `username`; the server's answer pins its id on first use. */
 export async function register(space: string, username: string) {
@@ -65,19 +66,22 @@ export function Username(p: { id: string; me?: boolean }) {
 
 /** Another device of an account: a `mycel://device/` link (QR or pasted) brings the account,
  *  its name, chats and history; the @username is the account's (§4.4, §4.6). */
-function DeviceLogin(p: { space: string; onDone: () => void; onBack: () => void; scan?: () => Promise<string> }) {
+function DeviceLogin(p: { space: string; onDone: () => Promise<void>; onBack: () => void; scan?: () => Promise<string>; onCancel?: () => void; canceling: boolean }) {
   const [link, setLink] = createSignal("");
   const [err, setErr] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const go = async (e: Event) => {
     e.preventDefault();
+    if (busy() || p.canceling) return;
+    const url = link().trim();
+    if (!url.startsWith("mycel://device/")) return setErr("Вставьте ссылку из раздела «Устройства»");
     setBusy(true);
     setErr("");
     try {
-      await invoke("join", { link: link().trim() });
+      await invoke("join", { link: url });
       const u = await invoke<string | null>("dir_name_of", { server: server(), id: "" }).catch(() => null);
       if (u) localStorage.setItem(userKey(p.space), u), names.set("", Promise.resolve(u));
-      p.onDone();
+      await p.onDone();
     } catch (e) {
       setErr(errText(e));
     }
@@ -86,7 +90,7 @@ function DeviceLogin(p: { space: string; onDone: () => void; onBack: () => void;
   return (
     <form class="card intro" onSubmit={go}>
       <h1>Вход по QR или ссылке</h1>
-      <p class="muted">На устройстве, где вы уже вошли: Настройки → Устройства → Добавить устройство. Отсканируйте QR или вставьте ссылку</p>
+      <p class="muted">На основном устройстве откройте Настройки → Устройства → Добавить устройство. Отсканируйте QR или вставьте ссылку.</p>
       <textarea rows={3} placeholder="mycel://device/…" value={link()} onInput={(e) => setLink(e.currentTarget.value)} autofocus />
       <Show when={p.scan}>
         <button type="button" disabled={busy()} onClick={async () => {
@@ -100,12 +104,15 @@ function DeviceLogin(p: { space: string; onDone: () => void; onBack: () => void;
       <Show when={err()}><p class="error">{err()}</p></Show>
       <button class="primary" disabled={busy() || !link().trim()}>{busy() ? "Входим… Mycel на том устройстве должен быть открыт" : "Войти"}</button>
       <button type="button" class="link" disabled={busy()} onClick={p.onBack}>Назад</button>
+      <Show when={p.onCancel}>
+        <button type="button" disabled={busy() || p.canceling} onClick={() => p.onCancel?.()}>Отмена</button>
+      </Show>
     </form>
   );
 }
 
 /** First start: name and @username, a personal space made silently. `onOther`: the old ways. */
-export function QuickStart(p: { space: string; onDone: () => void; onOther: () => void; color: number; scan?: () => Promise<string> }) {
+export function QuickStart(p: { space: string; onDone: () => Promise<void>; onOther: () => void; color: number; scan?: () => Promise<string>; onCancel?: () => void; canceling: boolean }) {
   const [device, setDevice] = createSignal(false);
   const [name, setName] = createSignal("");
   const [user, setUser] = createSignal("");
@@ -114,6 +121,7 @@ export function QuickStart(p: { space: string; onDone: () => void; onOther: () =
   const [made, setMade] = createSignal(false);
   const go = async (e: Event) => {
     e.preventDefault();
+    if (busy() || p.canceling) return;
     setBusy(true);
     setErr("");
     try {
@@ -123,14 +131,14 @@ export function QuickStart(p: { space: string; onDone: () => void; onOther: () =
         setMade(true);
       }
       await register(p.space, user());
-      p.onDone();
+      await p.onDone();
     } catch (e) {
       setErr(errText(e));
     }
     setBusy(false);
   };
   return (
-    <Show when={!device()} fallback={<DeviceLogin space={p.space} onDone={p.onDone} onBack={() => setDevice(false)} scan={p.scan} />}>
+    <Show when={!device()} fallback={<DeviceLogin space={p.space} onDone={p.onDone} onBack={() => setDevice(false)} scan={p.scan} onCancel={p.onCancel} canceling={p.canceling} />}>
     <form class="card intro" onSubmit={go}>
       <h1>Добро пожаловать</h1>
       <p class="muted">Имя видят ваши собеседники, а по имени пользователя вас можно найти в поиске</p>
@@ -140,11 +148,17 @@ export function QuickStart(p: { space: string; onDone: () => void; onOther: () =
       <Show when={err()}><p class="error">{err()}</p></Show>
       <button class="primary" disabled={busy() || !name().trim() || !validUsername(user())}>{busy() ? "Регистрируем…" : "Начать"}</button>
       <Show when={made() && err()}>
-        <button type="button" onClick={p.onDone}>Продолжить без имени пользователя</button>
+        <button type="button" disabled={busy() || p.canceling} onClick={async () => {
+          setBusy(true);
+          try { await p.onDone(); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+        }}>Продолжить без имени пользователя</button>
       </Show>
       <Show when={!made()}>
         <button type="button" onClick={() => setDevice(true)}><QrCode size={18} /> Войти по QR или ссылке</button>
         <button type="button" class="link" onClick={p.onOther}>Другие способы</button>
+      </Show>
+      <Show when={p.onCancel}>
+        <button type="button" disabled={busy() || p.canceling} onClick={() => p.onCancel?.()}>Отмена</button>
       </Show>
     </form>
     </Show>
@@ -176,22 +190,37 @@ export function DirSearch(p: { q: string; onOpen: (chat: string) => void }) {
   const [rows, setRows] = createSignal<[string, string][]>([]);
   const [err, setErr] = createSignal("");
   const [adding, setAdding] = createSignal("");
+  const [slow, setSlow] = createSignal(false);
   createEffect(() => {
     const q = norm(p.q);
     setErr("");
-    if (q.length < 2 || !/^[a-z0-9_]+$/.test(q)) return setRows([]);
-    const t = setTimeout(() => invoke<[string, string][]>("dir_search", { server: server(), prefix: q }).then(setRows, (e) => (setRows([]), setErr(errText(e)))), 400);
-    onCleanup(() => clearTimeout(t));
+    setRows([]);
+    if (q.length < 2 || !/^[a-z0-9_]+$/.test(q)) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      invoke<[string, string][]>("dir_search", { server: server(), prefix: q }).then(
+        (found) => { if (active) setRows(found); },
+        (e) => { if (active) setErr(errText(e)); },
+      );
+    }, 400);
+    onCleanup(() => {
+      active = false;
+      clearTimeout(timer);
+    });
   });
   const add = async (u: string) => {
     setAdding(u);
     setErr("");
+    const timer = setTimeout(() => setSlow(true), 8000);
     try {
       p.onOpen(await invoke<string>("dir_add", { server: server(), username: u }));
     } catch (e) {
       setErr(errText(e));
+    } finally {
+      clearTimeout(timer);
+      setSlow(false);
+      setAdding("");
     }
-    setAdding("");
   };
   return (
     <Show when={rows().length || err()}>
@@ -207,7 +236,8 @@ export function DirSearch(p: { q: string; onOpen: (chat: string) => void }) {
           </button>
         )}
       </For>
-      <Show when={err()}><p class="muted small pad">{err()}</p></Show>
+      <Show when={slow()}><p class="muted small pad" role="status">Пытаемся связаться с устройством. У собеседника Mycel должен быть открыт.</p></Show>
+      <Show when={err()}><p class="muted small pad" role="alert">{err()}</p></Show>
     </Show>
   );
 }
@@ -252,7 +282,7 @@ export function UsernameSettings(p: { space: string }) {
   );
 }
 
-type SpaceRow = { id: string; name: string };
+type SpaceRow = { id: string; name: string; archiveOnly?: boolean };
 const spacesChanged = () => window.dispatchEvent(new Event("mycel-spaces"));
 
 /** Groups (other spaces) as rows in the chat list: a tap switches to one. */
@@ -286,23 +316,24 @@ export function SpaceRows(p: { current: string; personal: string; groupsOnly?: b
 /** Settings top, like Telegram: this device's accounts (personal spaces, each with its own
  *  @username and chats), a tap switches; «Добавить аккаунт» starts a new one. */
 // shortcut: only the open account runs, others catch up from the mailbox when opened; groups are listed for every account.
-export function Accounts(p: { current: string; personal: string; myName?: string | null; onEnter: (id: string) => void; onAdd: () => void }) {
-  const [list, setList] = createSignal<SpaceRow[]>([]);
+export function Accounts<T extends SpaceRow>(p: { current: string; accounts: T[]; myName?: string | null; onEnter: (id: string) => void; onAdd: () => void; onRemove: (account: T) => void }) {
   createEffect(() => p.myName && localStorage.setItem(`acct_name:${p.current}`, p.myName));
-  onMount(() => invoke<{ spaces: SpaceRow[] }>("status").then((s) => setList(s.spaces.filter((x) => x.name === p.personal))));
   const label = (id: string, i: number) => localStorage.getItem(`acct_name:${id}`) || `Аккаунт ${i + 1}`;
   return (
     <div class="list">
-      <For each={list()}>
+      <For each={p.accounts}>
         {(a, i) => (
-          <button class="row item" disabled={a.id === p.current} onClick={() => p.onEnter(a.id)}>
-            <CircleUser size={22} />
-            <div class="grow">
-              <div>{label(a.id, i())}</div>
-              <div class="muted small ellipsis">{localStorage.getItem(userKey(a.id)) ? `@${localStorage.getItem(userKey(a.id))}` : "без имени пользователя"}</div>
-            </div>
-            <Show when={a.id === p.current}><Check size={18} /></Show>
-          </button>
+          <div class="row">
+            <button class="row item grow" disabled={a.id === p.current} onClick={() => p.onEnter(a.id)}>
+              <CircleUser size={22} />
+              <div class="grow">
+                <div>{a.archiveOnly ? "Копия переписки" : a.id === p.current && p.myName ? p.myName : label(a.id, i())}</div>
+                <Show when={!a.archiveOnly}><div class="muted small ellipsis">{localStorage.getItem(userKey(a.id)) ? `@${localStorage.getItem(userKey(a.id))}` : "без имени пользователя"}</div></Show>
+              </div>
+              <Show when={a.id === p.current}><Check size={18} /></Show>
+            </button>
+            <button class="icon" aria-label={`Удалить ${label(a.id, i())} с этого устройства`} title="Удалить с этого устройства" onClick={() => p.onRemove(a)}><Trash2 size={18} /></button>
+          </div>
         )}
       </For>
       <button class="row item" onClick={p.onAdd}>
