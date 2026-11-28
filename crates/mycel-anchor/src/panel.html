@@ -50,6 +50,14 @@
     </div>
   </section>
   <section>
+    <h2>Имена пользователей</h2>
+    <div class="row">
+      <input id="releasedName" placeholder="@имя" size="28" maxlength="33">
+      <button id="releaseName">Освободить имя</button>
+    </div>
+    <p class="muted" id="releaseCluster" hidden>Если имя есть на других серверах кластера, освободите его и там.</p>
+  </section>
+  <section>
     <h2>Кластер</h2>
     <p class="muted">Другие главные серверы, которые работают вместе с этим: копируют друг у друга имена, а приложения пользуются всеми — если один выключен, работают остальные. Добавьте ссылку того сервера здесь, а ссылку этого — в его панели.</p>
     <table id="cluster"></table>
@@ -82,6 +90,7 @@ async function load() {
     ["Push-уведомления", s.push ? "включены" : "выключены (нет fcm.json)"], ["Имён в каталоге", s.names], ["Данные", gb(s.bytes) + " — " + s.dir]];
   $("status").replaceChildren(...rows.flatMap(([k, v]) => { const a = document.createElement("span"), b = document.createElement("span"); a.textContent = k; b.innerHTML = ""; const c = document.createElement("code"); c.textContent = v; b.append(c); return [a, b]; }));
   showCluster(s.cluster);
+  $("releaseCluster").hidden = !s.cluster.length;
   $("openNote").textContent = s.allow.length ? "Сервер закрыт: пользоваться могут только эти аккаунты." : "Список пуст — сервер открыт для всех. Добавьте кого-нибудь, чтобы закрыть.";
   $("allow").replaceChildren(...s.allow.map((e) => {
     const tr = document.createElement("tr"), a = document.createElement("td"), b = document.createElement("td"), c = document.createElement("td");
@@ -107,6 +116,22 @@ $("addPeer").onclick = async () => {
   if (!v) return;
   try { await call("POST", "/api/cluster-add", v); $("peer").value = ""; say("Добавлен. Не забудьте добавить этот сервер в панели того."); load(); }
   catch (e) { say(e.message); }
+};
+$("releaseName").onclick = async () => {
+  const name = $("releasedName").value.trim().toLowerCase().replace(/^@/, "");
+  if (!/^[a-z0-9_]{5,32}$/.test(name)) return say("Введите имя пользователя: 5–32 знака, латиница, цифры и _.");
+  if (!confirm(`Освободить @${name}? Прежний аккаунт больше не сможет зарегистрировать это имя на этом сервере.`)) return;
+  $("releaseName").disabled = true;
+  try {
+    const removed = await (await call("POST", "/api/release-username", name)).json();
+    say(removed ? `Имя @${name} освобождено` : `Имя @${name} отсутствует на этом сервере`);
+    if (removed) $("releasedName").value = "";
+    await load();
+  } catch (e) {
+    say(e.message);
+  } finally {
+    $("releaseName").disabled = false;
+  }
 };
 async function checkUpdate() {
   try {

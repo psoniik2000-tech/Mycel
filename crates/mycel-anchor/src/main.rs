@@ -188,7 +188,7 @@ async fn run(clicked: bool) -> Result<()> {
         if std::env::var_os("MYCEL_RESTARTED").is_some() {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        let s = mycel_core::spawn_anchor(url, &dir).await?;
+        let s = std::sync::Arc::new(mycel_core::spawn_anchor(url, &dir).await?);
         let id = s.dir_id().context("directory did not start")?;
         println!(
             "main server up: {url}#{id}
@@ -208,6 +208,7 @@ data in {}; pushes {}; allowlist: {}; Ctrl+C to stop",
         if panel_port != 0 {
             let p = panel::Panel {
                 dir: dir.clone(),
+                server: s.clone(),
                 url: url.to_string(),
                 id: id.to_string(),
                 started: std::time::Instant::now(),

@@ -3104,6 +3104,14 @@ impl RelayServer {
         self.dir.as_ref().map(|d| d.id())
     }
 
+    /// Releases an account name locally through the server's administration panel.
+    pub fn release_username(&self, name: &str) -> Result<bool> {
+        self.dir
+            .as_ref()
+            .context("directory is unavailable")?
+            .release_username(name)
+    }
+
     /// Waits until the accept loop stops.
     pub async fn join(&mut self) -> Result<(), tokio::task::JoinError> {
         (&mut self.task).await

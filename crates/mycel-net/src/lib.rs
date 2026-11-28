@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-pub use iroh::endpoint::Connection;
+pub use iroh::endpoint::{Connection, SendStream};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 pub use iroh_tickets::endpoint::EndpointTicket;
 

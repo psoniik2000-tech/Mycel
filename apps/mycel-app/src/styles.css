@@ -483,11 +483,18 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .icon.mic { position: relative; flex: none; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
 /* The press targets the button itself, not the icon: a finger's capture never moves between them. */
 .icon.mic > * { pointer-events: none; }
+.icon.mic.arming { animation: mic-hold .2s ease-out forwards; }
+@keyframes mic-hold { to { scale: .88; } }
 /* A tap on a touch screen must not leave the button looking selected. */
 @media (hover: none) { .icon.mic:hover:not(.live) { background: none; } }
 .icon.mic.live { position: absolute; right: 8px; bottom: 8px; z-index: 6; width: 64px; height: 64px; padding: 0; display: grid; place-items: center;
   outline: none; background: var(--danger); color: #fff; animation: rec-pop .15s ease-out; }
 @keyframes rec-pop { from { scale: .6; } }
+.recording { animation: rec-in .18s ease-out; }
+@keyframes rec-in { from { opacity: 0; transform: translateX(8px); } }
+@media (prefers-reduced-motion: reduce) {
+  .icon.mic.arming, .icon.mic.live, .recording, .recording .dot { animation: none; }
+}
 .icon.mic .halo { display: none; position: absolute; inset: 0; border-radius: 50%; background: rgb(196 69 47 / 35%); z-index: -1; pointer-events: none; }
 .icon.mic.live .halo { display: block; }
 /* Centred above the live circle. */

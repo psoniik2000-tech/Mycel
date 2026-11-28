@@ -9,17 +9,17 @@ export function openStream(video: boolean): Promise<MediaStream> {
 }
 
 // `stream`: WebView capture (its level comes from it); `level`: the system recorder's peak, 0..1.
-export type Recording = { stream?: MediaStream; level?: () => Promise<number>; mime: string; started: number; stop: () => Promise<Blob>; cancel: () => void };
+export type Recording = { stream?: MediaStream; level?: () => Promise<number>; mime: string; started: number; stop: () => Promise<Blob>; cancel: () => void | Promise<void> };
 
 /** Android voice note by the system recorder (Rust `voice_*`, Voice.kt): starts in ~0.1 s, WebView capture takes up to 1 s. */
 export async function recordNative(): Promise<Recording> {
   const mime = await invoke<string>("voice_start");
   return {
     mime,
-    started: Date.now(),
+    started: performance.now(),
     level: () => invoke<number>("voice_level").then((v) => Math.min(1, Math.sqrt(v / 32767) * 1.5)),
     stop: async () => new Blob([await invoke<ArrayBuffer>("voice_stop", { keep: true })], { type: mime }),
-    cancel: () => void invoke("voice_stop", { keep: false }).catch(() => {}),
+    cancel: () => invoke("voice_stop", { keep: false }).then(() => {}, () => {}),
   };
 }
 
@@ -27,19 +27,30 @@ export async function recordNative(): Promise<Recording> {
 export async function record(video: boolean, opening = openStream(video)): Promise<Recording> {
   const stream = await opening;
   const mime = video ? "video/webm;codecs=vp8,opus" : "audio/webm;codecs=opus";
-  const rec = new MediaRecorder(stream, {
-    mimeType: mime,
-    audioBitsPerSecond: 24000,
-    ...(video ? { videoBitsPerSecond: 800_000 } : {}),
-  });
   const chunks: Blob[] = [];
-  rec.ondataavailable = (e) => chunks.push(e.data);
   const end = () => stream.getTracks().forEach((t) => t.stop());
-  rec.start(250);
+  let rec: MediaRecorder;
+  let started: number;
+  try {
+    rec = new MediaRecorder(stream, {
+      mimeType: mime,
+      audioBitsPerSecond: 24000,
+      ...(video ? { videoBitsPerSecond: 800_000 } : {}),
+    });
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    started = await new Promise<number>((done, fail) => {
+      rec.onstart = () => done(performance.now());
+      rec.onerror = fail;
+      rec.start(250);
+    });
+  } catch (e) {
+    end();
+    throw e;
+  }
   return {
     stream,
     mime,
-    started: Date.now(),
+    started,
     stop: () =>
       new Promise((done) => {
         rec.onstop = () => {
@@ -56,10 +67,11 @@ export async function record(video: boolean, opening = openStream(video)): Promi
 }
 
 /** 64 peak levels 0..255 of a recording (the voice message waveform). */
-export async function waveform(blob: Blob): Promise<number[]> {
+export async function analyzeVoice(blob: Blob): Promise<{ duration: number; wave: number[] } | undefined> {
   const ctx = new AudioContext();
   try {
-    const d = (await ctx.decodeAudioData(await blob.arrayBuffer())).getChannelData(0);
+    const audio = await ctx.decodeAudioData(await blob.arrayBuffer());
+    const d = audio.getChannelData(0);
     const step = Math.max(1, Math.floor(d.length / 64));
     const peaks = Array.from({ length: 64 }, (_, i) => {
       let m = 0;
@@ -67,9 +79,9 @@ export async function waveform(blob: Blob): Promise<number[]> {
       return m;
     });
     const max = Math.max(...peaks, 1e-3);
-    return peaks.map((p) => Math.round((p / max) * 255));
+    return { duration: Math.floor(audio.duration * 1000), wave: peaks.map((p) => Math.round((p / max) * 255)) };
   } catch {
-    return [];
+    return undefined;
   } finally {
     ctx.close();
   }

@@ -1954,6 +1954,9 @@ async fn send_rec(st: State<'_, App>, request: tauri::ipc::Request<'_>) -> R<Str
     let mime = h("mime");
     let mut m = blob_meta(&mime, None);
     m.duration_ms = h("duration").parse().ok();
+    if kind == MediaKind::Voice && (data.is_empty() || m.duration_ms.is_none_or(|ms| ms < 500)) {
+        return Err("Голосовое сообщение короче 0,5 секунды".into());
+    }
     let wave: Vec<u8> = h("wave")
         .split(',')
         .filter_map(|v| v.parse().ok())
@@ -2484,6 +2487,67 @@ async fn backup(
 /// Vault entry of the recovery phrase (never a space id).
 const PHRASE: &str = "recovery-phrase";
 
+#[tauri::command]
+async fn save_server_history(app: AppHandle, st: State<'_, App>, server: String) -> R<()> {
+    let node = st.node()?;
+    let root = data_dir(&app)?;
+    let phrase = vault::load(&root, PHRASE).ok_or("Сначала создайте фразу восстановления")?;
+    let (id, password) = {
+        let open = st.0.lock().unwrap();
+        let open = open.as_ref().ok_or("Откройте аккаунт")?;
+        (open.id.clone(), open.password.clone())
+    };
+    let list = spaces::List::load(&root).map_err(|e| e.to_string())?;
+    let space = list
+        .space(&id)
+        .filter(|space| !space.archive_only)
+        .ok_or("Откройте действующий аккаунт")?;
+    let name = space.name.clone();
+    let dir = spaces::dir(&root, &id);
+    let path = root.join(format!("archive-{}.tmp", spaces::new_id()));
+    let write_phrase = phrase.clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let result = mycel_core::backup::write_text(&path, &write_phrase, (&name, &dir, &password))
+            .and_then(|()| {
+                anyhow::ensure!(
+                    std::fs::metadata(&path)?.len() <= mycel_core::dir::history::MAX_ARCHIVE as u64,
+                    "Текстовая копия больше 16 МБ"
+                );
+                Ok(std::fs::read(&path)?)
+            });
+        let _ = std::fs::remove_file(path);
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)?;
+    node.upload_text_archive(&server, &phrase, bytes)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn restore_server_history(app: AppHandle, server: String, phrase: String) -> R<()> {
+    let phrase = mycel_core::backup::phrase(&phrase)
+        .map_err(|_| "Фраза неверна. Проверьте слова и их порядок")?;
+    let bytes = mycel_core::dir::history::download(&server, &phrase)
+        .await
+        .map_err(|e| {
+            if e.to_string() == "no text archive for this phrase" {
+                "На этом сервере нет копии для этой фразы".into()
+            } else {
+                err(e)
+            }
+        })?;
+    let path = data_dir(&app)?.join(format!("archive-{}.tmp", spaces::new_id()));
+    let result = match std::fs::write(&path, bytes) {
+        Ok(()) => restore_backup(app, path.to_string_lossy().into_owned(), phrase, true).await,
+        Err(e) => Err(e.to_string()),
+    };
+    let _ = std::fs::remove_file(path);
+    result
+}
+
 /// Settings → Резервная копия → Фраза восстановления: 24 new words, kept only after `set_phrase`.
 #[tauri::command]
 fn new_phrase() -> R<String> {
@@ -2784,6 +2848,8 @@ pub fn run() {
             unlock,
             backup,
             restore_backup,
+            save_server_history,
+            restore_server_history,
             new_phrase,
             set_phrase,
             has_phrase,

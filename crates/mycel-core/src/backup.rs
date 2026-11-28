@@ -12,8 +12,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
-use mycel_proto::Event;
+use mycel_proto::{Event, EventBody};
 use mycel_store::Store;
+use std::collections::HashSet;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -105,7 +106,22 @@ pub fn write(
     spaces: &[(&str, &Path, &str)],
     media: bool,
 ) -> Result<()> {
-    let res = write_inner(out, password, spaces, media);
+    write_file(out, password, spaces, media, false)
+}
+
+/// Writes a server backup with text and the metadata needed to display it.
+pub fn write_text(out: &Path, phrase: &str, space: (&str, &Path, &str)) -> Result<()> {
+    write_file(out, phrase, &[space], false, true)
+}
+
+fn write_file(
+    out: &Path,
+    password: &str,
+    spaces: &[(&str, &Path, &str)],
+    media: bool,
+    text_only: bool,
+) -> Result<()> {
+    let res = write_inner(out, password, spaces, media, text_only);
     if res.is_err() {
         let _ = std::fs::remove_file(out);
     }
@@ -117,6 +133,7 @@ fn write_inner(
     password: &str,
     spaces: &[(&str, &Path, &str)],
     media: bool,
+    text_only: bool,
 ) -> Result<()> {
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 19];
@@ -134,8 +151,43 @@ fn write_inner(
     for (name, dir, pw) in spaces {
         let store = Store::open(dir, pw).with_context(|| format!("space «{name}»"))?;
         s.item(SPACE, name.as_bytes(), &[])?;
-        for (chat, ev) in store.all_events()? {
-            s.item(EVENT, &chat, &ev)?;
+        let events = store.all_events()?;
+        if text_only {
+            let parsed: Vec<Event> = events
+                .iter()
+                .map(|(_, ev)| postcard::from_bytes(ev))
+                .collect::<postcard::Result<_>>()?;
+            let deleted: HashSet<_> = parsed
+                .iter()
+                .filter_map(|e| match &e.body {
+                    EventBody::Delete { target } => Some(*target),
+                    _ => None,
+                })
+                .collect();
+            let text: HashSet<_> = parsed
+                .iter()
+                .filter(|e| {
+                    e.body.ttl_secs() == 0
+                        && matches!(e.body.msg(), EventBody::Text { .. })
+                        && !deleted.contains(&e.id)
+                })
+                .map(|e| e.id)
+                .collect();
+            for ((chat, bytes), e) in events.iter().zip(parsed) {
+                if text.contains(&e.id)
+                    || matches!(
+                        e.body,
+                        EventBody::Profile { .. } | EventBody::Account { .. }
+                    )
+                    || matches!(e.body, EventBody::Edit { target, .. } if text.contains(&target))
+                {
+                    s.item(EVENT, chat, bytes)?;
+                }
+            }
+        } else {
+            for (chat, ev) in events {
+                s.item(EVENT, &chat, &ev)?;
+            }
         }
         drop(store);
         if !media {

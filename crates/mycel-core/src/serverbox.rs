@@ -152,7 +152,12 @@ pub fn deny(data: &Path, who: &str) -> Result<bool> {
 }
 
 /// Files a backup keeps.
-const BACKUP: [&str; 3] = ["directory.json", "dir_key", "allow.json"];
+const BACKUP: [&str; 4] = [
+    "directory.json",
+    "dir_key",
+    "allow.json",
+    crate::dir::RELEASED_NAMES,
+];
 
 /// Writes the directory, its key and the allowlist into `file` (JSON: name → base64).
 pub fn backup(data: &Path, file: &Path) -> Result<usize> {

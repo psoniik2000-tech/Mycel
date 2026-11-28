@@ -18,12 +18,12 @@ import { Shot, useBack, Viewer } from "./viewer";
 import { EMOJI, emojiOnly, recentEmoji, useEmoji } from "./emoji";
 import { Emoji, rich } from "./rich";
 import { Picker, Sticker } from "./stickers";
-import { record, recordNative, Recording, waveform } from "./capture";
+import { analyzeVoice, record, recordNative, Recording } from "./capture";
 import { CallMedia, camError, Peer, ring } from "./call";
 import { Signal, VoiceSettings } from "./voice";
 import { groupTitle, mode, ModeChoice, ModeSettings, setMode, simple, SIMPLE_NAME } from "./simple";
 import { Appearance, msgSize } from "./look";
-import { Accounts, clearUsernames, DirSearch, JoinGroup, joinLink, keepRegistered, NewGroup, QuickStart, refreshRegistration, SpaceRows, Username, UsernameBanner, UsernameSettings, withBox, withServer } from "./directory";
+import { Accounts, clearUsernames, DirSearch, JoinGroup, joinLink, keepRegistered, NewGroup, QuickStart, refreshRegistration, server, SpaceRows, Username, UsernameBanner, UsernameSettings, withBox, withServer } from "./directory";
 import { lastSeen, PrivacySettings } from "./privacy";
 import { mentionIds, mentionText, useMention } from "./mention";
 import { ForwardList } from "./forward";
@@ -975,6 +975,19 @@ function BackupSettings(p: { chats: string[] }) {
     }
     setBusy(false);
   };
+  const saveText = async () => {
+    if (!(await ask("Сохранить текст открытого аккаунта на сервере? Копия шифруется 24 словами и заменит предыдущую для этой фразы.", { title: "Копия на сервере", okLabel: "Сохранить", cancelLabel: "Отмена" }))) return;
+    setBusy(true);
+    setMsg("Сохраняем текстовую копию…");
+    try {
+      await invoke("save_server_history", { server: server() });
+      setMsg("Текстовая копия сохранена на сервере");
+    } catch (e) {
+      setMsg(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const exportChat = async () => {
     if (!(await ask("В файле переписка будет НЕ зашифрована: её прочитает любой, у кого окажется файл. Продолжить?", { title: "Экспорт переписки", okLabel: "Экспортировать", cancelLabel: "Отмена" }))) return;
     const to = await target("chat.html", "html");
@@ -1005,6 +1018,10 @@ function BackupSettings(p: { chats: string[] }) {
           <button type="button" onClick={() => setRestoring(true)}>Восстановить из копии</button>
         </div>
       </form>
+      <div class="actions">
+        <button disabled={busy() || !hasPhrase()} onClick={saveText}>Сохранить текст на сервере</button>
+      </div>
+      <Show when={!hasPhrase()}><p class="muted small">Для копии на сервере сначала создайте фразу восстановления.</p></Show>
       <h3>Фраза для резервной копии</h3>
       <p class="muted">24 слова открывают файл, созданный с этой фразой. Для входа в прежний аккаунт нужен QR или ссылка с основного устройства.</p>
       <div class="actions">
@@ -1043,6 +1060,8 @@ function Restore(p: { onClose: () => void }) {
   const [pw, setPw] = createSignal("");
   const [err, setErr] = createSignal("");
   const [busy, setBusy] = createSignal(false);
+  const [fromServer, setFromServer] = createSignal(false);
+  const [archiveServer, setArchiveServer] = createSignal(server().split(/\s+/)[0]);
   // By recovery phrase: 24 fields with the BIP-39 list as autocomplete; the checksum is checked by Rust.
   const [byPhrase, setByPhrase] = createSignal(false);
   const [words, setWords] = createSignal<string[]>(Array(24).fill(""));
@@ -1095,7 +1114,11 @@ function Restore(p: { onClose: () => void }) {
     setBusy(true);
     setErr("");
     try {
-      await invoke("restore_backup", { path: path(), password: byPhrase() ? words().join(" ") : pw(), phrase: byPhrase() });
+      if (fromServer()) {
+        await invoke("restore_server_history", { server: archiveServer().trim(), phrase: words().join(" ") });
+      } else {
+        await invoke("restore_backup", { path: path(), password: byPhrase() ? words().join(" ") : pw(), phrase: byPhrase() });
+      }
       await invoke("close_space");
       location.reload();
     } catch (e) {
@@ -1104,15 +1127,27 @@ function Restore(p: { onClose: () => void }) {
     }
   };
   return (
-    <div class="modal" onClick={(e) => e.target === e.currentTarget && p.onClose()}>
+    <div class="modal" onClick={(e) => !busy() && e.target === e.currentTarget && p.onClose()}>
       <form class="card dialog" onSubmit={run}>
         <h3>Восстановить переписку из копии</h3>
-        <input ref={picker} type="file" hidden onChange={stash} />
-        <button type="button" disabled={busy()} onClick={pick}>{path() ? baseName(path()) : "Выбрать файл .mycelbak"}</button>
         <label class="check">
-          <input type="checkbox" checked={byPhrase()} onChange={(e) => usePhrase(e.currentTarget.checked)} />
-          По фразе из 24 слов
+          <input type="checkbox" disabled={busy()} checked={fromServer()} onChange={(e) => {
+            setFromServer(e.currentTarget.checked);
+            setErr("");
+            usePhrase(e.currentTarget.checked);
+          }} />
+          Восстановить текст с сервера
         </label>
+        <Show when={fromServer()} fallback={<>
+          <input ref={picker} type="file" hidden onChange={stash} />
+          <button type="button" disabled={busy()} onClick={pick}>{path() ? baseName(path()) : "Выбрать файл .mycelbak"}</button>
+          <label class="check">
+            <input type="checkbox" checked={byPhrase()} onChange={(e) => usePhrase(e.currentTarget.checked)} />
+            По фразе из 24 слов
+          </label>
+        </>}>
+          <input aria-label="Сервер копии" value={archiveServer()} onInput={(e) => setArchiveServer(e.currentTarget.value)} />
+        </Show>
         <Show when={byPhrase()} fallback={<input type="password" placeholder="Пароль копии" value={pw()} onInput={(e) => setPw(e.currentTarget.value)} />}>
           <datalist id="bip39">
             <For each={[...list()]}>{(w) => <option value={w} />}</For>
@@ -1134,11 +1169,13 @@ function Restore(p: { onClose: () => void }) {
             </Index>
           </div>
         </Show>
-        <p class="muted small">Здесь восстанавливается копия переписки. Выберите пароль или 24 слова, которыми зашифровали файл. Для входа в аккаунт нужен QR или ссылка с основного устройства.</p>
+        <p class="muted small">{fromServer()
+          ? "Введите 24 слова, которыми зашифровали копию. Текст откроется как история для чтения."
+          : "Выберите пароль или 24 слова, которыми зашифровали файл. Для входа в аккаунт нужен QR или ссылка с основного устройства."}</p>
         <Show when={err()}><p class="error">{err()}</p></Show>
         <div class="actions">
-          <button class="primary" disabled={busy() || !path() || (byPhrase() ? !phraseFilled() : !pw())}>{busy() ? "Подождите…" : "Восстановить"}</button>
-          <button type="button" onClick={p.onClose}>Отмена</button>
+          <button class="primary" disabled={busy() || (fromServer() ? !archiveServer().trim() || !phraseFilled() : !path() || (byPhrase() ? !phraseFilled() : !pw()))}>{busy() ? "Подождите…" : "Восстановить"}</button>
+          <button type="button" disabled={busy()} onClick={p.onClose}>Отмена</button>
         </div>
       </form>
     </div>
@@ -2257,6 +2294,7 @@ function Chat(p: {
   const [lift, setLift] = createSignal(0); // finger moved up while holding, px (≥ 0)
   const [locked, setLocked] = createSignal(false); // recording locked: hands-free, send/cancel by buttons
   const [hint, setHint] = createSignal(""); // shown after a press too short to record
+  const [arming, setArming] = createSignal(false);
   const [emo, setEmo] = createSignal<number>(); // open emoji panel: tab index, -1 = recent
   const insertEmoji = (e: string) => {
     const a = input.selectionStart, b = input.selectionEnd, t = text();
@@ -2350,7 +2388,7 @@ function Chat(p: {
   // 🎤/📹: a tap switches the mode, holding records; release sends, slide sideways (or Esc) cancels.
   // Hold: slide left past 120px cancels; slide up past 80px locks (release does nothing then; the big button sends).
   let holdTimer = 0, holdId = 0, hintTimer = 0, tick = 0, startX = 0, startY = 0, holding = false, red = false, raf = 0, halo!: HTMLElement;
-  let starting: Promise<Recording> | undefined; // the recording started by the current press
+  let changingRecorder = false;
   let ctx: AudioContext | undefined;
   // Telegram-like haptics: short ticks on start, entering the cancel zone, lock, send and cancel; never on every move.
   const vib = (ms: number) => android && void invoke("vibrate", { ms }).catch(() => {});
@@ -2386,10 +2424,9 @@ function Chat(p: {
   const stopRec = async (send: boolean) => {
     const r = rec();
     holding = false; // a release after the recording ended by itself does nothing
-    // Released before the recording was shown (a tap): drop the one started at the press.
-    if (holdTimer) starting?.then((r) => r.cancel(), () => {});
-    starting = undefined;
     clearTimeout(holdTimer);
+    holdTimer = 0;
+    setArming(false);
     clearInterval(tick);
     cancelAnimationFrame(raf);
     void ctx?.close();
@@ -2399,21 +2436,36 @@ function Chat(p: {
     setLift(0);
     setLocked(false);
     if (!r) return;
-    if (!send || Date.now() - r.started < 500) {
-      if (!send) vib(50); // a deliberate cancel ticks; a too-short press is dropped
-      return r.cancel();
-    }
-    const blob = await r.stop();
-    vib(30); // after the mic closes: Android mutes haptics while audio is being recorded
+    const elapsed = Math.floor(performance.now() - r.started);
+    const chat = p.chat;
     const kind = video() ? "videonote" : "voice";
-    const wave = kind === "voice" ? await waveform(blob) : [];
+    changingRecorder = true;
+    let blob: Blob;
+    try {
+      if (!send || elapsed < 500) {
+        if (!send) vib(50);
+        await r.cancel();
+        return;
+      }
+      blob = await r.stop();
+    } catch (e) {
+      setErr("Не удалось завершить запись: " + errText(e));
+      return;
+    } finally {
+      changingRecorder = false;
+    }
+    if (!blob.size) return;
+    const audio = kind === "voice" ? await analyzeVoice(blob) : undefined;
+    const duration = audio?.duration ?? elapsed;
+    if (duration < 500) return;
+    vib(30); // after the mic closes: Android mutes haptics while audio is being recorded
     const body = new Uint8Array(await blob.arrayBuffer());
-    const headers = { chat: p.chat, kind, mime: r.mime, duration: String(Date.now() - r.started), wave: wave.join(",") };
+    const headers = { chat, kind, mime: r.mime, duration: String(duration), wave: (audio?.wave ?? []).join(",") };
     await queue({ text: kind === "voice" ? "🎤 Голосовое" : "📹 Видеосообщение" }, () => invoke<string>("send_rec", body, { headers }));
   };
   const down = (e: PointerEvent) => {
     e.preventDefault(); // no focus, text selection or closing keyboard: the press only records
-    if (!e.isPrimary || e.button !== 0) return;
+    if (!e.isPrimary || e.button !== 0 || changingRecorder) return;
     // Locked: the big button is Send.
     if (locked()) return void stopRec(true);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -2421,18 +2473,19 @@ function Chat(p: {
     startY = e.clientY;
     holding = true;
     setHint("");
+    setArming(true);
     const id = ++holdId; // the mic may still be opening for an earlier press
     clearTimeout(holdTimer);
-    // Recording starts at the press, during the hold delay; on Android a voice note goes through the
-    // system recorder (WebView capture takes up to a second to open the mic).
     const v = video();
-    const mine = (starting = android && !v ? recordNative().catch(() => record(false)) : record(v));
-    mine.catch(() => {});
     holdTimer = window.setTimeout(async () => {
       holdTimer = 0;
+      changingRecorder = true;
       try {
-        const r = await mine;
-        if (!holding || id !== holdId) return r.cancel();
+        const r = await (android && !v ? recordNative().catch(() => record(false)) : record(v));
+        if (!holding || id !== holdId) {
+          await r.cancel();
+          return;
+        }
         vib(30); // the moment recording starts
         setRec(r);
         setElapsed(0);
@@ -2440,12 +2493,16 @@ function Chat(p: {
         if (video()) preview.srcObject = r.stream ?? null;
         meter(r);
         tick = window.setInterval(() => {
-          setElapsed(Date.now() - r.started);
+          const elapsed = performance.now() - r.started;
+          setElapsed(elapsed);
           if (!video()) invoke("typing", { chat: p.chat, voice: true }).catch(() => {});
-          if (video() && Date.now() - r.started >= 60_000) stopRec(true);
+          if (video() && elapsed >= 60_000) stopRec(true);
         }, 100);
       } catch (e) {
-        setErr("Нет доступа к микрофону или камере: " + errText(e));
+        if (holding) setErr("Нет доступа к микрофону или камере: " + errText(e));
+      } finally {
+        changingRecorder = false;
+        setArming(false);
       }
     }, 200);
   };
@@ -2454,7 +2511,7 @@ function Chat(p: {
     // Released before recording was due: a tap, switches voice ↔ video.
     if (holdTimer) setVideo(!video());
     const r = rec();
-    if (!r || Date.now() - r.started < 500) {
+    if (!r || performance.now() - r.started < 500) {
       setHint(`Удерживайте для записи ${video() ? "видео" : "голосового"}`);
       clearTimeout(hintTimer);
       hintTimer = window.setTimeout(() => setHint(""), 2000);
@@ -2899,7 +2956,7 @@ function Chat(p: {
           </div>
         </Show>
         <Show when={!rec() && (text().trim() || editing())} fallback={
-          <button class="icon mic" classList={{ live: !!rec() }}
+          <button class="icon mic" classList={{ live: !!rec(), arming: arming() && !rec() }}
             style={rec() ? { transform: `translateX(${slide()}px)` } : undefined}
             onPointerDown={down} onPointerUp={up} onPointerMove={move} onPointerCancel={abort} onLostPointerCapture={(e) => e.target === e.currentTarget && abort()}
             onContextMenu={(e) => e.preventDefault()}

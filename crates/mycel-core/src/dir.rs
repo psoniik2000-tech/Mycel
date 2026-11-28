@@ -9,10 +9,13 @@ use mycel_crypto::{SecretKey, sign_bytes, verify_bytes};
 use mycel_net::{Connection, DIR_ALPN, EndpointAddr, EndpointId, EndpointTicket, Net, RelayUrl};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub mod history;
+mod password;
 
 /// Path on the main server's relay port that answers its directory's endpoint id.
 pub const ID_PATH: &str = "/mycel-id";
@@ -127,6 +130,15 @@ enum DirReq {
     Search(String),
     /// Username of a key (reverse lookup).
     NameOf([u8; 32]),
+    EnrollPassword(String, Vec<u8>),
+    LoginPassword(String, Vec<u8>),
+    PutHistory {
+        owner: [u8; 32],
+        cert: Vec<u8>,
+        slot: [u8; 32],
+        size: u32,
+    },
+    GetHistory([u8; 32]),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -136,10 +148,15 @@ enum DirResp {
     Found(Option<DirRecord>),
     /// (username, display name).
     List(Vec<(String, String)>),
+    PasswordChallenge([u8; 32], Vec<u8>),
+    AccountVault(Vec<u8>),
+    History(Vec<u8>),
 }
 
 /// Error text when a username belongs to another key.
 pub const DIR_TAKEN: &str = "username taken";
+pub const DIR_RELEASED: &str = "username released by server administrator";
+pub(crate) const RELEASED_NAMES: &str = "directory-released.json";
 
 /// The names and their records, kept in a JSON file; one mutex makes check-and-set atomic.
 struct Db {
@@ -147,20 +164,33 @@ struct Db {
     names: BTreeMap<String, DirRecord>,
     /// Account → its username.
     by_acct: HashMap<[u8; 32], String>,
+    released: BTreeMap<String, BTreeSet<[u8; 32]>>,
 }
 
 impl Db {
     fn load(file: PathBuf) -> Result<Self> {
-        let names: BTreeMap<String, DirRecord> = match std::fs::read(&file) {
+        let mut names: BTreeMap<String, DirRecord> = match std::fs::read(&file) {
             Ok(b) => serde_json::from_slice(&b)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e.into()),
         };
+        let released: BTreeMap<String, BTreeSet<[u8; 32]>> =
+            match std::fs::read(file.with_file_name(RELEASED_NAMES)) {
+                Ok(b) => serde_json::from_slice(&b)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(e) => return Err(e.into()),
+            };
+        names.retain(|name, record| {
+            !released
+                .get(name)
+                .is_some_and(|owners| owners.contains(&record.owner()))
+        });
         let by_acct = names.iter().map(|(n, r)| (r.owner(), n.clone())).collect();
         Ok(Self {
             file,
             names,
             by_acct,
+            released,
         })
     }
 
@@ -169,6 +199,24 @@ impl Db {
         std::fs::write(&tmp, serde_json::to_vec(&self.names)?)?;
         std::fs::rename(&tmp, &self.file)?;
         Ok(())
+    }
+
+    fn release(&mut self, name: &str) -> Result<bool> {
+        let name = username(name).context("invalid username")?;
+        let Some(owner) = self.names.get(&name).map(DirRecord::owner) else {
+            return Ok(false);
+        };
+        let mut released = self.released.clone();
+        released.entry(name.clone()).or_default().insert(owner);
+        let file = self.file.with_file_name(RELEASED_NAMES);
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&released)?)?;
+        std::fs::rename(tmp, file)?;
+        self.released = released;
+        self.names.remove(&name);
+        self.by_acct.remove(&owner);
+        self.save()?;
+        Ok(true)
     }
 
     fn handle(&mut self, req: DirReq) -> DirResp {
@@ -203,6 +251,10 @@ impl Db {
                     .or_else(|| self.names.values().find(|r| r.key == k))
                     .cloned(),
             ),
+            DirReq::EnrollPassword(..)
+            | DirReq::LoginPassword(..)
+            | DirReq::PutHistory { .. }
+            | DirReq::GetHistory(..) => unreachable!(),
         }
     }
 
@@ -211,6 +263,13 @@ impl Db {
     fn register(&mut self, r: DirRecord) -> Result<()> {
         r.check()?;
         let acct = r.owner();
+        ensure!(
+            !self
+                .released
+                .get(&r.username)
+                .is_some_and(|owners| owners.contains(&acct)),
+            DIR_RELEASED
+        );
         if let Some(old) = self.names.get(&r.username) {
             ensure!(old.owner() == acct, DIR_TAKEN);
             ensure!(r.ts > old.ts, "stale record");
@@ -244,6 +303,7 @@ pub(crate) fn name_in(data: &Path, key: &[u8; 32]) -> Option<String> {
 /// through the server's relay; records in `directory.json`. Stops when dropped.
 pub struct DirServer {
     net: Net,
+    db: Arc<Mutex<Db>>,
     task: tokio::task::JoinHandle<()>,
     /// Copies the cluster peers' records (`cluster.rs`).
     sync: tokio::task::JoinHandle<()>,
@@ -280,21 +340,39 @@ impl DirServer {
             .context("relay url without port")?;
         let local = format!("http://127.0.0.1:{port}");
         let db = Arc::new(Mutex::new(Db::load(data.join("directory.json"))?));
+        let passwords = Arc::new(password::Vaults::open(data)?);
+        let history = Arc::new(history::Archives::new(data));
         let (net, _, _, mut conns) = Net::bind(key.clone(), 0, &[local], false).await?;
         let sync = tokio::spawn(sync_peers(data.to_path_buf(), key, db.clone()));
         let guard = Arc::new((Access::new(data), Rate::default()));
+        let live_db = db.clone();
         let task = tokio::spawn(async move {
             while let Some(conn) = conns.recv().await {
                 if conn.alpn() == DIR_ALPN {
-                    tokio::spawn(serve(conn, db.clone(), guard.clone()));
+                    tokio::spawn(serve(
+                        conn,
+                        db.clone(),
+                        guard.clone(),
+                        passwords.clone(),
+                        history.clone(),
+                    ));
                 }
             }
         });
-        Ok(Self { net, task, sync })
+        Ok(Self {
+            net,
+            db: live_db,
+            task,
+            sync,
+        })
     }
 
     pub fn id(&self) -> EndpointId {
         self.net.id()
+    }
+
+    pub(crate) fn release_username(&self, name: &str) -> Result<bool> {
+        self.db.lock().unwrap().release(name)
     }
 }
 
@@ -333,7 +411,13 @@ pub const DIR_DENIED: &str = "not allowed on this server";
 /// Error text of a rate limit.
 pub const DIR_BUSY: &str = "too many requests, try later";
 
-async fn serve(conn: Connection, db: Arc<Mutex<Db>>, guard: Arc<(Access, Rate)>) -> Result<()> {
+async fn serve(
+    conn: Connection,
+    db: Arc<Mutex<Db>>,
+    guard: Arc<(Access, Rate)>,
+    passwords: Arc<password::Vaults>,
+    history: Arc<history::Archives>,
+) -> Result<()> {
     let (mut s, mut r) = conn.accept_bi().await?;
     let req = r.read_to_end(64 << 10).await?;
     let (access, rate) = &*guard;
@@ -348,6 +432,17 @@ async fn serve(conn: Connection, db: Arc<Mutex<Db>>, guard: Arc<(Access, Rate)>)
         }
         Ok(DirReq::Register(r)) if !access.allows(Some(&r.key), Some(&r.username), "dir") => {
             DirResp::Err(DIR_DENIED.into())
+        }
+        Ok(req @ (DirReq::EnrollPassword(..) | DirReq::LoginPassword(..))) => {
+            return tokio::time::timeout(
+                DIR_TIMEOUT,
+                password::serve(conn, s, &db, rate, &passwords, req),
+            )
+            .await?;
+        }
+        Ok(req @ (DirReq::PutHistory { .. } | DirReq::GetHistory(..))) => {
+            return tokio::time::timeout(DIR_TIMEOUT * 4, history.serve(conn, s, &db, rate, req))
+                .await?;
         }
         Ok(req) => db.lock().unwrap().handle(req),
         Err(e) => DirResp::Err(e.to_string()),

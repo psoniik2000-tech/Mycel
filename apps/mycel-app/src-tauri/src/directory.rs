@@ -10,6 +10,8 @@ fn dir_err(e: anyhow::Error) -> String {
     let t = err(e);
     if t.contains(dir::DIR_TAKEN) {
         "Это имя пользователя уже занято".into()
+    } else if t.contains(dir::DIR_RELEASED) {
+        "Администратор освободил это имя. Выберите другое имя пользователя".into()
     } else if t.contains("main server unreachable") || t.contains("not a Mycel main server") {
         format!("Сервер имён недоступен ({t})")
     } else if t.contains(dir::DIR_DENIED) {

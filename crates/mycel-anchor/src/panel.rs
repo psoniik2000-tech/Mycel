@@ -11,6 +11,7 @@ const PAGE: &str = include_str!("panel.html");
 
 pub struct Panel {
     pub dir: PathBuf,
+    pub server: std::sync::Arc<mycel_core::RelayServer>,
     pub url: String,
     pub id: String,
     pub started: Instant,
@@ -132,6 +133,9 @@ async fn api(p: &Panel, method: &str, path: &str, body: &str) -> Result<(&'stati
             mycel_core::cluster::remove_peer(&p.dir, body)?
         )),
         ("POST", "/api/deny") => json(serde_json::json!(mycel_core::deny(&p.dir, body)?)),
+        ("POST", "/api/release-username") => {
+            json(serde_json::json!(p.server.release_username(body)?))
+        }
         ("GET", "/api/backup") => {
             let f = std::env::temp_dir().join(format!("mycel-backup-{}.bin", std::process::id()));
             mycel_core::backup(&p.dir, &f)?;
