@@ -366,6 +366,7 @@ impl State {
     /// Decrypts and stores one envelope; returns the new events (several when it is the
     /// Welcome of a 1:1 chat whose messages came first).
     fn receive(&mut self, env: &Envelope, me: [u8; 32]) -> Result<Vec<(Chat, Event)>> {
+        ensure!(env.version == 1, "unexpected envelope version");
         // A contact group has its own space id; an unknown one may be a Welcome from our device.
         let own = self.contacts()?.contains(&env.group_id)
             || (self.chat_of(&env.group_id)?.is_none() && env.space_id == env.group_id[..16]);
@@ -2566,12 +2567,31 @@ impl Node {
         at: &str,
         tx: &mpsc::Sender<Vec<Envelope>>,
     ) -> Result<()> {
-        // (space id, meta key of its last seen seq).
-        let topics: Vec<(Vec<u8>, String)> = {
+        let offline = {
             let st = self.st.lock().unwrap();
             if !st.in_space()? {
                 return Ok(());
             }
+            if st.store.meta("offline_kp")?.is_some() {
+                st.store
+                    .meta("pubcontact")?
+                    .map(|secret| dir::offline::inbox(&secret))
+            } else {
+                None
+            }
+        };
+        // Accept the Welcome before listing contact topics so the first message can follow
+        // during this same pull, even when the inviting device has already gone offline.
+        if let Some(inbox) = &offline
+            && let Err(e) = self
+                .pull_box_topic(b, inbox, &format!("box_seq:offline{at}"), tx, true)
+                .await
+        {
+            eprintln!("mycel: contact inbox poll failed: {e}");
+        }
+        // (space id, meta key of its last seen seq).
+        let topics: Vec<(Vec<u8>, String)> = {
+            let st = self.st.lock().unwrap();
             let mut t = vec![(st.group()?[..16].to_vec(), format!("box_seq{at}"))];
             for g in st.contacts()? {
                 t.push((g[..16].to_vec(), format!("box_seq:{}{at}", hex(&g[..16]))));
@@ -2582,7 +2602,11 @@ impl Node {
         if let Some(t) = token
             && !self.push_registered.lock().unwrap().contains(&b.url)
         {
-            for (space, _) in &topics {
+            for space in topics
+                .iter()
+                .map(|(space, _)| space.as_slice())
+                .chain(offline.iter().map(|inbox| inbox.as_slice()))
+            {
                 let path = format!("/push/{}", Mailbox::topic(space));
                 let mut req = b
                     .http
@@ -2596,46 +2620,67 @@ impl Node {
             self.push_registered.lock().unwrap().insert(b.url.clone());
         }
         for (space, key) in topics {
-            let topic = Mailbox::topic(&space);
-            let mut seq = self
-                .st
+            self.pull_box_topic(b, &space, &key, tx, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn pull_box_topic(
+        &self,
+        b: &Mailbox,
+        space: &[u8],
+        key: &str,
+        tx: &mpsc::Sender<Vec<Envelope>>,
+        offline: bool,
+    ) -> Result<()> {
+        let topic = Mailbox::topic(space);
+        let mut seq = self
+            .st
+            .lock()
+            .unwrap()
+            .store
+            .meta(key)?
+            .and_then(|v| v.try_into().ok())
+            .map_or(0, u64::from_le_bytes);
+        loop {
+            let text = self
+                .box_get(b, &format!("/box/{topic}?after={seq}"))
+                .await?
+                .text()
+                .await?;
+            // One envelope per line: "<seq> <base64 postcard>".
+            let mut envs = vec![];
+            let mut n = 0;
+            for line in text.lines() {
+                let Some((s, body)) = line.split_once(' ') else {
+                    continue;
+                };
+                n += 1;
+                seq = seq.max(s.parse()?);
+                match data_encoding::BASE64.decode(body.as_bytes()) {
+                    Ok(b) => envs.extend(postcard::from_bytes::<Envelope>(&b).ok()),
+                    Err(e) => eprintln!("mycel: bad mailbox entry: {e}"),
+                }
+            }
+            if offline {
+                let mut st = self.st.lock().unwrap();
+                for env in envs {
+                    match dir::offline::receive(&mut st, &env, self.device_id(), None) {
+                        Ok(true) => self.push_registered.lock().unwrap().clear(),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("mycel: invalid contact invitation: {e}"),
+                    }
+                }
+            } else if !envs.is_empty() {
+                tx.send(envs).await?;
+            }
+            self.st
                 .lock()
                 .unwrap()
                 .store
-                .meta(&key)?
-                .and_then(|v| v.try_into().ok())
-                .map_or(0, u64::from_le_bytes);
-            loop {
-                let text = self
-                    .box_get(b, &format!("/box/{topic}?after={seq}"))
-                    .await?
-                    .text()
-                    .await?;
-                // One envelope per line: "<seq> <base64 postcard>".
-                let mut envs = vec![];
-                let mut n = 0;
-                for line in text.lines() {
-                    let Some((s, body)) = line.split_once(' ') else {
-                        continue;
-                    };
-                    n += 1;
-                    seq = seq.max(s.parse()?);
-                    match data_encoding::BASE64.decode(body.as_bytes()) {
-                        Ok(b) => envs.extend(postcard::from_bytes::<Envelope>(&b).ok()),
-                        Err(e) => eprintln!("mycel: bad mailbox entry: {e}"),
-                    }
-                }
-                if !envs.is_empty() {
-                    tx.send(envs).await?;
-                }
-                self.st
-                    .lock()
-                    .unwrap()
-                    .store
-                    .set_meta(&key, &seq.to_le_bytes())?;
-                if n < BOX_PAGE {
-                    break;
-                }
+                .set_meta(key, &seq.to_le_bytes())?;
+            if n < BOX_PAGE {
+                break;
             }
         }
         Ok(())
@@ -2711,8 +2756,17 @@ impl Node {
     fn handle(&self, from: EndpointId, msg: SyncMsg) -> Result<Vec<(Chat, Event)>> {
         let mut st = self.st.lock().unwrap();
         let who = *from.as_bytes();
-        ensure!(st.knows(&who)?, "sender is not a member or contact");
         let me = self.device_id();
+        if let SyncMsg::Envs(envs) = &msg
+            && let [env] = envs.as_slice()
+            && env.version == dir::offline::WELCOME_VERSION
+        {
+            if dir::offline::receive(&mut st, env, me, Some(who))? {
+                self.push_registered.lock().unwrap().clear();
+            }
+            return Ok(vec![]);
+        }
+        ensure!(st.knows(&who)?, "sender is not a member or contact");
         if !st.store.has_peer(from.as_bytes())? {
             let t = EndpointTicket::new(EndpointAddr::new(from));
             st.store

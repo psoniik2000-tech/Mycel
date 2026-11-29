@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub mod history;
+pub(crate) mod offline;
 mod password;
 
 /// Path on the main server's relay port that answers its directory's endpoint id.
@@ -528,6 +529,7 @@ impl Node {
     pub async fn public_contact_link(&self) -> Result<String> {
         let ticket = self.ticket().await;
         let relays = self.relays();
+        let offline = !self.mailbox.is_empty() && self.can_create_offline_contact();
         let st = self.st.lock().unwrap();
         let secret: [u8; 16] = match st.store.meta("pubcontact")? {
             Some(s) => s.try_into().ok().context("bad pubcontact")?,
@@ -538,7 +540,10 @@ impl Node {
                 s
             }
         };
-        let bytes = postcard::to_allocvec(&(secret, ticket, relays))?;
+        let mut bytes = postcard::to_allocvec(&(secret, ticket, relays))?;
+        if offline {
+            bytes.extend(postcard::to_allocvec(&offline::advertisement(&st, self)?)?);
+        }
         Ok(format!("{CONTACT_LINK}{}", BASE32_NOPAD.encode(&bytes)))
     }
 
@@ -635,7 +640,11 @@ impl Node {
                 .find(|p| st.gid(&Some(*p)).is_ok())
         };
         if let Some(partner) = known {
+            self.retry_offline_contact(partner).await?;
             return Ok(partner);
+        }
+        if let Some(p) = self.add_offline_contact(&rec).await? {
+            return Ok(p);
         }
         // A mirror can still point to an older device between directory syncs.
         let mut lookups: n0_future::FuturesUnordered<_> = server
@@ -657,6 +666,9 @@ impl Node {
             }
         })
         .await;
+        if let Some(p) = self.add_offline_contact(&rec).await? {
+            return Ok(p);
+        }
         self.join(&rec.link).await?;
         Ok(self.account_of(&rec.key))
     }

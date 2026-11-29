@@ -684,6 +684,7 @@ fn name_of(n: &Node, dev: &[u8; 32]) -> String {
     let p = n.profiles().unwrap_or_default();
     p.get(dev)
         .map(|p| p.0.clone())
+        .or_else(|| n.directory_contact_name(dev))
         .unwrap_or_else(|| format!("Участник {}", short(dev)))
 }
 
@@ -2311,6 +2312,9 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
     let mut prof = n.profiles().map_err(err)?;
     // Space members, then contacts added by link (§4.2).
     let mut all = n.members();
+    if !all.contains(&me) && all.contains(&n.device_id()) {
+        all.push(me);
+    }
     for c in n.contacts().map_err(err)? {
         if !all.contains(&c) {
             all.push(c);
@@ -2321,7 +2325,11 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
     Ok(all
         .iter()
         .map(|m| {
-            let p = prof.remove(m);
+            let p = if *m == me {
+                prof.remove(&n.device_id()).or_else(|| prof.remove(m))
+            } else {
+                prof.remove(m)
+            };
             let (link, _) = n.link(m);
             let at = n.presence(m);
             Member {
@@ -2332,10 +2340,10 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
                 removed: removed.contains(&short(m)),
                 id: short(m),
                 me: *m == me,
-                admin: Some(*m) == admin,
+                admin: Some(if *m == me { n.device_id() } else { *m }) == admin,
                 avatar: p.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
                 color: p.as_ref().map(|p| p.2),
-                name: p.map(|p| p.0),
+                name: p.map(|p| p.0).or_else(|| n.directory_contact_name(m)),
             }
         })
         .collect())
@@ -2486,6 +2494,16 @@ async fn backup(
 
 /// Vault entry of the recovery phrase (never a space id).
 const PHRASE: &str = "recovery-phrase";
+
+#[tauri::command]
+async fn enable_account_phrase(app: AppHandle, st: State<'_, App>, server: String) -> R<()> {
+    let node = st.node()?;
+    let phrase =
+        vault::load(&data_dir(&app)?, PHRASE).ok_or("Сначала создайте фразу восстановления")?;
+    node.dir_enroll_phrase(&server, &phrase)
+        .await
+        .map_err(directory::dir_err)
+}
 
 #[tauri::command]
 async fn save_server_history(app: AppHandle, st: State<'_, App>, server: String) -> R<()> {
@@ -2849,6 +2867,7 @@ pub fn run() {
             backup,
             restore_backup,
             save_server_history,
+            enable_account_phrase,
             restore_server_history,
             new_phrase,
             set_phrase,
@@ -2865,6 +2884,9 @@ pub fn run() {
             create_space,
             join,
             directory::dir_register,
+            directory::dir_enroll_password,
+            directory::dir_password_login,
+            directory::dir_phrase_login,
             directory::dir_cluster,
             directory::dir_search,
             directory::dir_add,

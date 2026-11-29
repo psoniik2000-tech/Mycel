@@ -243,7 +243,120 @@ async fn exchange(conn: &Connection, message: impl Serialize) -> Result<DirResp>
     }
 }
 
+fn phrase_keys(words: &str) -> Result<([u8; 32], [u8; 32])> {
+    let phrase = crate::backup::phrase(words)?;
+    Ok((
+        blake3::derive_key("Mycel account recovery slot v1", phrase.as_bytes()),
+        blake3::derive_key("Mycel account recovery key v1", phrase.as_bytes()),
+    ))
+}
+
 impl Node {
+    /// Authenticates a fresh device and certifies its own identity with the recovered account key.
+    pub async fn dir_password_login(
+        &self,
+        server: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<String> {
+        ensure!(
+            !self.st.lock().unwrap().in_space()?,
+            "this device is already set up"
+        );
+        let name = username(name).context(BAD_LOGIN)?;
+        let first = server
+            .split_whitespace()
+            .next()
+            .context("no main server set")?;
+        let (pin, DirResp::Found(Some(record))) = self
+            .dir_call_one(first, &DirReq::Lookup(name.clone()))
+            .await?
+        else {
+            bail!(BAD_LOGIN);
+        };
+        record.check()?;
+        let key = self.dir_recover_account_key(&pin, &name, password).await?;
+        self.provision_account(&record, &key)?;
+        Ok(pin)
+    }
+
+    fn provision_account(&self, record: &super::DirRecord, key: &SecretKey) -> Result<()> {
+        let owner = record.owner();
+        ensure!(
+            key.public().as_bytes() == &owner,
+            "account changed during login"
+        );
+        let cert = mycel_crypto::sign_bytes(key, &super::device_cert_msg(&self.device_id()));
+        self.create_space()?;
+        {
+            let st = self.st.lock().unwrap();
+            st.store.set_meta("account", &owner)?;
+            st.store.set_meta("devcert", &cert)?;
+        }
+        let display = record.name.trim_end_matches(super::UNLISTED).trim();
+        self.set_profile(
+            if display.is_empty() {
+                &record.username
+            } else {
+                display
+            },
+            "",
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// Stores only the signing authority, encrypted by the separately derived phrase key.
+    pub async fn dir_enroll_phrase(&self, server: &str, words: &str) -> Result<()> {
+        ensure!(
+            self.account() == self.device_id(),
+            "account signing key unavailable on this device"
+        );
+        let (slot, secret) = phrase_keys(words)?;
+        let owner = self.device_id();
+        let mut data = owner.to_vec();
+        data.extend(seal(&secret, self.net.secret_key())?);
+        match super::history::get_archive(server, slot).await {
+            Ok(existing) if existing.get(..32) != Some(owner.as_slice()) => {
+                bail!("this phrase is already used for another account");
+            }
+            Ok(_) => {}
+            Err(e) if e.to_string() == "no text archive for this phrase" => {}
+            Err(e) => return Err(e),
+        }
+        self.put_archive(server, slot, data).await
+    }
+
+    /// Restores an account by its enabled phrase without reusing the old device identity.
+    pub async fn dir_phrase_login(&self, server: &str, words: &str) -> Result<(String, String)> {
+        ensure!(
+            !self.st.lock().unwrap().in_space()?,
+            "this device is already set up"
+        );
+        let (slot, secret) = phrase_keys(words)?;
+        let first = server
+            .split_whitespace()
+            .next()
+            .context("no main server set")?;
+        let (relay, id) = resolve(first).await?;
+        let pin = pinned(&relay, &id);
+        let data = super::history::get_archive(&pin, slot).await?;
+        ensure!(
+            data.len() == 32 + VAULT_LEN,
+            "invalid account recovery record"
+        );
+        let owner = data[..32].try_into()?;
+        let authority = unseal(&secret, &owner, &data[32..])?;
+        let (_, DirResp::Found(Some(record))) =
+            self.dir_call_one(&pin, &DirReq::NameOf(owner)).await?
+        else {
+            bail!("account username is no longer registered");
+        };
+        record.check()?;
+        self.provision_account(&record, &authority)?;
+        Ok((record.username, pin))
+    }
+
     // The first server owns the authentication record and its OPAQUE setup.
     async fn password_connection(&self, server: &str) -> Result<(String, Connection)> {
         let server = server
@@ -360,6 +473,7 @@ mod tests {
         let server_data = tempfile::tempdir().unwrap();
         let original_data = tempfile::tempdir().unwrap();
         let new_data = tempfile::tempdir().unwrap();
+        let recovery_data = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -386,6 +500,8 @@ mod tests {
             .dir_enroll_password(&server, "offline_account", "correct test password")
             .await
             .unwrap();
+        let words = crate::backup::new_phrase().unwrap();
+        original.dir_enroll_phrase(&server, &words).await.unwrap();
         original.close().await;
         drop(original);
 
@@ -399,15 +515,37 @@ mod tests {
                 .is_err()
         );
         let wrong = new
-            .dir_recover_account_key(&server, "offline_account", "some other password")
+            .dir_password_login(&server, "offline_account", "some other password")
             .await;
         assert_eq!(wrong.err().unwrap().to_string(), BAD_LOGIN);
-        let key = new
-            .dir_recover_account_key(&server, "offline_account", "correct test password")
+        assert!(!new.st.lock().unwrap().in_space().unwrap());
+        new.dir_password_login(&server, "offline_account", "correct test password")
             .await
             .unwrap();
-        assert_eq!(key.public().as_bytes(), &account);
+        assert_eq!(new.account(), account);
         assert_ne!(new.device_id(), account);
+        new.dir_register(&server, "offline_account").await.unwrap();
+        let record = new
+            .dir_lookup(&server, "offline_account")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((record.owner(), record.key), (account, new.device_id()));
+        record.check().unwrap();
         new.close().await;
+        let (recovered, _rx) = Node::open(recovery_data.path(), "recovery local", &opts)
+            .await
+            .unwrap();
+        assert!(
+            recovered
+                .dir_phrase_login(&server, &crate::backup::new_phrase().unwrap())
+                .await
+                .is_err()
+        );
+        let (name, _) = recovered.dir_phrase_login(&server, &words).await.unwrap();
+        assert_eq!(name, "offline_account");
+        assert_eq!(recovered.account(), account);
+        assert_ne!(recovered.device_id(), account);
+        recovered.close().await;
     }
 }

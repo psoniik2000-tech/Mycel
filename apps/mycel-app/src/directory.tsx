@@ -33,6 +33,10 @@ export const clearUsernames = () => names.clear();
 /** Registers (or renames to) `username`; the server's answer pins its id on first use. */
 export async function register(space: string, username: string) {
   const pinned = await invoke<string>("dir_register", { server: server(), username: norm(username) });
+  rememberUsername(space, username, pinned);
+}
+
+function rememberUsername(space: string, username: string, pinned: string) {
   // Pin the id of the server that answered.
   const all = server().split(/\s+/).filter(Boolean);
   const next = all.map((s) => (s === urlOf(pinned) ? pinned : s)).join(" ");
@@ -111,9 +115,56 @@ function DeviceLogin(p: { space: string; onDone: () => Promise<void>; onBack: ()
   );
 }
 
+function PasswordLogin(p: { space: string; onDone: () => Promise<void>; onBack: () => void; onCancel?: () => void; canceling: boolean }) {
+  const [user, setUser] = createSignal("");
+  const [password, setPassword] = createSignal("");
+  const [recovery, setRecovery] = createSignal(false);
+  const [words, setWords] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [err, setErr] = createSignal("");
+  const login = async (e: Event) => {
+    e.preventDefault();
+    if (busy() || p.canceling) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const [username, pin] = recovery()
+        ? await invoke<[string, string]>("dir_phrase_login", { server: server(), phrase: words().trim() })
+        : [norm(user()), await invoke<string>("dir_password_login", { server: server(), username: norm(user()), password: password() })];
+      rememberUsername(p.space, username, pin);
+      setPassword("");
+      setWords("");
+      await p.onDone();
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form class="card intro" onSubmit={login}>
+      <h1>{recovery() ? "Восстановить аккаунт" : "Вход по логину и паролю"}</h1>
+      <Show when={recovery()} fallback={<>
+      <p class="muted">Введите пароль входа, который задали в настройках профиля.</p>
+      <input aria-label="Имя пользователя" placeholder="@имя_пользователя" autocomplete="username" autocapitalize="off" maxLength={33} value={user()} onInput={(e) => setUser(e.currentTarget.value)} autofocus />
+      <input type="password" aria-label="Пароль аккаунта" placeholder="Пароль аккаунта" autocomplete="current-password" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} />
+      </>}>
+        <p class="muted">Введите 24 слова, по которым включили восстановление аккаунта. Файл не нужен.</p>
+        <textarea aria-label="24 слова восстановления" rows={4} autocomplete="off" autocapitalize="off" spellcheck={false} value={words()} onInput={(e) => setWords(e.currentTarget.value)} placeholder="24 слова по порядку" />
+      </Show>
+      <Show when={err()}><p class="error" role="alert">{err()}</p></Show>
+      <button class="primary" disabled={busy() || p.canceling || (recovery() ? words().trim().split(/\s+/).length !== 24 : !validUsername(user()) || !password())}>{busy() ? "Входим…" : recovery() ? "Восстановить доступ" : "Войти"}</button>
+      <button type="button" disabled={busy()} onClick={() => { setRecovery(!recovery()); setWords(""); setPassword(""); setErr(""); }}>{recovery() ? "Войти по паролю" : "Восстановить аккаунт по 24 словам"}</button>
+      <button type="button" class="link" disabled={busy()} onClick={p.onBack}>Назад</button>
+      <Show when={p.onCancel}><button type="button" disabled={busy() || p.canceling} onClick={() => p.onCancel?.()}>Отмена</button></Show>
+    </form>
+  );
+}
+
 /** First start: name and @username, a personal space made silently. `onOther`: the old ways. */
-export function QuickStart(p: { space: string; onDone: () => Promise<void>; onOther: () => void; color: number; scan?: () => Promise<string>; onCancel?: () => void; canceling: boolean }) {
+export function QuickStart(p: { space: string; startByPassword: boolean; onDone: () => Promise<void>; onOther: () => void; color: number; scan?: () => Promise<string>; onCancel?: () => void; canceling: boolean }) {
   const [device, setDevice] = createSignal(false);
+  const [byPassword, setByPassword] = createSignal(p.startByPassword);
   const [name, setName] = createSignal("");
   const [user, setUser] = createSignal("");
   const [err, setErr] = createSignal("");
@@ -138,6 +189,7 @@ export function QuickStart(p: { space: string; onDone: () => Promise<void>; onOt
     setBusy(false);
   };
   return (
+    <Show when={!byPassword()} fallback={<PasswordLogin space={p.space} onDone={p.onDone} onBack={() => setByPassword(false)} onCancel={p.onCancel} canceling={p.canceling} />}>
     <Show when={!device()} fallback={<DeviceLogin space={p.space} onDone={p.onDone} onBack={() => setDevice(false)} scan={p.scan} onCancel={p.onCancel} canceling={p.canceling} />}>
     <form class="card intro" onSubmit={go}>
       <h1>Добро пожаловать</h1>
@@ -154,6 +206,7 @@ export function QuickStart(p: { space: string; onDone: () => Promise<void>; onOt
         }}>Продолжить без имени пользователя</button>
       </Show>
       <Show when={!made()}>
+        <button type="button" onClick={() => setByPassword(true)}><LogIn size={18} /> Войти по логину и паролю</button>
         <button type="button" onClick={() => setDevice(true)}><QrCode size={18} /> Войти по QR или ссылке</button>
         <button type="button" class="link" onClick={p.onOther}>Другие способы</button>
       </Show>
@@ -161,6 +214,7 @@ export function QuickStart(p: { space: string; onDone: () => Promise<void>; onOt
         <button type="button" disabled={busy() || p.canceling} onClick={() => p.onCancel?.()}>Отмена</button>
       </Show>
     </form>
+    </Show>
     </Show>
   );
 }
@@ -236,7 +290,7 @@ export function DirSearch(p: { q: string; onOpen: (chat: string) => void }) {
           </button>
         )}
       </For>
-      <Show when={slow()}><p class="muted small pad" role="status">Пытаемся связаться с устройством. У собеседника Mycel должен быть открыт.</p></Show>
+      <Show when={slow()}><p class="muted small pad" role="status">Проверяем, как доставить приглашение…</p></Show>
       <Show when={err()}><p class="muted small pad" role="alert">{err()}</p></Show>
     </Show>
   );
@@ -249,6 +303,27 @@ export function UsernameSettings(p: { space: string }) {
   const [srv, setSrv] = createSignal(server());
   const [msg, setMsg] = createSignal("");
   const [busy, setBusy] = createSignal(false);
+  const [password, setPassword] = createSignal("");
+  const [repeat, setRepeat] = createSignal("");
+  const [passwordMsg, setPasswordMsg] = createSignal("");
+  const enablePassword = async (e: Event) => {
+    e.preventDefault();
+    const username = cur();
+    if (busy() || !username || password() !== repeat() || password().length < 12) return;
+    setBusy(true);
+    setPasswordMsg("");
+    try {
+      if (!server().split(/\s+/)[0].includes("#")) await register(p.space, username);
+      await invoke("dir_enroll_password", { server: server(), username, password: password() });
+      setPassword("");
+      setRepeat("");
+      setPasswordMsg("Теперь можно войти по @имени и паролю на новом устройстве");
+    } catch (e) {
+      setPasswordMsg(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   onMount(() => usernameOf("").then((u) => u && setCur(u)));
   const save = async (e: Event) => {
     e.preventDefault();
@@ -264,6 +339,7 @@ export function UsernameSettings(p: { space: string }) {
     setBusy(false);
   };
   return (
+    <>
     <form class="profile" onSubmit={save}>
       <h3>Имя пользователя</h3>
       <p class="muted">{cur() ? `@${cur()} — по нему вас находят в поиске` : "Не задано: вас можно добавить только по ссылке"}</p>
@@ -279,6 +355,17 @@ export function UsernameSettings(p: { space: string }) {
         setSrv(server());
       }}>Сохранить адрес</button>
     </form>
+    <Show when={cur()}>
+      <form class="profile" onSubmit={enablePassword}>
+        <h3>Вход на новом устройстве</h3>
+        <p class="muted small">Задайте пароль входа длиной от 12 символов. Включить эту возможность можно на устройстве, где создан аккаунт.</p>
+        <input type="password" autocomplete="new-password" placeholder="Пароль аккаунта" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} />
+        <input type="password" autocomplete="new-password" placeholder="Повторите пароль" value={repeat()} onInput={(e) => setRepeat(e.currentTarget.value)} />
+        <Show when={passwordMsg()}><p class="muted small" role="status">{passwordMsg()}</p></Show>
+        <button disabled={busy() || password().length < 12 || password() !== repeat()}>Включить вход по паролю</button>
+      </form>
+    </Show>
+    </>
   );
 }
 

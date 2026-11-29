@@ -128,7 +128,12 @@ impl Mls {
         for kp in kps {
             let kp = KeyPackageIn::tls_deserialize_exact(kp)?
                 .validate(self.provider.crypto(), ProtocolVersion::Mls10)?;
-            ids.push(device(kp.leaf_node().credential())?);
+            let id = device(kp.leaf_node().credential())?;
+            ensure!(
+                kp.leaf_node().signature_key().as_slice() == id,
+                "KeyPackage identity mismatch"
+            );
+            ids.push(id);
             v.push(kp);
         }
         let g = self.groups.get_mut(gid).context("no group")?;
@@ -155,6 +160,45 @@ impl Mls {
 
     /// Joins from a Welcome; returns the group id.
     pub fn join(&mut self, welcome: &[u8]) -> Result<Vec<u8>> {
+        let staged = self.stage_welcome(welcome)?;
+        self.accept_welcome(staged)
+    }
+
+    /// An unsolicited Welcome may only create a pair with the authenticated inviter.
+    pub fn join_pair(
+        &mut self,
+        gid: &[u8; 32],
+        me: &[u8; 32],
+        peer: &[u8; 32],
+        welcome: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            !self.groups.contains_key(gid.as_slice()),
+            "group already exists"
+        );
+        let staged = self.stage_welcome(welcome)?;
+        ensure!(
+            staged.group_context().group_id().as_slice() == gid,
+            "wrong welcome group"
+        );
+        ensure!(
+            staged.welcome_sender()?.signature_key().as_slice() == peer,
+            "wrong welcome author"
+        );
+        let valid = [&me[..], &peer[..]].into_iter().all(|id| {
+            staged
+                .members()
+                .any(|m| m.signature_key == id && device(&m.credential).is_ok_and(|d| d == id))
+        });
+        ensure!(
+            staged.members().count() == 2 && valid,
+            "welcome is not for this pair"
+        );
+        self.accept_welcome(staged)?;
+        Ok(())
+    }
+
+    fn stage_welcome(&self, welcome: &[u8]) -> Result<StagedWelcome> {
         let MlsMessageBodyIn::Welcome(w) = MlsMessageIn::tls_deserialize_exact(welcome)?.extract()
         else {
             return Err(anyhow!("not a welcome"));
@@ -163,8 +207,16 @@ impl Mls {
             .max_past_epochs(PAST_EPOCHS)
             .use_ratchet_tree_extension(true)
             .build();
-        let g = StagedWelcome::new_from_welcome(&self.provider, &cfg, w, None)?
-            .into_group(&self.provider)?;
+        Ok(StagedWelcome::new_from_welcome(
+            &self.provider,
+            &cfg,
+            w,
+            None,
+        )?)
+    }
+
+    fn accept_welcome(&mut self, staged: StagedWelcome) -> Result<Vec<u8>> {
+        let g = staged.into_group(&self.provider)?;
         let id = g.group_id().as_slice().to_vec();
         self.groups.insert(id.clone(), g);
         Ok(id)

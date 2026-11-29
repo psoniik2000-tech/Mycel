@@ -30,7 +30,7 @@ export const SIMPLE_NAME = "Личные чаты";
 export const groupTitle = (name: string) =>
   simple() ? name.replace(/^Моё пространство$/, "Моя группа").replace(/^Пространство (\d+)$/, "Группа $1") : name;
 
-export function ModeChoice(p: { onSimple: () => void; onSpaces: () => void; onRestore: () => void }) {
+export function ModeChoice(p: { onSimple: () => void; onPassword: () => void; onSpaces: () => void; onRestore: () => void }) {
   const [other, setOther] = createSignal(false);
   return (
     <div class="center">
@@ -39,6 +39,7 @@ export function ModeChoice(p: { onSimple: () => void; onSpaces: () => void; onRe
         <h1>Mycel</h1>
         <p class="muted">Мессенджер со сквозным шифрованием: регистрация по имени пользователя, писать можно любому по @имени</p>
         <button class="primary" onClick={() => (setMode("simple"), p.onSimple())}><MessageCircle size={18} /> Начать</button>
+        <button onClick={() => (setMode("simple"), p.onPassword())}>Войти по логину и паролю</button>
         <Show when={other()} fallback={<button class="link" onClick={() => setOther(true)}>Другие способы</button>}>
           <button onClick={() => (setMode("spaces"), p.onSpaces())}><Hash size={18} /> Пространства и свой сервер</button>
           <p class="muted small">Сообщества с общим чатом, администратором и приглашениями, свой якорь вместо главного сервера</p>

@@ -147,6 +147,15 @@ impl Node {
         phrase: &str,
         bytes: Vec<u8>,
     ) -> Result<()> {
+        self.put_archive(server, slot(phrase)?, bytes).await
+    }
+
+    pub(super) async fn put_archive(
+        &self,
+        server: &str,
+        slot: [u8; 32],
+        bytes: Vec<u8>,
+    ) -> Result<()> {
         ensure!(
             !bytes.is_empty() && bytes.len() <= MAX_ARCHIVE,
             "text archive exceeds 16 MiB"
@@ -162,7 +171,7 @@ impl Node {
         let req = DirReq::PutHistory {
             owner,
             cert,
-            slot: slot(phrase)?,
+            slot,
             size: bytes.len() as u32,
         };
         let (relay, id) = resolve(server.split_whitespace().next().unwrap_or_default()).await?;
@@ -190,7 +199,11 @@ impl Node {
 
 /// Retrieve an encrypted archive without opening or creating an account on this device.
 pub async fn download(server: &str, phrase: &str) -> Result<Vec<u8>> {
-    let req = DirReq::GetHistory(slot(phrase)?);
+    get_archive(server, slot(phrase)?).await
+}
+
+pub(super) async fn get_archive(server: &str, slot: [u8; 32]) -> Result<Vec<u8>> {
+    let req = DirReq::GetHistory(slot);
     let (relay, id) = resolve(server.split_whitespace().next().unwrap_or_default()).await?;
     let (net, _, _, _incoming) =
         Net::bind(SecretKey::generate(), 0, &[relay.to_string()], false).await?;

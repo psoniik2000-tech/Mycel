@@ -44,7 +44,7 @@ type Space = { id: string; name: string; remembered: boolean; archiveOnly?: bool
 type Status = { spaces: Space[]; last: string | null; current: string | null; dir: string; in_space: boolean };
 type Tab = "chats" | "people" | "groups" | "calls" | "settings";
 // What the user came to do, picked before the password (unknown: Onboard offers both).
-type How = "create" | "join";
+type How = "create" | "join" | "password";
 
 const time = (ts: number) => new Date(ts).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
 /** Chat list time, as in Telegram: today the time, this week the weekday, older the date. */
@@ -432,7 +432,7 @@ export default function App() {
       {(s) => (
         <Switch>
           <Match when={stage() === "spaces" && !s().spaces.length && !mode()}>
-            <ModeChoice onSimple={() => enter()} onSpaces={() => setStage("spaces")} onRestore={() => setRestoring(true)} />
+            <ModeChoice onSimple={() => enter()} onPassword={() => enter(undefined, "password")} onSpaces={() => setStage("spaces")} onRestore={() => setRestoring(true)} />
             <Show when={restoring()}><Restore onClose={() => setRestoring(false)} /></Show>
           </Match>
           <Match when={stage() === "spaces"}>
@@ -496,7 +496,7 @@ function Lock(p: { space?: Space; how?: How; link: string; count: number; onDone
         <h1>{simple() ? "Mycel" : p.space?.name ?? (joining() ? "Вступить по ссылке" : "Новое пространство")}</h1>
         <p class="muted">
           {exists() ? "Введите пароль, чтобы открыть переписку"
-            : `Придумайте пароль: им шифруются все данные на этом устройстве${joining() ? ". Ссылку-приглашение вставите на следующем шаге" : ""}`}
+            : `Придумайте пароль: им шифруются все данные на этом устройстве${joining() ? ". Ссылку-приглашение вставите на следующем шаге" : p.how === "password" ? ". Пароль аккаунта введёте на следующем шаге" : ""}`}
         </p>
         <Show when={!exists() && !joining() && !simple()}>
           <input placeholder="Название (видно только вам)" maxLength={64} value={name()} onInput={(e) => setName(e.currentTarget.value)} />
@@ -988,6 +988,17 @@ function BackupSettings(p: { chats: string[] }) {
       setBusy(false);
     }
   };
+  const enableAccountPhrase = async () => {
+    setBusy(true);
+    try {
+      await invoke("enable_account_phrase", { server: server() });
+      setMsg("Восстановление аккаунта по 24 словам включено");
+    } catch (e) {
+      setMsg(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const exportChat = async () => {
     if (!(await ask("В файле переписка будет НЕ зашифрована: её прочитает любой, у кого окажется файл. Продолжить?", { title: "Экспорт переписки", okLabel: "Экспортировать", cancelLabel: "Отмена" }))) return;
     const to = await target("chat.html", "html");
@@ -1022,10 +1033,11 @@ function BackupSettings(p: { chats: string[] }) {
         <button disabled={busy() || !hasPhrase()} onClick={saveText}>Сохранить текст на сервере</button>
       </div>
       <Show when={!hasPhrase()}><p class="muted small">Для копии на сервере сначала создайте фразу восстановления.</p></Show>
-      <h3>Фраза для резервной копии</h3>
-      <p class="muted">24 слова открывают файл, созданный с этой фразой. Для входа в прежний аккаунт нужен QR или ссылка с основного устройства.</p>
+      <h3>Фраза восстановления</h3>
+      <p class="muted">24 слова открывают сохранённую копию. Чтобы они также возвращали доступ к аккаунту, включите восстановление на устройстве, где создали аккаунт.</p>
       <div class="actions">
         <button onClick={newPhrase}>{hasPhrase() ? "Создать новую фразу" : "Создать фразу восстановления"}</button>
+        <button disabled={busy() || !hasPhrase()} onClick={enableAccountPhrase}>Включить восстановление аккаунта</button>
       </div>
       <Show when={shown()}>
         <div class="modal">
@@ -1232,9 +1244,9 @@ function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink
     setBusy("");
   };
   return (
-    <Show when={p.how || other()} fallback={
+    <Show when={(p.how && p.how !== "password") || other()} fallback={
       <div class="center">
-        <QuickStart space={spaceId} color={Math.floor(Math.random() * PALETTE.length)} onDone={p.onDone} onOther={() => setOther(true)} scan={android ? scanQr : undefined} onCancel={p.onCancel} canceling={p.canceling} />
+        <QuickStart space={spaceId} startByPassword={p.how === "password"} color={Math.floor(Math.random() * PALETTE.length)} onDone={p.onDone} onOther={() => setOther(true)} scan={android ? scanQr : undefined} onCancel={p.onCancel} canceling={p.canceling} />
       </div>
     }>
     <div class="center">

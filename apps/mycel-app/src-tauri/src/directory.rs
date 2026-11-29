@@ -6,12 +6,24 @@ use std::sync::Arc;
 use tauri::{AppHandle, State};
 
 /// Readable Russian text for directory errors.
-fn dir_err(e: anyhow::Error) -> String {
+pub(super) fn dir_err(e: anyhow::Error) -> String {
     let t = err(e);
     if t.contains(dir::DIR_TAKEN) {
         "Это имя пользователя уже занято".into()
     } else if t.contains(dir::DIR_RELEASED) {
         "Администратор освободил это имя. Выберите другое имя пользователя".into()
+    } else if t.contains("wrong username or account password") {
+        "Неверное имя или пароль, либо вход по паролю ещё не включён для этого аккаунта".into()
+    } else if t.contains("account signing key unavailable on this device") {
+        "Настроить восстановление можно на устройстве, на котором создан аккаунт".into()
+    } else if t.contains("no text archive for this phrase") {
+        "На этом сервере нет аккаунта, для которого включено восстановление по этой фразе".into()
+    } else if t.contains(mycel_core::backup::BAD_PHRASE) {
+        "Проверьте все 24 слова и их порядок".into()
+    } else if t.contains("account password is already set") {
+        "Вход по паролю уже включён".into()
+    } else if t.contains("contact mailbox unavailable") {
+        "Сервер не принял приглашение. Попробуйте добавить контакт ещё раз".into()
     } else if t.contains("main server unreachable") || t.contains("not a Mycel main server") {
         format!("Сервер имён недоступен ({t})")
     } else if t.contains(dir::DIR_DENIED) {
@@ -36,6 +48,45 @@ fn dir_err(e: anyhow::Error) -> String {
 pub async fn dir_register(st: State<'_, App>, server: String, username: String) -> R<String> {
     st.node()?
         .dir_register(&server, &username)
+        .await
+        .map_err(dir_err)
+}
+
+#[tauri::command]
+pub async fn dir_enroll_password(
+    st: State<'_, App>,
+    server: String,
+    username: String,
+    password: String,
+) -> R<()> {
+    st.node()?
+        .dir_enroll_password(&server, &username, &password)
+        .await
+        .map_err(dir_err)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn dir_password_login(
+    st: State<'_, App>,
+    server: String,
+    username: String,
+    password: String,
+) -> R<String> {
+    st.node()?
+        .dir_password_login(&server, &username, &password)
+        .await
+        .map_err(dir_err)
+}
+
+#[tauri::command]
+pub async fn dir_phrase_login(
+    st: State<'_, App>,
+    server: String,
+    phrase: String,
+) -> R<(String, String)> {
+    st.node()?
+        .dir_phrase_login(&server, &phrase)
         .await
         .map_err(dir_err)
 }
