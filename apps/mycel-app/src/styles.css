@@ -345,6 +345,16 @@ button.del { color: var(--danger); }
 .dialog > button.del { color: var(--danger); }
 .dialog > button:not(.primary):hover:not(:disabled) { background: var(--hover); }
 .dialog .chat-row { border-radius: 10px; }
+.dialog .call-invite-row {
+  display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; align-items: center;
+  gap: 12px; width: 100%; min-height: 56px; padding: 8px 10px; border: 0;
+  border-radius: 10px; background: none; color: var(--text); text-align: left;
+}
+.dialog .call-invite-row:hover:not(:disabled) { background: var(--hover); }
+.dialog .call-invite-row:disabled { opacity: .55; cursor: default; }
+.dialog .call-invite-row .avatar { width: 40px; height: 40px; font-size: 15px; }
+.dialog .call-invite-name { min-width: 0; }
+.dialog .call-invite-status { margin-left: auto; white-space: nowrap; }
 .profile { align-items: center; text-align: center; }
 .profile > .avatar { width: 96px; height: 96px; font-size: 32px; margin-bottom: 8px; }
 .profile > button { align-self: stretch; }

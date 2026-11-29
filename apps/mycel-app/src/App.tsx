@@ -36,8 +36,10 @@ type Msg = { id: string; author: string; authorName?: string | null; mine: boole
   ttl: number; fwd: string | null; service: boolean };
 type CallView = { id: string; video: boolean; author: string; chat: string; mine: boolean; ts: number; duration_ms: number | null; missed: boolean; active: boolean };
 // chat: "" = the space chat (group call), else the 1:1 partner's id.
-type CallSignal = { id: string; action: "offer" | "accept" | "reject" | "end"; video: boolean; author: string; device: string; chat: string; ts: number };
-type Active = { id: string; video: boolean; started: number; peers: string[]; chat: string };
+type CallSignal = { id: string; space: string; action: "offer" | "accept" | "reject" | "end"; video: boolean; own: boolean; ring: boolean; author: string; name: string; device: string; chat: string; ts: number };
+type CallSession = { id: string; waiting_ms: number | null };
+const CALL_WAIT_MS = 180_000;
+type Active = { id: string; space: string; video: boolean; started: number; peers: string[]; chat: string; rejectedInvite?: CallSignal };
 type Member = { id: string; me: boolean; admin: boolean; name: string | null; avatar: string; color: number | null; link: "direct" | "relay" | null; online: boolean; seen: number | null; hidden: boolean; removed: boolean };
 type ChatRow = { id: string; name?: string | null; readOnly?: boolean; last: Msg | null; unread: number; muted: boolean; mention: boolean; pin: number | null; archived: boolean };
 type Space = { id: string; name: string; remembered: boolean; archiveOnly?: boolean };
@@ -183,8 +185,8 @@ const dropDrafts = (space: string) => {
 };
 const clock = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 const callLabel = (c: CallView) =>
-  c.missed ? (c.mine ? "Без ответа" : "Пропущенный звонок")
-  : c.active ? "Идёт звонок"
+  c.active ? "Идёт звонок"
+  : c.missed ? (c.mine ? "Без ответа" : "Пропущенный звонок")
   : `${c.video ? "Видеозвонок" : "Звонок"}, ${clock(c.duration_ms ?? 0)}`;
 
 /** The connection to a member in words (tooltip, ⋮ menu); one who hides their time shows only that. */
@@ -324,6 +326,8 @@ export default function App() {
   const [how, setHow] = createSignal<How>();
   const [invite, setInvite] = createSignal("");
   const [restoring, setRestoring] = createSignal(false);
+  const [incoming, setIncoming] = createSignal<CallSignal>();
+  const [pendingAnswer, setPendingAnswer] = createSignal<CallSignal>();
   const [theme, setTheme] = createSignal(localStorage.getItem("theme") ?? "system");
   createEffect(() => {
     document.documentElement.dataset.theme = theme();
@@ -388,6 +392,7 @@ export default function App() {
     setStage("spaces");
   };
   const back = async (id?: string) => {
+    setPendingAnswer(undefined);
     const previous = returnTo();
     setCanceling(true);
     try {
@@ -441,15 +446,69 @@ export default function App() {
     if (stage() === "onboard" && status()?.current && !status()?.in_space) setHow("join");
     else enter(undefined, "join");
   };
+  // The incoming call belongs to the account that received the offer, even if Main remounts.
+  const handledCalls = new Set<string>();
+  const endedCalls = new Map<string, number>();
+  const onCall = (c: CallSignal) => {
+    const key = c.space + c.id;
+    const device = key + c.device;
+    if (c.action === "end") endedCalls.set(device, Math.max(c.ts, endedCalls.get(device) ?? 0));
+    if (c.own && (c.action === "offer" || c.action === "accept")) handledCalls.add(key);
+    const dismiss = (call?: CallSignal) => call?.id === c.id && call.space === c.space
+      && (c.own && c.action === "accept" || c.action === "end" && call.device === c.device);
+    if (dismiss(incoming())) setIncoming(undefined);
+    if (dismiss(pendingAnswer())) setPendingAnswer(undefined);
+    if (c.action === "offer" && c.ring && !active() && !callStarting && !pendingAnswer()
+        && !handledCalls.has(key) && c.ts > (endedCalls.get(device) ?? 0)
+        && Date.now() - c.ts < CALL_WAIT_MS && !incoming()) setIncoming(c);
+  };
+  const answerIncoming = async (c: CallSignal) => {
+    const s = status();
+    const target = s?.spaces.find((account) => account.id === c.space);
+    if (!target || target.archiveOnly) {
+      setIncoming(undefined);
+      return message("Аккаунт входящего звонка недоступен.", { title: "Звонок", kind: "error" });
+    }
+    handledCalls.add(c.space + c.id);
+    setIncoming(undefined);
+    setPendingAnswer(c);
+    if (stage() !== "main" || s?.current !== target.id) {
+      setReturnTo(s?.spaces.find((account) => account.id === s?.current));
+      await enter(target);
+    }
+  };
+  const rejectIncoming = (c: CallSignal) => {
+    handledCalls.add(c.space + c.id);
+    setIncoming(undefined);
+    if (status()?.current === c.space) void invoke("call_reject", { id: c.id, space: c.space }).catch(() => {});
+  };
   onMount(async () => {
     checkUpdate().then(setRelease, () => {});
     await start();
     await onOpenUrl(invited);
     await invited(await getCurrent());
   });
+  onMount(() => {
+    const subscribed = listen<CallSignal>("call", (e) => onCall(e.payload));
+    const timer = setInterval(() => {
+      const c = incoming();
+      if (!c) return;
+      if (Date.now() - c.ts >= CALL_WAIT_MS) setIncoming(undefined);
+      else if (status()?.current === c.space) {
+        invoke<boolean>("call_answered_elsewhere", { space: c.space }).then((answered) => {
+          if (answered && incoming() === c) setIncoming(undefined);
+        }).catch(() => {});
+      }
+    }, 3000);
+    onCleanup(() => {
+      clearInterval(timer);
+      void subscribed.then((unlisten) => unlisten()).catch(() => {});
+    });
+  });
   return (
     <Show when={status()}>
       {(s) => (
+        <>
         <Switch>
           <Match when={stage() === "choose" || (stage() === "spaces" && !s().spaces.length && !mode())}>
             <ModeChoice onSimple={() => enter()} onPassword={() => enter(undefined, "password")} onSpaces={() => enter(undefined, "create")} onJoin={() => enter(undefined, "join")} onRestore={() => setRestoring(true)}
@@ -474,9 +533,14 @@ export default function App() {
           <Match when={stage() === "main" && s().spaces.find((x) => x.id === s().current)}>
             {(sp) => /* Another space is another node: Main starts over (chats, messages, listeners). */ <Show when={sp().id} keyed>{(_) => <Main dir={s().dir} theme={theme()} setTheme={setTheme} space={sp()} spaces={s().spaces} onLeave={leave} refresh={refresh}
               onEnter={(id) => { const next = s().spaces.find((x) => x.id === id); if (next) { setReturnTo(sp()); enter(next); } }}
+              pendingAnswer={pendingAnswer()} onAnswerHandled={() => setPendingAnswer(undefined)}
               onAdd={() => { setReturnTo(sp()); setInvite(""); setStage("choose"); }} />}</Show>}
           </Match>
         </Switch>
+        <Show when={stage() === "main" && incoming()} keyed>
+          {(c) => <Incoming c={c} account={s().spaces.find((x) => x.id === c.space)?.name} onAccept={() => void answerIncoming(c)} onReject={() => rejectIncoming(c)} />}
+        </Show>
+        </>
       )}
     </Show>
   );
@@ -1320,8 +1384,10 @@ function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink
 const [active, setActive] = createSignal<Active>();
 const [tiles, setTiles] = createSignal<Peer[]>([]);
 let media: CallMedia | undefined;
+let callStarting = false;
+let callEnding = false;
 
-function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void }) {
+function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void; pendingAnswer?: CallSignal; onAnswerHandled: () => void }) {
   const [del, setDel] = createSignal(false);
   const [deleteAccount, setDeleteAccount] = createSignal<Space>();
   const archiveOnly = () => !!p.space.archiveOnly;
@@ -1453,14 +1519,21 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
 
   // Calls (§9): `incoming` rings full screen; `active` (module level: a call outlives a space
   // switch, its node stays open in the background) is the call screen (started = 0 while ringing out).
-  const [incoming, setIncoming] = createSignal<CallSignal>();
   const [callErr, setCallErr] = createSignal("");
-  const endCall = async () => {
+  const [callWaiting, setCallWaiting] = createSignal<number>();
+  const clearCall = () => {
     media?.stop();
     media = undefined;
     setTiles([]);
     setActive(undefined);
+    setCallWaiting(undefined);
+  };
+  const endCall = async () => {
+    if (callEnding) return;
+    callEnding = true;
+    clearCall();
     await invoke("call_end").catch(() => {});
+    callEnding = false;
     reload();
   };
   // The call goes on in another space: the app keeps this space's node open until it ends.
@@ -1476,73 +1549,87 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
   };
   const openMedia = async (video: boolean) => {
     media = new CallMedia(setTiles);
-    await media.start(video);
+    await media.start(video, p.space.id);
   };
   const startCall = async (video: boolean, to = chat()) => {
-    if (active()) return;
+    if (active() || callStarting || callEnding) return;
+    callStarting = true;
     setCallErr("");
     try {
       if (to) await invoke("open_dm", { peer: to });
       await openMedia(video);
-      setActive({ id: await invoke<string>("call_start", { chat: to, video }), video, started: 0, peers: [], chat: to });
+      setActive({ id: await invoke<string>("call_start", { chat: to, video }), space: p.space.id, video, started: 0, peers: [], chat: to });
+      setCallWaiting(CALL_WAIT_MS);
       reload();
       loadCalls();
-      // Nobody answers in 45 s: hang up (the feed shows "no answer").
-      const id = active()!.id;
-      setTimeout(() => active()?.id === id && !active()!.started && endCall(), 45_000);
     } catch (e) {
       setCallErr("Не удалось начать звонок: " + errText(e));
-      endCall();
+      await endCall();
+    } finally {
+      callStarting = false;
     }
   };
   // Answers the ring, or joins a call still going on from its line in the chat.
-  const acceptCall = async (c: Pick<CallSignal, "id" | "video" | "chat"> = incoming()!) => {
-    if (incoming()?.id === c.id) setIncoming(undefined);
-    if (active()) await endCall();
+  const acceptCall = async (c: Pick<CallSignal, "id" | "video" | "chat">, incomingCall = false) => {
+    if (callStarting || callEnding) return;
+    callStarting = true;
     setCallErr("");
     try {
+      if (active()) await endCall();
       await openMedia(c.video);
-      const peers = await invoke<string[]>("call_accept", { id: c.id });
-      setActive({ id: c.id, video: c.video, started: Date.now(), peers, chat: c.chat });
+      const peers = await invoke<string[]>("call_accept", { id: c.id, space: p.space.id });
+      setActive({ id: c.id, space: p.space.id, video: c.video, started: Date.now(), peers, chat: c.chat });
+      setCallWaiting(undefined);
     } catch (e) {
       setCallErr("Не удалось ответить: " + errText(e));
-      endCall();
+      clearCall();
+      if (incomingCall) void message(errText(e), { title: "Не удалось ответить", kind: "error" });
+    } finally {
+      callStarting = false;
     }
   };
-  const rejectCall = () => {
-    const c = incoming()!;
-    setIncoming(undefined);
-    invoke("call_reject", { id: c.id });
-  };
-  // Retried sends can deliver a call's End before its Offer: never ring an ended call.
-  const ended = new Set<string>();
+  createEffect(() => {
+    const c = p.pendingAnswer;
+    if (c?.space !== p.space.id) return;
+    p.onAnswerHandled();
+    if (Date.now() - c.ts < CALL_WAIT_MS) void acceptCall(c, true);
+    else void message("Входящий звонок уже завершён.", { title: "Звонок" });
+  });
   const onCall = (c: CallSignal) => {
     const a = active();
-    if (c.action === "end") ended.add(c.id + c.author);
-    // A stale ring (its End got lost) must not block a new call.
-    if (c.action === "offer" && a?.id !== c.id && !ended.has(c.id + c.author) && Date.now() - c.ts < 60_000 && !(incoming() && Date.now() - incoming()!.ts < 60_000)) setIncoming(c);
-    if ((c.action === "end" || c.action === "reject") && incoming()?.id === c.id && incoming()!.author === c.author) setIncoming(undefined);
-    if (a?.id === c.id) {
+    if (a?.id === c.id && a.space === c.space && !c.own) {
       if (c.action === "accept") setActive({ ...a, started: a.started || Date.now(), peers: [...new Set([...a.peers, c.author])] });
       if (c.action === "end" || c.action === "reject") {
         const peers = a.peers.filter((p) => p !== c.author);
-        setActive({ ...a, peers });
+        setActive({ ...a, peers, rejectedInvite: c.action === "reject" ? c : undefined });
         media?.drop(c.device);
-        // Everyone left (or the only other person declined): hang up. Someone invited from another
-        // chat sends no signal here, only media: their tile keeps the call (see the effect below).
-        if ((a.started && !peers.length && !tiles().some((t) => t.id !== c.device)) || (c.action === "reject" && (a.chat || members().length <= 2))) endCall();
+        // Keep the call lobby alive after a participant leaves. The caller or a group member can
+        // join again from the active call line for up to three minutes.
       }
     }
+    if (c.space !== p.space.id) return;
     if (c.chat === chat()) reload();
     else loadChats();
     loadCalls();
   };
-  // The last tile gone (people outside this chat leave without a signal here) and nobody left: hang up.
-  createEffect(() => {
-    const a = active();
-    if (a?.started && !a.peers.length && !tiles().length) endCall();
-  });
+  // A call is a lobby until its three-minute lifetime expires. The last participant leaving does
+  // not end it, so another person can join from the active call line.
   const pollPeers = () => invoke<number>("peers").then(setPeers);
+  let callSessionPoll = 0;
+  const pollCallSession = () => {
+    const before = active()?.id;
+    if (!before) return;
+    const currentMedia = media;
+    invoke<CallSession | null>("call_session").then((session) => {
+      if (active()?.id !== before || media !== currentMedia) return;
+      if (!session) {
+        void endCall();
+        return;
+      }
+      if (before !== session.id) return;
+      setCallWaiting(session.waiting_ms ?? undefined);
+    }).catch(() => {});
+  };
   onMount(async () => {
     loadMembers();
     loadCalls();
@@ -1550,6 +1637,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     pollPeers();
     // A join comes as an MLS commit, not a message: poll members with peers.
     const timer = setInterval(() => (pollPeers(), loadMembers()), 3000);
+    callSessionPoll = window.setInterval(pollCallSession, 3000);
     // Listen before the first load, so nothing that arrives in between is lost.
     const onMsg = (c: string) => (c === chat() ? reload() : loadChats());
     const un = await listen<string>("message", (e) => onMsg(e.payload));
@@ -1586,6 +1674,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     // After the awaits the owner is gone: without it the cleanup would never run.
     runWithOwner(owner, () => onCleanup(() => {
       clearInterval(timer);
+      clearInterval(callSessionPoll);
       document.removeEventListener("visibilitychange", onVis);
       removeEventListener("popstate", onBack);
       un();
@@ -1762,7 +1851,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
             </Show>
           </Match>
           <Match when={tab() === "calls"}>
-            <Calls calls={callList()} onCall={startCall} inCall={!!active()} />
+            <Calls calls={callList()} onCall={startCall} onJoin={acceptCall} inCall={!!active()} />
           </Match>
           <Match when={tab() === "people"}>
             <People members={members()} simple={simple() && personal()} onWrite={openChat} onProfile={setProfile} onCall={(id, v) => startCall(v, id)} inCall={!!active()} />
@@ -1928,11 +2017,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
         </div>
       </Show>
       <Show when={active()}>
-        <CallScreen a={active()!} tiles={tiles()} media={media!} onEnd={endCall} />
-      </Show>
-      {/* After the call screen: a new call rings on top of an active one. */}
-      <Show when={incoming()}>
-        <Incoming c={incoming()!} onAccept={() => acceptCall()} onReject={rejectCall} />
+        <CallScreen a={active()!} space={p.space.id} waitingMs={callWaiting()} tiles={tiles()} media={media!} onEnd={endCall} />
       </Show>
     </div>
   );
@@ -3008,7 +3093,7 @@ function Chat(p: {
   );
 }
 
-function Calls(p: { calls: CallView[]; onCall: (video: boolean, to: string) => void; inCall: boolean }) {
+function Calls(p: { calls: CallView[]; onCall: (video: boolean, to: string) => void; onJoin: (call: CallView) => void; inCall: boolean }) {
   return (
     <div class="scroll">
       <Show when={!p.calls.length}><p class="empty muted">Звонков пока не было</p></Show>
@@ -3021,11 +3106,11 @@ function Calls(p: { calls: CallView[]; onCall: (video: boolean, to: string) => v
               {c.chat || !c.mine ? <Avatar id={who()} /> : <div class="avatar group"><Hash size={20} /></div>}
               <div class="grow">
                 <b class="ellipsis">{c.chat ? nameOf(c.chat) : c.mine ? groupName() : `${nameOf(c.author)} · ${groupName()}`}</b>
-                <div class="muted small ellipsis" classList={{ error: c.missed && !c.mine }}>
+                <div class="muted small ellipsis" classList={{ error: !c.active && c.missed && !c.mine }}>
                   {c.mine ? "↗ " : "↙ "}{callLabel(c)} · {when(c.ts) === time(c.ts) ? time(c.ts) : `${when(c.ts)}, ${time(c.ts)}`}
                 </div>
               </div>
-              <button class="icon" disabled={p.inCall} onClick={() => p.onCall(c.video, c.chat)} title="Позвонить снова">
+              <button class="icon" disabled={p.inCall} onClick={() => c.active ? p.onJoin(c) : p.onCall(c.video, c.chat)} title={c.active ? "Присоединиться" : "Позвонить снова"}>
                 {c.video ? <Video size={20} /> : <Phone size={20} />}
               </button>
             </div>
@@ -3036,13 +3121,13 @@ function Calls(p: { calls: CallView[]; onCall: (video: boolean, to: string) => v
   );
 }
 
-function Incoming(p: { c: CallSignal; onAccept: () => void; onReject: () => void }) {
+function Incoming(p: { c: CallSignal; account?: string; onAccept: () => void; onReject: () => void }) {
   onCleanup(ring("in"));
   return (
     <div class="call-screen incoming">
       <Avatar id={p.c.author} />
-      <h2>{nameOf(p.c.author)}</h2>
-      <p class="muted">{p.c.video ? "Входящий видеозвонок" : "Входящий звонок"}{p.c.chat ? "" : ` · ${groupName()}`}</p>
+      <h2>{p.c.name}</h2>
+      <p class="muted">{p.c.video ? "Входящий видеозвонок" : "Входящий звонок"}{p.account && ` · ${p.account}`}</p>
       <div class="call-buttons">
         <button class="round hang" onClick={p.onReject} title="Отклонить"><PhoneOff size={26} /></button>
         <button class="round accept" onClick={p.onAccept} title="Принять">{p.c.video ? <Video size={26} /> : <Phone size={26} />}</button>
@@ -3062,7 +3147,7 @@ function CallTop(p: { onMini: () => void; label: string }) {
   );
 }
 
-function CallScreen(p: { a: Active; tiles: Peer[]; media: CallMedia; onEnd: () => void }) {
+function CallScreen(p: { a: Active; space: string; waitingMs?: number; tiles: Peer[]; media: CallMedia; onEnd: () => void }) {
   const [mini, setMini] = createSignal(false);
   const [now, setNow] = createSignal(Date.now());
   const [mic, setMic] = createSignal(p.media.mic);
@@ -3071,8 +3156,9 @@ function CallScreen(p: { a: Active; tiles: Peer[]; media: CallMedia; onEnd: () =
   const [camErr, setCamErr] = createSignal(p.media.camErr);
   const [front, setFront] = createSignal(true);
   const [screen, setScreen] = createSignal(p.media.screen);
+  const [waitingAt, setWaitingAt] = createSignal(Date.now());
   const [adding, setAdding] = createSignal(false);
-  const [invited, setInvited] = createSignal<string[]>([]);
+  const [invites, setInvites] = createSignal<Record<string, { until: number; rejected?: boolean }>>({});
   const [addErr, setAddErr] = createSignal("");
   p.media.onScreenEnd = () => setScreen(false);
   const toggleScreen = async () => {
@@ -3086,22 +3172,56 @@ function CallScreen(p: { a: Active; tiles: Peer[]; media: CallMedia; onEnd: () =
     }
   };
   const invite = async (id: string) => {
+    if (pendingInvite(id)) return;
     setAddErr("");
+    setInvites((old) => ({ ...old, [id]: { until: Date.now() + CALL_WAIT_MS } }));
     try {
       await invoke("call_invite", { chat: id });
-      setInvited([...invited(), id]);
     } catch (e) {
-      setAddErr(String(e));
+      setInvites((old) => {
+        const next = { ...old };
+        delete next[id];
+        return next;
+      });
+      setAddErr(errText(e));
     }
   };
+  const rejectedInvite = createMemo(() => p.a.rejectedInvite);
+  createEffect(() => {
+    const account = rejectedInvite()?.author;
+    if (account) setInvites((old) => old[account] ? { ...old, [account]: { until: 0, rejected: true } } : old);
+  });
   const t = setInterval(() => setNow(Date.now()), 250);
   onCleanup(() => clearInterval(t));
+  createEffect(() => {
+    p.waitingMs;
+    setWaitingAt(Date.now());
+  });
   // Ringback until someone answers.
   createEffect(() => {
     if (!p.a.started) onCleanup(ring("out"));
   });
   const toggleMic = () => (p.media.setMic(!mic()), setMic(!mic()));
-  const dur = () => (p.a.started ? clock(now() - p.a.started) : "Вызов…");
+  const waiting = () => p.waitingMs === undefined ? "" : ` · ${clock(Math.max(0, p.waitingMs - (now() - waitingAt())))}`;
+  const dur = () => p.waitingMs !== undefined
+    ? `${p.a.started ? "Ожидаем участников" : "Ждём ответа"}${waiting()}`
+    : p.a.started ? clock(now() - p.a.started) : "Ждём ответа";
+  const participantIds = () => new Set([
+    ...p.a.peers,
+    ...p.tiles.map((t) => t.account() ?? t.id),
+  ]);
+  const candidates = () => {
+    if (p.space !== p.a.space) return [];
+    const active = participantIds();
+    const seen = new Set<string>();
+    return people().filter((m) => {
+      if (m.me || m.removed || m.id === p.a.chat || active.has(m.id) || seen.has(m.id)) return false;
+      seen.add(m.id);
+      return true;
+    });
+  };
+  const pendingInvite = (id: string) => (invites()[id]?.until ?? 0) > now()
+    && !participantIds().has(id);
   const toggleCam = async () => {
     setCamErr("");
     try {
@@ -3141,7 +3261,7 @@ function CallScreen(p: { a: Active; tiles: Peer[]; media: CallMedia; onEnd: () =
           )}
         </For>
         <Show when={!p.tiles.length}>
-          <div class="tile"><span class="muted">{p.a.started ? "Соединяемся…" : "Ждём ответа"}</span></div>
+          <div class="tile"><span class="muted">{p.a.started ? "Ожидаем участников…" : "Ждём ответа"}</span></div>
         </Show>
       </div>
       <Show when={cam() || screen()}>
@@ -3170,11 +3290,13 @@ function CallScreen(p: { a: Active; tiles: Peer[]; media: CallMedia; onEnd: () =
           <div class="card dialog" onClick={(e) => e.stopPropagation()}>
             <h3>Добавить в звонок</h3>
             <div class="dialog-list">
-              <For each={people().filter((m) => !m.me && !m.removed)} fallback={<p class="muted">Некого добавить</p>}>
+              <For each={candidates()} fallback={<p class="muted">{p.space === p.a.space ? "Некого добавить" : "Откройте аккаунт этого звонка"}</p>}>
                 {(m) => (
-                  <button class="row chat-row" disabled={invited().includes(m.id)} onClick={() => invite(m.id)}>
-                    <Avatar id={m.id} /><b class="ellipsis">{nameOf(m.id)}</b>
-                    <Show when={invited().includes(m.id)}><span class="muted">Звоним…</span></Show>
+                  <button class="call-invite-row" disabled={pendingInvite(m.id)} onClick={() => invite(m.id)}>
+                    <Avatar id={m.id} /><b class="call-invite-name ellipsis">{nameOf(m.id)}</b>
+                    <Show when={invites()[m.id]}>
+                      <span class="call-invite-status muted">{pendingInvite(m.id) ? "Звоним…" : invites()[m.id]?.rejected ? "Отклонён" : "Без ответа"}</span>
+                    </Show>
                   </button>
                 )}
               </For>

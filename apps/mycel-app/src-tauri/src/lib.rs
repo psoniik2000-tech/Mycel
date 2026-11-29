@@ -220,6 +220,22 @@ fn note(n: &Node, ev: &Event, chat: &Chat) -> Option<(String, String)> {
     Some((who, text))
 }
 
+fn is_call_offer(ev: &Event) -> bool {
+    matches!(
+        ev.body,
+        EventBody::Call {
+            action: CallAction::Offer { .. } | CallAction::Invite { .. },
+            ..
+        }
+    )
+}
+
+fn fresh_call(ev: &Event) -> bool {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .is_ok_and(|now| now.as_millis().saturating_sub(u128::from(ev.timestamp_ms)) < 180_000)
+}
+
 /// `space`, `chat`: Android groups a chat's messages and adds Reply / Read buttons (Push.kt).
 fn notify(app: &AppHandle, space: &str, chat: &str, title: String, body: String) {
     if app.state::<Visible>().0.load(Ordering::Relaxed) {
@@ -360,6 +376,9 @@ async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Ve
             tokio::select! {
                 Some(ev) = rx.recv() => {
                     let chat = node.event(&ev.id).map(|e| e.0).unwrap_or(None);
+                    if is_call_offer(&ev) && (!fresh_call(&ev) || node.call_busy().await) {
+                        continue;
+                    }
                     if let Some((title, body)) = note(&node, &ev, &chat) {
                         if spaces::List::arrived(root, id, &chat_id(&chat)) && !node.mentions_me(&ev)
                         {
@@ -518,6 +537,8 @@ impl<'a> Ctx<'a> {
 #[derive(Serialize, Clone)]
 struct CallView {
     id: String,
+    #[serde(skip)]
+    event_id: [u8; 32],
     video: bool,
     /// The offerer.
     author: String,
@@ -537,10 +558,14 @@ struct CallView {
 #[derive(Serialize, Clone)]
 struct CallSignal {
     id: String,
+    space: String,
     /// offer | accept | reject | end
     action: &'static str,
     video: bool,
+    own: bool,
+    ring: bool,
     author: String,
+    name: String,
     /// The author's device (short id), as call frames name it.
     device: String,
     chat: String,
@@ -695,6 +720,9 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
     } = &ev.body
     {
         let c = cx.calls.get(&hex(call_id))?.clone();
+        if c.event_id != ev.id {
+            return None;
+        }
         return Some(Msg {
             id: hex(&ev.id),
             author: who(n, &ev.author_device),
@@ -848,20 +876,22 @@ fn calls(n: &Node, hist: &[Event], chat: &str) -> HashMap<String, CallView> {
         let active = !devs.is_empty();
         match action {
             CallAction::Offer { video } | CallAction::Invite { video, .. } => {
-                out.insert(
-                    id.clone(),
-                    CallView {
-                        id,
-                        video: *video,
-                        author: who(n, &e.author_device),
-                        chat: chat.into(),
-                        mine: n.account_of(&e.author_device) == me,
-                        ts: e.timestamp_ms,
-                        duration_ms: None,
-                        missed: true,
-                        active,
-                    },
-                );
+                let c = out.entry(id.clone()).or_insert_with(|| CallView {
+                    id,
+                    event_id: e.id,
+                    video: *video,
+                    author: who(n, &e.author_device),
+                    chat: chat.into(),
+                    mine: n.account_of(&e.author_device) == me,
+                    ts: e.timestamp_ms,
+                    duration_ms: None,
+                    missed: true,
+                    active,
+                });
+                // Invites repeat the same call in another chat. Keep the original row and
+                // only refresh its live state, otherwise one call appears several times.
+                c.active = active;
+                c.video |= *video;
             }
             CallAction::Accept => {
                 if let Some(c) = out.get_mut(&id) {
@@ -980,6 +1010,34 @@ fn chat_msgs(
             ..m
         })
         .collect())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn repeated_invites_keep_one_row_per_call() {
+    let root = std::env::temp_dir().join(format!("mycel-call-history-{}", spaces::new_id()));
+    let (node, _) = Node::open(&root, "test", &Opts::default()).await.unwrap();
+    node.create_space().unwrap();
+    let (id, offer) = node.call_offer(&None, false).unwrap();
+    node.call_invite(&None).unwrap();
+    node.call_invite(&None).unwrap();
+    node.call_end().unwrap();
+    let (other, _) = node.call_offer(&None, false).unwrap();
+    let rows: Vec<_> = chat_msgs(&node, &None, &HashMap::new())
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| m.call)
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, hex(&id));
+    assert_eq!(rows[0].event_id, offer.id);
+    assert!(!rows[0].active);
+    assert_eq!(rows[1].id, hex(&other));
+    assert!(rows[1].active);
+    node.call_end().unwrap();
+    node.close().await;
+    drop(node);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// `MYCEL_DIR` overrides the data folder (a second profile on one PC, tests).
@@ -1222,11 +1280,24 @@ async fn unlock(
                 break;
             }
             let chat = node.event(&ev.id).map(|e| e.0).unwrap_or(None);
-            // A mention notifies even in a muted chat.
-            if let Some((who, text)) = note(&node, &ev, &chat)
-                && (!spaces::List::arrived(&root, &space, &chat_id(&chat)) || node.mentions_me(&ev))
-            {
-                notify(&app, &space, &chat_id(&chat), who, text);
+            let own = matches!(ev.body, EventBody::Call { .. })
+                && node.account_of(&ev.author_device) == node.account();
+            let offer = is_call_offer(&ev);
+            let ring = offer
+                && !own
+                && fresh_call(&ev)
+                && current
+                && !st.call_node().is_ok_and(|n| n.call_id().is_some())
+                && !node.call_busy().await
+                && !st.call_node().is_ok_and(|n| n.call_id().is_some());
+            if !offer || ring {
+                // A mention notifies even in a muted chat.
+                if let Some((who, text)) = note(&node, &ev, &chat)
+                    && (!spaces::List::arrived(&root, &space, &chat_id(&chat))
+                        || node.mentions_me(&ev))
+                {
+                    notify(&app, &space, &chat_id(&chat), who, text);
+                }
             }
             if !current
                 && !matches!(&ev.body, EventBody::Call { call_id, .. } if node.call_id() == Some(*call_id))
@@ -1246,9 +1317,13 @@ async fn unlock(
                     "call",
                     CallSignal {
                         id: hex(call_id),
+                        space: space.clone(),
                         action,
                         video,
+                        own,
+                        ring,
                         author: who(&node, &ev.author_device),
+                        name: name_of(&node, &ev.author_device),
                         device: short(&ev.author_device),
                         chat: chat_id(&chat),
                         ts: ev.timestamp_ms,
@@ -2184,11 +2259,34 @@ async fn calls_list(st: State<'_, App>) -> R<Vec<CallView>> {
     let n = &st.node()?;
     let mut list = vec![None];
     list.extend(n.dms().map_err(err)?.into_iter().map(Some));
-    let mut v = vec![];
+    let mut unique: HashMap<String, CallView> = HashMap::new();
     for c in list {
         let hist = n.history(&c).map_err(err)?;
-        v.extend(calls(n, &hist, &chat_id(&c)).into_values());
+        for row in calls(n, &hist, &chat_id(&c)).into_values() {
+            match unique.entry(row.id.clone()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(row);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let current = slot.get_mut();
+                    current.active |= row.active;
+                    current.missed &= row.missed;
+                    current.video |= row.video;
+                    if current.duration_ms.is_none() {
+                        current.duration_ms = row.duration_ms;
+                    }
+                    if row.ts < current.ts {
+                        current.ts = row.ts;
+                        current.event_id = row.event_id;
+                        current.author = row.author;
+                        current.chat = row.chat;
+                        current.mine = row.mine;
+                    }
+                }
+            }
+        }
     }
+    let mut v: Vec<_> = unique.into_values().collect();
     v.sort_by_key(|c| std::cmp::Reverse(c.ts));
     Ok(v)
 }
@@ -2196,8 +2294,10 @@ async fn calls_list(st: State<'_, App>) -> R<Vec<CallView>> {
 /// 📞/📹: sends an Offer to a chat (space chat: group call; 1:1 chat: just that member); returns the call id.
 #[tauri::command]
 async fn call_start(st: State<'_, App>, chat: String, video: bool) -> R<String> {
-    st.end_bg().await;
     let n = &st.node()?;
+    if st.call_node()?.call_id().is_some() || n.call_busy().await {
+        return Err("Аккаунт уже участвует в звонке".into());
+    }
     Ok(hex(&n
         .call_offer(&chat_of(n, &chat)?, video)
         .map_err(err)?
@@ -2205,17 +2305,31 @@ async fn call_start(st: State<'_, App>, chat: String, video: bool) -> R<String> 
 }
 
 #[tauri::command]
-/// Returns the other participants already in the call (short ids).
-async fn call_accept(st: State<'_, App>, id: String) -> R<Vec<String>> {
-    let n = &st.node()?;
+/// Returns the other participant accounts already in the call (short ids).
+async fn call_accept(st: State<'_, App>, id: String, space: String) -> R<Vec<String>> {
+    let (n, current) = st.open()?;
+    if current != space {
+        return Err("Откройте аккаунт, на который поступил звонок".into());
+    }
     let id = call_id(&id)?;
-    // Answering while still in another call: leave that one.
-    st.end_bg().await;
-    n.call_end().map_err(err)?;
+    if st.call_node()?.call_id().is_some() || n.call_busy().await {
+        return Err("Аккаунт уже участвует в звонке".into());
+    }
+    if !st.node().is_ok_and(|open| Arc::ptr_eq(&open, &n)) {
+        return Err("Аккаунт звонка закрыт".into());
+    }
     n.call_accept(id).map_err(err)?;
-    let me = n.device_id();
-    let others = n.call_members(id).map_err(err)?.into_iter();
-    Ok(others.filter(|m| *m != me).map(|m| short(&m)).collect())
+    let me = n.account();
+    let others = n.call_members(id).map_err(err)?;
+    let mut accounts: Vec<_> = others
+        .iter()
+        .map(|m| n.account_of(m))
+        .filter(|m| *m != me)
+        .map(|m| short(&m))
+        .collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    Ok(accounts)
 }
 
 /// Invites the members of `chat` to the call we are in (people outside the call's chat too).
@@ -2226,11 +2340,12 @@ async fn call_invite(st: State<'_, App>, chat: String) -> R<()> {
 }
 
 #[tauri::command]
-async fn call_reject(st: State<'_, App>, id: String) -> R<()> {
-    st.node()?
-        .call_reject(call_id(&id)?)
-        .map(|_| ())
-        .map_err(err)
+async fn call_reject(st: State<'_, App>, id: String, space: String) -> R<()> {
+    let (node, current) = st.open()?;
+    if current != space {
+        return Err("Аккаунт звонка закрыт".into());
+    }
+    node.call_reject(call_id(&id)?).map(|_| ()).map_err(err)
 }
 
 /// The user is typing (`voice`: recording) in `chat`; the core throttles to once per 3 s.
@@ -2249,6 +2364,29 @@ async fn call_end(st: State<'_, App>) -> R<()> {
     st.node()?.call_end().map(|_| ()).map_err(err)
 }
 
+#[derive(Serialize)]
+struct CallSession {
+    id: String,
+    waiting_ms: Option<u64>,
+}
+
+#[tauri::command]
+async fn call_session(st: State<'_, App>) -> R<Option<CallSession>> {
+    Ok(st
+        .call_node()?
+        .call_session()
+        .map(|(id, waiting)| CallSession {
+            id: hex(&id),
+            waiting_ms: waiting.map(|d| d.as_millis() as u64),
+        }))
+}
+
+#[tauri::command]
+async fn call_answered_elsewhere(st: State<'_, App>, space: String) -> R<bool> {
+    let (node, current) = st.open()?;
+    Ok(current == space && node.call_busy().await)
+}
+
 /// One encoded frame from the WebView (raw body); header `kind`: 0 audio, 1 video key, 2 video delta.
 #[tauri::command]
 async fn call_send(st: State<'_, App>, request: tauri::ipc::Request<'_>) -> R<()> {
@@ -2263,8 +2401,12 @@ async fn call_send(st: State<'_, App>, request: tauri::ipc::Request<'_>) -> R<()
 
 /// Incoming frames go to `ch` as raw bytes: kind (1), sender short id (4), seq (8, BE), data.
 #[tauri::command]
-async fn call_listen(st: State<'_, App>, ch: Channel<InvokeResponseBody>) -> R<()> {
-    let mut rx = st.call_node()?.call_frames();
+async fn call_listen(st: State<'_, App>, ch: Channel<InvokeResponseBody>, space: String) -> R<()> {
+    let (node, current) = st.open()?;
+    if current != space {
+        return Err("Аккаунт звонка закрыт".into());
+    }
+    let mut rx = node.call_frames();
     tauri::async_runtime::spawn(async move {
         while let Some(f) = rx.recv().await {
             let mut b = vec![f.kind];
@@ -2282,6 +2424,7 @@ async fn call_listen(st: State<'_, App>, ch: Channel<InvokeResponseBody>) -> R<(
 #[derive(Serialize)]
 struct Link {
     id: String,
+    account: String,
     rtt: u32,
     loss: f64,
     relay: bool,
@@ -2290,12 +2433,13 @@ struct Link {
 /// Link quality per participant (short id); the UI shows it and adapts bitrates to the loss.
 #[tauri::command]
 async fn call_stats(st: State<'_, App>) -> R<Vec<Link>> {
-    Ok(st
-        .call_node()?
+    let node = st.call_node()?;
+    Ok(node
         .call_stats()
         .into_iter()
         .map(|l| Link {
             id: hex(&l.peer[..4]),
+            account: who(&node, &l.peer),
             rtt: l.rtt_ms,
             loss: l.loss,
             relay: l.relay,
@@ -2928,6 +3072,8 @@ pub fn run() {
             voice_stop,
             voice_level,
             call_end,
+            call_session,
+            call_answered_elsewhere,
             call_send,
             call_listen,
             typing,

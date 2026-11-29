@@ -9,10 +9,16 @@ const AUDIO = 0, VIDEO_KEY = 1, VIDEO_DELTA = 2;
 const KEY_EVERY = 48; // frames (~2 s): late joiners and dropped frames recover by the next key frame
 const FRAME_US = 20_000; // one Opus frame
 const HANGOVER = 400; // ms the voice gate stays open after the level drops
+const MAX_AUDIO_QUEUE = 12;
+const MAX_AUDIO_SEND_QUEUE = 6;
+const AUDIO_REORDER_MS = 25;
+const AUDIO_BUFFER = 0.1; // seconds reserved for network and WebView scheduling jitter
+const AUDIO_FADE = 0.003; // seconds at the edges of an interrupted stream
 
 // MediaStreamTrackProcessor is Chromium-only (WebView2), not in TS's DOM lib.
 const Processor = (globalThis as any).MediaStreamTrackProcessor;
-const frames = <T>(track: MediaStreamTrack): ReadableStreamDefaultReader<T> => new Processor({ track }).readable.getReader();
+const frames = <T>(track: MediaStreamTrack, maxBufferSize?: number): ReadableStreamDefaultReader<T> =>
+  new Processor({ track, maxBufferSize }).readable.getReader();
 
 const send = (kind: number, data: Uint8Array) => invoke("call_send", data, { headers: { kind: String(kind) } }).catch(() => {});
 const bytes = (c: EncodedAudioChunk | EncodedVideoChunk) => {
@@ -92,7 +98,7 @@ export class Mic {
 
 /** Connection quality to a participant (the signal icon). */
 export type Net = { rtt: number; loss: number; kbps: number; relay: boolean };
-export type Peer = { id: string; canvas: HTMLCanvasElement; videoAt: number; talkAt: number; net: Accessor<Net | undefined> };
+export type Peer = { id: string; account: Accessor<string | undefined>; canvas: HTMLCanvasElement; videoAt: number; talkAt: number; net: Accessor<Net | undefined> };
 
 /** A getUserMedia / encoder failure in words; no camera at all is not an error, the call goes on by voice. */
 export const camError = (e: unknown) => {
@@ -104,13 +110,16 @@ export const camError = (e: unknown) => {
 
 type Rx = Peer & {
   setNet: Setter<Net | undefined>;
+  setAccount: Setter<string | undefined>;
   adec: AudioDecoder;
+  audioOut: GainNode;
   vdec?: VideoDecoder;
   key: boolean;
-  lastN: number; // last audio frame number received
+  lastN: number; // last audio frame submitted to the decoder
+  pendingAudio: Map<number, { data: Uint8Array; previous: Uint8Array }>;
+  reorderTimer?: number;
   next: number; // jitter buffer: playout time of the next frame
-  lastTs: number; // timestamp of the last played frame, µs
-  lastBuf?: AudioBuffer; // for loss concealment
+  tail?: { ts: number; fadeAt: number; gain: AudioParam };
   jitter: number; // RFC 3550 interarrival jitter, ms
   transit: number;
   rxBytes: number;
@@ -147,11 +156,11 @@ export class CallMedia {
 
   constructor(private onPeers: (p: Peer[]) => void) {}
 
-  async start(video: boolean) {
+  async start(video: boolean, space: string) {
     current = this;
     const ch = new Channel<ArrayBuffer>();
     ch.onmessage = (b) => this.receive(b);
-    await invoke("call_listen", { ch });
+    await invoke("call_listen", { ch, space });
     await this.input.open(this.v);
     const dest = this.ctx.createMediaStreamDestination();
     dest.channelCount = 1;
@@ -185,6 +194,7 @@ export class CallMedia {
     this.input.close();
     this.local.getTracks().forEach((t) => t.stop());
     for (const p of this.rx.values()) {
+      clearTimeout(p.reorderTimer);
       p.adec.state !== "closed" && p.adec.close();
       p.vdec?.state !== "closed" && p.vdec?.close();
     }
@@ -271,6 +281,8 @@ export class CallMedia {
   drop(id: string) {
     const p = this.rx.get(id);
     if (!p) return;
+    clearTimeout(p.reorderTimer);
+    p.audioOut.disconnect();
     p.adec.state !== "closed" && p.adec.close();
     p.vdec?.state !== "closed" && p.vdec?.close();
     this.rx.delete(id);
@@ -294,27 +306,40 @@ export class CallMedia {
   private async pumpAudio(track: MediaStreamTrack) {
     let n = 0;
     let prev = new Uint8Array(0);
+    const queue: Uint8Array[] = [];
+    let sending = false;
+    const drain = async () => {
+      sending = true;
+      while (!this.stopped && this.mic && queue.length) await send(AUDIO, queue.shift()!);
+      queue.length = 0;
+      sending = false;
+    };
     const enc = (this.aenc = new AudioEncoder({
       output: (c) => {
+        if (this.stopped || !this.mic) return;
+        const seq = n++;
         const cur = bytes(c);
         const extra = this.red ? prev : new Uint8Array(0);
+        prev = cur;
         const b = new Uint8Array(6 + cur.length + extra.length);
         const dv = new DataView(b.buffer);
-        dv.setUint32(0, n++);
+        dv.setUint32(0, seq);
         dv.setUint16(4, cur.length);
         b.set(cur, 6);
         b.set(extra, 6 + cur.length);
-        prev = cur;
-        send(AUDIO, b);
+        // One IPC send at a time preserves packet order. Under load, keep the latest speech.
+        if (queue.length >= MAX_AUDIO_SEND_QUEUE) queue.shift();
+        queue.push(b);
+        if (!sending) void drain();
       },
       error: () => {},
     }));
     enc.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: this.kbps * 1000 });
-    const r = frames<AudioData>(track);
+    const r = frames<AudioData>(track, MAX_AUDIO_QUEUE);
     while (!this.stopped) {
       const { value, done } = await r.read();
       if (done) break;
-      if (this.mic && enc.state === "configured" && this.talking()) enc.encode(value);
+      if (!this.stopped && this.mic && enc.state === "configured" && enc.encodeQueueSize < MAX_AUDIO_QUEUE && this.talking()) enc.encode(value);
       value.close();
     }
     enc.state !== "closed" && enc.close();
@@ -373,13 +398,14 @@ export class CallMedia {
 
   /** Every 2 s: link stats per participant, then bitrate adaptation by the worst loss. */
   private async poll() {
-    const links = await invoke<{ id: string; rtt: number; loss: number; relay: boolean }[]>("call_stats").catch(() => undefined);
+    const links = await invoke<{ id: string; account: string; rtt: number; loss: number; relay: boolean }[]>("call_stats").catch(() => undefined);
     if (this.stopped || !links) return;
     let loss = 0;
     // A connection gone (someone from outside the call's chat leaves without a signal we see): drop the tile.
     for (const id of [...this.rx.keys()]) if (!links.some((l) => l.id === id)) this.drop(id);
     for (const l of links) {
       const p = this.peer(l.id); // a silent participant still gets a tile
+      p.setAccount(l.account);
       p.setNet({ rtt: l.rtt, loss: l.loss, relay: l.relay, kbps: Math.round((p.rxBytes * 8) / 2000) });
       p.rxBytes = 0;
       loss = Math.max(loss, l.loss);
@@ -405,7 +431,10 @@ export class CallMedia {
     const adec = new AudioDecoder({ output: (d) => this.play(p!, d), error: () => {} });
     adec.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1 });
     const [net, setNet] = createSignal<Net>();
-    p = { id, canvas, videoAt: 0, talkAt: 0, net, setNet, adec, key: false, lastN: -1, next: 0, lastTs: -1, jitter: 0, transit: NaN, rxBytes: 0 };
+    const [account, setAccount] = createSignal<string>();
+    const audioOut = this.ctx.createGain();
+    audioOut.connect(this.out);
+    p = { id, account, setAccount, canvas, videoAt: 0, talkAt: 0, net, setNet, adec, audioOut, key: false, lastN: -1, pendingAudio: new Map(), next: 0, jitter: 0, transit: NaN, rxBytes: 0 };
     this.rx.set(id, p);
     this.onPeers([...this.rx.values()]);
     return p;
@@ -446,51 +475,89 @@ export class CallMedia {
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const n = dv.getUint32(0);
     const len = dv.getUint16(4);
-    if (n <= p.lastN) return; // late or duplicate: its slot has been played already
+    if (!len || len > data.length - 6 || n <= p.lastN || p.pendingAudio.has(n)) return;
     p.talkAt = Date.now(); // the sender's voice gate sends audio only while they speak
     // Jitter from frame numbers (the sender's clock) vs arrival time.
     const transit = performance.now() - (n * FRAME_US) / 1000;
     const dd = Math.abs(transit - p.transit);
     // Consecutive frames only; a jump of ≥0.5 s is a voice-gate pause, not jitter.
-    if (n === p.lastN + 1 && dd < 500) p.jitter += (dd - p.jitter) / 16;
+    if (dd < 500) p.jitter += (dd - p.jitter) / 16;
     p.transit = transit;
-    const decode = (k: number, d: Uint8Array) =>
-      p.adec.state === "configured" && p.adec.decode(new EncodedAudioChunk({ type: "key", timestamp: k * FRAME_US, data: d }));
-    // Exactly one frame lost and this packet carries a copy of it: recover it.
-    if (n === p.lastN + 2 && data.length > 6 + len) decode(n - 1, data.subarray(6 + len));
-    p.lastN = n;
-    decode(n, data.subarray(6, 6 + len));
+    if (p.lastN < 0) p.lastN = n - 1;
+    p.pendingAudio.set(n, { data: data.subarray(6, 6 + len), previous: data.subarray(6 + len) });
+    this.decodeAudio(p, p.pendingAudio.size >= MAX_AUDIO_QUEUE);
   }
 
-  /** Jitter buffer: frames play back to back, an adaptive delay behind real time; short gaps are concealed. */
+  private decodeAudio(p: Rx, skipGap: boolean) {
+    const before = p.lastN;
+    const decode = (n: number, data: Uint8Array) => {
+      p.lastN = n;
+      if (p.adec.state === "configured" && p.adec.decodeQueueSize < MAX_AUDIO_QUEUE) {
+        p.adec.decode(new EncodedAudioChunk({ type: "key", timestamp: n * FRAME_US, data }));
+      }
+    };
+    while (p.pendingAudio.size) {
+      const next = p.lastN + 1;
+      const packet = p.pendingAudio.get(next);
+      const previous = p.pendingAudio.get(next + 1)?.previous;
+      if (packet) {
+        p.pendingAudio.delete(next);
+        decode(next, packet.data);
+      } else if (previous?.length) {
+        decode(next, previous);
+      } else if (skipGap) {
+        p.lastN = Math.min(...p.pendingAudio.keys()) - 1;
+        skipGap = false;
+      } else {
+        if (p.reorderTimer === undefined || p.lastN !== before) {
+          clearTimeout(p.reorderTimer);
+          p.reorderTimer = window.setTimeout(() => {
+            p.reorderTimer = undefined;
+            this.decodeAudio(p, true);
+          }, AUDIO_REORDER_MS);
+        }
+        return;
+      }
+    }
+    clearTimeout(p.reorderTimer);
+    p.reorderTimer = undefined;
+  }
+
+  /** Jitter buffer: recover redundant frames when available and keep playback ordered. */
   private play(p: Rx, d: AudioData) {
+    const now = this.ctx.currentTime;
+    const target = Math.min(0.25, AUDIO_BUFFER + (3 * p.jitter) / 1000);
+    if (this.stopped || p.next > now + 3 * target) {
+      d.close();
+      return;
+    }
     const buf = this.ctx.createBuffer(1, d.numberOfFrames, d.sampleRate);
     d.copyTo(buf.getChannelData(0), { planeIndex: 0, format: "f32-planar" });
     const ts = d.timestamp;
     d.close();
-    const now = this.ctx.currentTime;
-    const target = Math.min(0.3, Math.max(0.04, 0.02 + (3 * p.jitter) / 1000));
-    const gap = p.lastTs < 0 ? 0 : Math.round((ts - p.lastTs) / FRAME_US) - 1;
-    p.lastTs = ts;
-    // Underrun or drift past 3× the target: resync.
-    if (p.next < now || p.next > now + 3 * target) p.next = now + target;
-    // Up to 3 lost frames: replay the last one, fading (simple PLC). Longer gaps are pauses (voice gate).
-    else if (p.lastBuf && gap > 0 && gap <= 3) for (let i = 1; i <= gap; i++) this.schedule(p, p.lastBuf, 0.6 / i);
-    this.schedule(p, buf, 1);
-    p.lastBuf = buf;
-  }
-
-  private schedule(p: Rx, buf: AudioBuffer, gain: number) {
+    const fade = Math.min(AUDIO_FADE, buf.duration / 3);
+    const start = p.next <= now ? now + target : p.next;
+    const frameGain = this.ctx.createGain();
+    const tail = p.tail;
+    // Keep a scheduled fade once the audio thread may have started applying it.
+    if (tail && ts === tail.ts + FRAME_US && tail.fadeAt > now + AUDIO_FADE) {
+      tail.gain.cancelScheduledValues(tail.fadeAt);
+      frameGain.gain.setValueAtTime(1, start);
+    } else {
+      frameGain.gain.value = 0;
+      frameGain.gain.setValueAtTime(0, start);
+      frameGain.gain.linearRampToValueAtTime(1, start + fade);
+    }
+    frameGain.connect(p.audioOut);
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
-    if (gain === 1) src.connect(this.out);
-    else {
-      const g = this.ctx.createGain();
-      g.gain.value = gain;
-      src.connect(g).connect(this.out);
-    }
-    src.start(p.next);
-    p.next += buf.duration;
+    src.connect(frameGain);
+    src.start(start);
+    p.next = start + buf.duration;
+    const fadeAt = p.next - fade;
+    frameGain.gain.setValueAtTime(1, fadeAt);
+    frameGain.gain.linearRampToValueAtTime(0, p.next);
+    p.tail = { ts, fadeAt, gain: frameGain.gain };
   }
 }
 

@@ -27,6 +27,16 @@ async fn exchange(n: &Node, rx: &mut Receiver<Frame>, kind: u8, data: &[u8]) -> 
     panic!("no frame arrived");
 }
 
+async fn busy_within(n: &Node, expected: bool) {
+    for _ in 0..40 {
+        if n.call_busy().await == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("call_busy did not become {expected}");
+}
+
 /// §9: Offer → Accept → frames both ways (audio datagrams, a big video frame) → End.
 #[tokio::test(flavor = "multi_thread")]
 async fn offer_accept_frames_end() {
@@ -203,4 +213,166 @@ async fn invite_into_running_call() {
         }
     };
     assert_eq!(f.data, b"from-c");
+}
+
+/// A call is busy for every live device of the same account, while an unrelated
+/// contact stays idle. Once the call ends, the linked device becomes available.
+#[tokio::test(flavor = "multi_thread")]
+async fn call_busy_across_linked_devices() {
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, mut ra) = Node::open(dirs[0].path(), "pa", &Opts::default())
+        .await
+        .unwrap();
+    let (a2, mut ra2) = Node::open(dirs[1].path(), "pa2", &Opts::default())
+        .await
+        .unwrap();
+    let (b, mut rb) = Node::open(dirs[2].path(), "pb", &Opts::default())
+        .await
+        .unwrap();
+    let (c, _rc) = Node::open(dirs[3].path(), "pc", &Opts::default())
+        .await
+        .unwrap();
+
+    a.create_space().unwrap();
+    b.join(&a.contact_invite().await.unwrap()).await.unwrap();
+    a2.join(&a.device_invite().await.unwrap()).await.unwrap();
+    for _ in 0..100 {
+        if a.devices().len() == 2 && a2.devices().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(a.devices().len(), 2);
+    assert_eq!(a2.devices().len(), 2);
+
+    let (id, _) = b.call_offer(&Some(a.account()), false).unwrap();
+    assert_eq!(
+        recv_call(&mut ra).await,
+        (id, CallAction::Offer { video: false })
+    );
+    assert_eq!(
+        recv_call(&mut ra2).await,
+        (id, CallAction::Offer { video: false })
+    );
+    assert!(!a.call_busy().await);
+    assert!(!a2.call_busy().await);
+    a2.call_accept(id).unwrap();
+    assert_eq!(recv_call(&mut rb).await, (id, CallAction::Accept));
+    assert_eq!(recv_call(&mut ra).await, (id, CallAction::Accept));
+    busy_within(&a, true).await;
+    busy_within(&c, false).await;
+
+    b.call_end().unwrap();
+    a2.call_end().unwrap();
+    busy_within(&a, false).await;
+    busy_within(&c, false).await;
+
+    // Both clients can pass the availability check before either broadcasts Accept.
+    let (second, _) = b.call_offer(&Some(a.account()), false).unwrap();
+    for rx in [&mut ra, &mut ra2] {
+        while recv_call(rx).await.0 != second {}
+    }
+    let (first, other) = if a.device_id() < a2.device_id() {
+        (&a, &a2)
+    } else {
+        (&a2, &a)
+    };
+    other.call_accept(second).unwrap();
+    first.call_accept(second).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while other.call_id().is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(first.call_id(), Some(second));
+    first.call_end().unwrap();
+    b.call_end().unwrap();
+    for n in [a, a2, b, c] {
+        n.close().await;
+    }
+}
+
+/// A call can remain open by itself, accept a later participant, and only becomes
+/// unavailable for rejoin after every participant has ended it.
+#[tokio::test(flavor = "multi_thread")]
+async fn call_session_stays_open_for_rejoin() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, mut rx_a) = Node::open(dirs[0].path(), "pa", &Opts::default())
+        .await
+        .unwrap();
+    let (b, mut rx_b) = Node::open(dirs[1].path(), "pb", &Opts::default())
+        .await
+        .unwrap();
+    let (c, mut rx_c) = Node::open(dirs[2].path(), "pc", &Opts::default())
+        .await
+        .unwrap();
+    a.create_space().unwrap();
+    b.join(&a.invite().await.unwrap()).await.unwrap();
+    c.join(&a.invite().await.unwrap()).await.unwrap();
+    for _ in 0..100 {
+        if [a.as_ref(), b.as_ref(), c.as_ref()]
+            .iter()
+            .all(|n| n.members().len() == 3)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (id, _) = a.call_offer(&None, false).unwrap();
+    assert!(a.call_session().unwrap().1.is_some());
+    assert_eq!(recv_call(&mut rx_b).await.0, id);
+    assert_eq!(recv_call(&mut rx_c).await.0, id);
+    b.call_accept(id).unwrap();
+    assert_eq!(recv_call(&mut rx_a).await, (id, CallAction::Accept));
+    exchange(&a, &mut b.call_frames(), AUDIO, b"first").await;
+    assert!(a.call_session().unwrap().1.is_none());
+
+    b.call_end().unwrap();
+    assert_eq!(recv_call(&mut rx_a).await, (id, CallAction::End));
+    for _ in 0..100 {
+        if a.call_session().is_some_and(|(_, left)| left.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (same_id, left) = a.call_session().expect("owner stays in the call");
+    assert_eq!(same_id, id);
+    assert!(left.is_some_and(|d| d > Duration::from_secs(170)));
+
+    // A participant may join the still-open session again with its original id.
+    b.call_accept(id).unwrap();
+    assert_eq!(recv_call(&mut rx_a).await, (id, CallAction::Accept));
+    exchange(&a, &mut b.call_frames(), AUDIO, b"rejoined").await;
+    assert!(a.call_session().unwrap().1.is_none());
+
+    c.call_accept(id).unwrap();
+    assert_eq!(recv_call(&mut rx_a).await, (id, CallAction::Accept));
+    exchange(&a, &mut c.call_frames(), AUDIO, b"group").await;
+    b.call_end().unwrap();
+    assert_eq!(recv_call(&mut rx_a).await, (id, CallAction::End));
+    assert!(
+        a.call_session().unwrap().1.is_none(),
+        "C remains in the call"
+    );
+    c.call_end().unwrap();
+    assert_eq!(recv_call(&mut rx_a).await, (id, CallAction::End));
+    a.call_end().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !b.call_members(id).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(a.call_session().is_none());
+    assert!(
+        b.call_accept(id).is_err(),
+        "ended call must not be rejoined"
+    );
+    for n in [a, b, c] {
+        n.close().await;
+    }
 }

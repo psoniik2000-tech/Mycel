@@ -10,8 +10,8 @@ use iroh_blobs::store::fs::{FsStore, options::Options};
 use mycel_crypto::mls::{Incoming, Mls};
 use mycel_crypto::{SecretKey, envelope_id, sign_addr, sign_event, verify_addr, verify_event};
 use mycel_net::{
-    BLOBS_ALPN, CALL_ALPN, ConnInbox, DIR_ALPN, EndpointAddr, EndpointId, EndpointTicket,
-    JoinInbox, Net,
+    BLOBS_ALPN, CALL_ALPN, CALL_STATUS_ALPN, ConnInbox, DIR_ALPN, EndpointAddr, EndpointId,
+    EndpointTicket, JoinInbox, Net,
 };
 use mycel_proto::{
     BlobRef, DeviceId, Envelope, Event, EventBody, EventId, Forwarded, JoinReq, JoinResp,
@@ -2148,6 +2148,11 @@ impl Node {
         while let Some(conn) = conns.recv().await {
             // Only a main server's DirServer answers the directory.
             if conn.alpn() == DIR_ALPN {
+                continue;
+            }
+            if conn.alpn() == CALL_STATUS_ALPN {
+                let n = self.clone();
+                tokio::spawn(async move { n.serve_call_status(conn).await });
                 continue;
             }
             if conn.alpn() == CALL_ALPN {

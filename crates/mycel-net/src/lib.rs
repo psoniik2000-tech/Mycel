@@ -20,6 +20,7 @@ pub const JOIN_ALPN: &[u8] = b"mycel/join/1";
 pub const BLOBS_ALPN: &[u8] = b"mycel/blobs/1";
 /// Call media (§9): audio as QUIC datagrams, video one uni stream per frame.
 pub const CALL_ALPN: &[u8] = b"mycel/call/1";
+pub const CALL_STATUS_ALPN: &[u8] = b"mycel/call-status/1";
 /// Username directory on a main server (DESIGN.md §4.6).
 pub const DIR_ALPN: &[u8] = b"mycel/dir/1";
 // shortcut: one message per stream, capped at 16 MiB (a full-history Envs batch); chunk when histories grow.
@@ -74,6 +75,7 @@ impl Net {
             JOIN_ALPN.to_vec(),
             BLOBS_ALPN.to_vec(),
             CALL_ALPN.to_vec(),
+            CALL_STATUS_ALPN.to_vec(),
             DIR_ALPN.to_vec(),
         ]);
         if port != 0 {
@@ -105,7 +107,8 @@ impl Net {
                 let Ok(conn) = incoming.await else { continue };
                 if conn.alpn() == JOIN_ALPN {
                     tokio::spawn(serve_join(conn, jtx.clone()));
-                } else if [BLOBS_ALPN, CALL_ALPN, DIR_ALPN].contains(&conn.alpn()) {
+                } else if [BLOBS_ALPN, CALL_ALPN, CALL_STATUS_ALPN, DIR_ALPN].contains(&conn.alpn())
+                {
                     let _ = btx.send(conn).await;
                 } else {
                     n.track(conn);
