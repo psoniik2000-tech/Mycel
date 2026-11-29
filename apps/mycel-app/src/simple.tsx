@@ -30,21 +30,19 @@ export const SIMPLE_NAME = "Личные чаты";
 export const groupTitle = (name: string) =>
   simple() ? name.replace(/^Моё пространство$/, "Моя группа").replace(/^Пространство (\d+)$/, "Группа $1") : name;
 
-export function ModeChoice(p: { onSimple: () => void; onPassword: () => void; onSpaces: () => void; onRestore: () => void }) {
-  const [other, setOther] = createSignal(false);
+export function ModeChoice(p: { onSimple: () => void; onPassword: () => void; onSpaces: () => void; onJoin: () => void; onRestore: () => void; onCancel?: () => void }) {
+  const choose = (m: "simple" | "spaces", run: () => void) => { if (!mode()) setMode(m); run(); };
   return (
     <div class="center">
       <div class="card intro">
         <img src={logo} class="logo" alt="" />
         <h1>Mycel</h1>
-        <p class="muted">Мессенджер со сквозным шифрованием: регистрация по имени пользователя, писать можно любому по @имени</p>
-        <button class="primary" onClick={() => (setMode("simple"), p.onSimple())}><MessageCircle size={18} /> Начать</button>
-        <button onClick={() => (setMode("simple"), p.onPassword())}>Войти по логину и паролю</button>
-        <Show when={other()} fallback={<button class="link" onClick={() => setOther(true)}>Другие способы</button>}>
-          <button onClick={() => (setMode("spaces"), p.onSpaces())}><Hash size={18} /> Пространства и свой сервер</button>
-          <p class="muted small">Сообщества с общим чатом, администратором и приглашениями, свой якорь вместо главного сервера</p>
-          <button class="link" onClick={p.onRestore}>Восстановить из копии</button>
-        </Show>
+        <button class="primary" onClick={() => choose("simple", p.onSimple)}><MessageCircle size={18} /> Зарегистрировать аккаунт</button>
+        <button onClick={() => choose("simple", p.onPassword)}>Войти в аккаунт</button>
+        <button onClick={() => choose("spaces", p.onSpaces)}><Hash size={18} /> Создать пространство</button>
+        <button onClick={() => choose("spaces", p.onJoin)}>Вступить по ссылке</button>
+        <button class="link" onClick={p.onRestore}>Восстановить из копии</button>
+        <Show when={p.onCancel}><button class="link" onClick={() => p.onCancel?.()}>Отмена</button></Show>
       </div>
     </div>
   );

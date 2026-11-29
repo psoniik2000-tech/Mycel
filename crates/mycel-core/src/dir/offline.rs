@@ -127,11 +127,11 @@ impl Node {
         }
     }
 
-    pub(super) async fn add_offline_contact(&self, record: &DirRecord) -> Result<Option<[u8; 32]>> {
-        // The interactive contact handshake still attaches the account's sibling devices.
-        if !self.can_create_offline_contact() {
-            return Ok(None);
-        }
+    pub(super) async fn add_offline_contact(
+        &self,
+        record: &DirRecord,
+        prefer_direct: bool,
+    ) -> Result<Option<[u8; 32]>> {
         let b32 = record
             .link
             .strip_prefix(CONTACT_LINK)
@@ -141,7 +141,7 @@ impl Node {
         if rest.is_empty() {
             return Ok(None);
         }
-        let Ok(ad) = postcard::from_bytes::<Advertisement>(rest) else {
+        let Ok((ad, flags)) = postcard::take_from_bytes::<Advertisement>(rest) else {
             return Ok(None);
         };
         let mailboxes: Vec<_> = self
@@ -154,6 +154,21 @@ impl Node {
             .map(|b| b.url.clone())
             .collect();
         if mailboxes.is_empty() {
+            return Ok(None);
+        }
+        // If both ends can connect, the original handshake also attaches sibling devices.
+        if prefer_direct
+            && (!self.can_create_offline_contact() || flags.first() == Some(&1))
+            && let Ok(Ok(conn)) = tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                self.net.connect(
+                    ticket.parse::<EndpointTicket>()?.into(),
+                    mycel_net::JOIN_ALPN,
+                ),
+            )
+            .await
+        {
+            conn.close(0u32.into(), b"");
             return Ok(None);
         }
         let me = self.device_id();
@@ -258,12 +273,18 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn offline_search_delivers_first_message_after_both_clients_restart() -> Result<()> {
+        first_message(false).await?;
+        first_message(true).await
+    }
+
+    async fn first_message(linked_target: bool) -> Result<()> {
         let port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
         let server = format!("http://127.0.0.1:{port}");
         let data = tempfile::tempdir()?;
         let a_data = tempfile::tempdir()?;
+        let linked_data = tempfile::tempdir()?;
         let b_data = tempfile::tempdir()?;
         let anchor = crate::spawn_anchor(&server, data.path()).await?;
         let opts = Opts {
@@ -276,8 +297,17 @@ mod tests {
         let (a, _rx) = Node::open(a_data.path(), "receiver", &opts).await?;
         a.create_space()?;
         a.set_profile("Человек", "", 2)?;
-        a.dir_register(&server, "offline_name").await?;
-        let peer = a.device_id();
+        let (selected, peer) = if linked_target {
+            let (linked, _rx) = Node::open(linked_data.path(), "receiver", &opts).await?;
+            linked.join(&a.device_invite().await?).await?;
+            linked.dir_register(&server, "offline_name").await?;
+            let id = linked.device_id();
+            linked.close().await;
+            (linked_data.path(), id)
+        } else {
+            a.dir_register(&server, "offline_name").await?;
+            (a_data.path(), a.device_id())
+        };
         a.close().await;
         drop(a);
 
@@ -301,7 +331,7 @@ mod tests {
         b.close().await;
         drop(b);
 
-        let (a, mut rx) = Node::open(a_data.path(), "receiver", &opts).await?;
+        let (a, mut rx) = Node::open(selected, "receiver", &opts).await?;
         a.sync_now().await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(event) = rx.recv().await {

@@ -47,7 +47,7 @@ function rememberUsername(space: string, username: string, pinned: string) {
 
 /** Sends our record again, if we have a username (it carries addresses and the search setting). */
 export const refreshRegistration = async (space: string) => {
-  const u = localStorage.getItem(userKey(space));
+  const u = localStorage.getItem(userKey(space)) ?? await invoke<string | null>("dir_name_of", { server: server(), id: "" });
   if (u) await register(space, u);
 };
 /** At every start, quietly: addresses change. */
@@ -70,21 +70,30 @@ export function Username(p: { id: string; me?: boolean }) {
 
 /** Another device of an account: a `mycel://device/` link (QR or pasted) brings the account,
  *  its name, chats and history; the @username is the account's (§4.4, §4.6). */
-function DeviceLogin(p: { space: string; onDone: () => Promise<void>; onBack: () => void; scan?: () => Promise<string>; onCancel?: () => void; canceling: boolean }) {
+type AccountPreparation = { prepare: (password: string) => Promise<string>; discard: () => Promise<void> };
+
+function DeviceLogin(p: AccountPreparation & { onDone: () => Promise<void>; onBack: () => void; scan?: () => Promise<string>; onCancel?: () => void; canceling: boolean }) {
   const [link, setLink] = createSignal("");
+  const [password, setPassword] = createSignal("");
   const [err, setErr] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const go = async (e: Event) => {
     e.preventDefault();
-    if (busy() || p.canceling) return;
+    if (busy() || p.canceling || !password()) return;
     const url = link().trim();
     if (!url.startsWith("mycel://device/")) return setErr("Вставьте ссылку из раздела «Устройства»");
     setBusy(true);
     setErr("");
     try {
-      await invoke("join", { link: url });
+      const space = await p.prepare(password());
+      try {
+        await invoke("join", { link: url });
+      } catch (e) {
+        await p.discard();
+        throw e;
+      }
       const u = await invoke<string | null>("dir_name_of", { server: server(), id: "" }).catch(() => null);
-      if (u) localStorage.setItem(userKey(p.space), u), names.set("", Promise.resolve(u));
+      if (u) localStorage.setItem(userKey(space), u), names.set("", Promise.resolve(u));
       await p.onDone();
     } catch (e) {
       setErr(errText(e));
@@ -96,6 +105,7 @@ function DeviceLogin(p: { space: string; onDone: () => Promise<void>; onBack: ()
       <h1>Вход по QR или ссылке</h1>
       <p class="muted">На основном устройстве откройте Настройки → Устройства → Добавить устройство. Отсканируйте QR или вставьте ссылку.</p>
       <textarea rows={3} placeholder="mycel://device/…" value={link()} onInput={(e) => setLink(e.currentTarget.value)} autofocus />
+      <input type="password" autocomplete="new-password" placeholder="Пароль на этом устройстве" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} />
       <Show when={p.scan}>
         <button type="button" disabled={busy()} onClick={async () => {
           try {
@@ -106,7 +116,7 @@ function DeviceLogin(p: { space: string; onDone: () => Promise<void>; onBack: ()
         }}><Camera size={18} /> Сканировать QR</button>
       </Show>
       <Show when={err()}><p class="error">{err()}</p></Show>
-      <button class="primary" disabled={busy() || !link().trim()}>{busy() ? "Входим… Mycel на том устройстве должен быть открыт" : "Войти"}</button>
+      <button class="primary" disabled={busy() || !link().trim() || !password()}>{busy() ? "Входим…" : "Войти"}</button>
       <button type="button" class="link" disabled={busy()} onClick={p.onBack}>Назад</button>
       <Show when={p.onCancel}>
         <button type="button" disabled={busy() || p.canceling} onClick={() => p.onCancel?.()}>Отмена</button>
@@ -115,7 +125,7 @@ function DeviceLogin(p: { space: string; onDone: () => Promise<void>; onBack: ()
   );
 }
 
-function PasswordLogin(p: { space: string; onDone: () => Promise<void>; onBack: () => void; onCancel?: () => void; canceling: boolean }) {
+function PasswordLogin(p: AccountPreparation & { onDone: () => Promise<void>; onBack: () => void; onDevice: () => void; onCancel?: () => void; canceling: boolean }) {
   const [user, setUser] = createSignal("");
   const [password, setPassword] = createSignal("");
   const [recovery, setRecovery] = createSignal(false);
@@ -128,10 +138,17 @@ function PasswordLogin(p: { space: string; onDone: () => Promise<void>; onBack: 
     setBusy(true);
     setErr("");
     try {
-      const [username, pin] = recovery()
-        ? await invoke<[string, string]>("dir_phrase_login", { server: server(), phrase: words().trim() })
-        : [norm(user()), await invoke<string>("dir_password_login", { server: server(), username: norm(user()), password: password() })];
-      rememberUsername(p.space, username, pin);
+      const phrase = words().trim().toLowerCase().split(/\s+/).join(" ");
+      const space = await p.prepare(recovery() ? phrase : password());
+      try {
+        const [username, pin] = recovery()
+          ? await invoke<[string, string]>("dir_phrase_login", { server: server(), phrase })
+          : [norm(user()), await invoke<string>("dir_password_login", { server: server(), username: norm(user()), password: password() })];
+        rememberUsername(space, username, pin);
+      } catch (e) {
+        await p.discard();
+        throw e;
+      }
       setPassword("");
       setWords("");
       await p.onDone();
@@ -155,6 +172,7 @@ function PasswordLogin(p: { space: string; onDone: () => Promise<void>; onBack: 
       <Show when={err()}><p class="error" role="alert">{err()}</p></Show>
       <button class="primary" disabled={busy() || p.canceling || (recovery() ? words().trim().split(/\s+/).length !== 24 : !validUsername(user()) || !password())}>{busy() ? "Входим…" : recovery() ? "Восстановить доступ" : "Войти"}</button>
       <button type="button" disabled={busy()} onClick={() => { setRecovery(!recovery()); setWords(""); setPassword(""); setErr(""); }}>{recovery() ? "Войти по паролю" : "Восстановить аккаунт по 24 словам"}</button>
+      <button type="button" disabled={busy()} onClick={p.onDevice}><QrCode size={18} /> Войти по QR или ссылке</button>
       <button type="button" class="link" disabled={busy()} onClick={p.onBack}>Назад</button>
       <Show when={p.onCancel}><button type="button" disabled={busy() || p.canceling} onClick={() => p.onCancel?.()}>Отмена</button></Show>
     </form>
@@ -162,11 +180,12 @@ function PasswordLogin(p: { space: string; onDone: () => Promise<void>; onBack: 
 }
 
 /** First start: name and @username, a personal space made silently. `onOther`: the old ways. */
-export function QuickStart(p: { space: string; startByPassword: boolean; onDone: () => Promise<void>; onOther: () => void; color: number; scan?: () => Promise<string>; onCancel?: () => void; canceling: boolean }) {
+export function QuickStart(p: AccountPreparation & { startByPassword: boolean; onDone: () => Promise<void>; color: number; scan?: () => Promise<string>; onCancel?: () => void; canceling: boolean }) {
   const [device, setDevice] = createSignal(false);
   const [byPassword, setByPassword] = createSignal(p.startByPassword);
-  const [name, setName] = createSignal("");
   const [user, setUser] = createSignal("");
+  const [password, setPassword] = createSignal("");
+  const [registered, setRegistered] = createSignal(false);
   const [err, setErr] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [made, setMade] = createSignal(false);
@@ -176,12 +195,23 @@ export function QuickStart(p: { space: string; startByPassword: boolean; onDone:
     setBusy(true);
     setErr("");
     try {
+      const space = await p.prepare(password());
+      const username = norm(user());
       if (!made()) {
-        await invoke("create_space");
-        await invoke("set_profile", { name: name().trim(), avatar: "", color: p.color });
+        try {
+          await invoke("create_space");
+        } catch (e) {
+          await p.discard();
+          throw e;
+        }
         setMade(true);
       }
-      await register(p.space, user());
+      if (!registered()) {
+        await invoke("set_profile", { name: username, avatar: "", color: p.color });
+        await register(space, username);
+        setRegistered(true);
+      }
+      await invoke("dir_enroll_password", { server: server(), username, password: password() });
       await p.onDone();
     } catch (e) {
       setErr(errText(e));
@@ -189,28 +219,27 @@ export function QuickStart(p: { space: string; startByPassword: boolean; onDone:
     setBusy(false);
   };
   return (
-    <Show when={!byPassword()} fallback={<PasswordLogin space={p.space} onDone={p.onDone} onBack={() => setByPassword(false)} onCancel={p.onCancel} canceling={p.canceling} />}>
-    <Show when={!device()} fallback={<DeviceLogin space={p.space} onDone={p.onDone} onBack={() => setDevice(false)} scan={p.scan} onCancel={p.onCancel} canceling={p.canceling} />}>
+    <Show when={!device()} fallback={<DeviceLogin prepare={p.prepare} discard={p.discard} onDone={p.onDone} onBack={() => setDevice(false)} scan={p.scan} onCancel={p.onCancel} canceling={p.canceling} />}>
+    <Show when={!byPassword()} fallback={<PasswordLogin prepare={p.prepare} discard={p.discard} onDone={p.onDone} onBack={() => setByPassword(false)} onDevice={() => setDevice(true)} onCancel={p.onCancel} canceling={p.canceling} />}>
     <form class="card intro" onSubmit={go}>
-      <h1>Добро пожаловать</h1>
-      <p class="muted">Имя видят ваши собеседники, а по имени пользователя вас можно найти в поиске</p>
-      <input placeholder="Как вас зовут?" maxLength={64} value={name()} disabled={made()} onInput={(e) => setName(e.currentTarget.value)} autofocus />
-      <input placeholder="@имя_пользователя" maxLength={33} value={user()} onInput={(e) => setUser(e.currentTarget.value)} />
+      <h1>Регистрация аккаунта</h1>
+      <input placeholder="@имя_пользователя" autocomplete="username" maxLength={33} value={user()} disabled={registered()} onInput={(e) => setUser(e.currentTarget.value)} autofocus />
+      <input type="password" autocomplete="new-password" placeholder="Пароль аккаунта" value={password()} disabled={made()} onInput={(e) => setPassword(e.currentTarget.value)} />
+      <p class="muted small">Пароль от 12 символов. Он подходит и для входа на новом устройстве.</p>
       <Show when={user() && !validUsername(user())}><p class="muted small">5–32 знака: латиница, цифры и _</p></Show>
       <Show when={err()}><p class="error">{err()}</p></Show>
-      <button class="primary" disabled={busy() || !name().trim() || !validUsername(user())}>{busy() ? "Регистрируем…" : "Начать"}</button>
+      <button class="primary" disabled={busy() || !validUsername(user()) || [...password()].length < 12}>{busy() ? "Регистрируем…" : "Зарегистрироваться"}</button>
       <Show when={made() && err()}>
         <button type="button" disabled={busy() || p.canceling} onClick={async () => {
           setBusy(true);
           try { await p.onDone(); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
-        }}>Продолжить без имени пользователя</button>
+        }}>{registered() ? "Продолжить и настроить вход позже" : "Продолжить без имени пользователя"}</button>
       </Show>
       <Show when={!made()}>
         <button type="button" onClick={() => setByPassword(true)}><LogIn size={18} /> Войти по логину и паролю</button>
         <button type="button" onClick={() => setDevice(true)}><QrCode size={18} /> Войти по QR или ссылке</button>
-        <button type="button" class="link" onClick={p.onOther}>Другие способы</button>
       </Show>
-      <Show when={p.onCancel}>
+      <Show when={p.onCancel && !registered()}>
         <button type="button" disabled={busy() || p.canceling} onClick={() => p.onCancel?.()}>Отмена</button>
       </Show>
     </form>

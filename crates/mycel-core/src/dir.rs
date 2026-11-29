@@ -529,7 +529,7 @@ impl Node {
     pub async fn public_contact_link(&self) -> Result<String> {
         let ticket = self.ticket().await;
         let relays = self.relays();
-        let offline = !self.mailbox.is_empty() && self.can_create_offline_contact();
+        let has_siblings = !self.can_create_offline_contact();
         let st = self.st.lock().unwrap();
         let secret: [u8; 16] = match st.store.meta("pubcontact")? {
             Some(s) => s.try_into().ok().context("bad pubcontact")?,
@@ -541,8 +541,9 @@ impl Node {
             }
         };
         let mut bytes = postcard::to_allocvec(&(secret, ticket, relays))?;
-        if offline {
+        if !self.mailbox.is_empty() {
             bytes.extend(postcard::to_allocvec(&offline::advertisement(&st, self)?)?);
+            bytes.push(u8::from(has_siblings));
         }
         Ok(format!("{CONTACT_LINK}{}", BASE32_NOPAD.encode(&bytes)))
     }
@@ -643,9 +644,6 @@ impl Node {
             self.retry_offline_contact(partner).await?;
             return Ok(partner);
         }
-        if let Some(p) = self.add_offline_contact(&rec).await? {
-            return Ok(p);
-        }
         // A mirror can still point to an older device between directory syncs.
         let mut lookups: n0_future::FuturesUnordered<_> = server
             .split_whitespace()
@@ -666,10 +664,18 @@ impl Node {
             }
         })
         .await;
-        if let Some(p) = self.add_offline_contact(&rec).await? {
+        if let Some(p) = self.add_offline_contact(&rec, true).await? {
             return Ok(p);
         }
-        self.join(&rec.link).await?;
+        if let Err(e) = self.join(&rec.link).await {
+            if e.to_string().starts_with(crate::JOIN_UNREACHABLE) {
+                return self
+                    .add_offline_contact(&rec, false)
+                    .await?
+                    .context("offline contact key unavailable");
+            }
+            return Err(e);
+        }
         Ok(self.account_of(&rec.key))
     }
 }

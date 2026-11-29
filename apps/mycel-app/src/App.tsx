@@ -315,7 +315,8 @@ function NetDot(p: { n: number }) {
 export default function App() {
   const [status, setStatus] = createSignal<Status>();
   // lock: the password of `space` (none = a new space); spaces: the list (empty on first start: just create / join).
-  const [stage, setStage] = createSignal<"spaces" | "opening" | "lock" | "onboard" | "main">();
+  const [stage, setStage] = createSignal<"spaces" | "choose" | "opening" | "lock" | "onboard" | "main">();
+  const [draft, setDraft] = createSignal<string>();
   const [space, setSpace] = createSignal<Space>();
   const [returnTo, setReturnTo] = createSignal<Space>();
   const [canceling, setCanceling] = createSignal(false);
@@ -342,6 +343,7 @@ export default function App() {
     const s = await refresh();
     setStage(inSpace ? "main" : "onboard");
     if (inSpace) {
+      setDraft(undefined);
       setReturnTo(undefined);
       if (!s.spaces.find((x) => x.id === s.current)?.archiveOnly) keepRegistered(spaceId);
     }
@@ -360,7 +362,24 @@ export default function App() {
         setUnlockError(detail === "no saved password" ? "Сохранённый пароль недоступен. Введите пароль ещё раз." : `Автоматический вход не удался. ${detail}`);
       }
     }
-    setStage("lock");
+    setStage(!sp && (!h || h === "password") ? "onboard" : "lock");
+  };
+  const prepareAccount = async (password: string) => {
+    const existing = draft() ?? (!status()?.in_space ? status()?.current : undefined);
+    if (existing) return existing;
+    await invoke("unlock", { id: null, name: SIMPLE_NAME, password, remember: true, n0: n0(), anchor: null, relays: withServer(relays()), mailbox: withBox(mailbox()) });
+    const s = await refresh();
+    if (!s.current) throw new Error("Не удалось открыть аккаунт");
+    setDraft(s.current);
+    return s.current;
+  };
+  const discardDraft = async () => {
+    const id = draft();
+    if (id) {
+      await invoke("remove_space", { id });
+      setDraft(undefined);
+      await refresh();
+    }
   };
   const leave = async () => {
     await invoke("close_space");
@@ -368,17 +387,18 @@ export default function App() {
     await refresh();
     setStage("spaces");
   };
-  const back = async (draft?: string) => {
+  const back = async (id?: string) => {
     const previous = returnTo();
-    if (!previous) {
-      if (!status()?.spaces.length) setMode(null);
-      setStage("spaces");
-      return;
-    }
     setCanceling(true);
     try {
-      if (draft) await invoke("remove_space", { id: draft });
+      if (id && id !== draft()) await invoke("remove_space", { id });
+      await discardDraft();
       const s = await refresh();
+      if (!previous) {
+        if (!s.spaces.length) setMode(null);
+        setStage("spaces");
+        return;
+      }
       setReturnTo(undefined);
       if (s.current === previous.id) setStage("main");
       else {
@@ -394,7 +414,7 @@ export default function App() {
   };
   const start = async () => {
     const s = await refresh();
-    if (s.current) return setStage(s.in_space ? "main" : "onboard");
+    if (s.current) return opened(s.in_space);
     const last = s.spaces.find((x) => x.id === s.last);
     if (last) return enter(last);
     setStage("spaces");
@@ -418,7 +438,7 @@ export default function App() {
       await leave();
     }
     setInvite(url);
-    if (stage() === "onboard") setHow("join");
+    if (stage() === "onboard" && status()?.current && !status()?.in_space) setHow("join");
     else enter(undefined, "join");
   };
   onMount(async () => {
@@ -431,8 +451,9 @@ export default function App() {
     <Show when={status()}>
       {(s) => (
         <Switch>
-          <Match when={stage() === "spaces" && !s().spaces.length && !mode()}>
-            <ModeChoice onSimple={() => enter()} onPassword={() => enter(undefined, "password")} onSpaces={() => setStage("spaces")} onRestore={() => setRestoring(true)} />
+          <Match when={stage() === "choose" || (stage() === "spaces" && !s().spaces.length && !mode())}>
+            <ModeChoice onSimple={() => enter()} onPassword={() => enter(undefined, "password")} onSpaces={() => enter(undefined, "create")} onJoin={() => enter(undefined, "join")} onRestore={() => setRestoring(true)}
+              onCancel={returnTo() ? () => void back() : undefined} />
             <Show when={restoring()}><Restore onClose={() => setRestoring(false)} /></Show>
           </Match>
           <Match when={stage() === "spaces"}>
@@ -447,12 +468,13 @@ export default function App() {
           </Match>
           <Match when={stage() === "onboard"}>
             <Onboard how={how()} setHow={setHow} link={invite()} setLink={setInvite} onDone={() => opened(true)}
-              onCancel={returnTo() && s().current && !space() ? () => back(s().current!) : undefined} canceling={canceling()} />
+              prepareAccount={prepareAccount} discardDraft={discardDraft}
+              onCancel={() => back(!space() && !s().in_space ? s().current ?? undefined : undefined)} canceling={canceling()} />
           </Match>
           <Match when={stage() === "main" && s().spaces.find((x) => x.id === s().current)}>
             {(sp) => /* Another space is another node: Main starts over (chats, messages, listeners). */ <Show when={sp().id} keyed>{(_) => <Main dir={s().dir} theme={theme()} setTheme={setTheme} space={sp()} spaces={s().spaces} onLeave={leave} refresh={refresh}
               onEnter={(id) => { const next = s().spaces.find((x) => x.id === id); if (next) { setReturnTo(sp()); enter(next); } }}
-              onAdd={() => { setReturnTo(sp()); setInvite(""); enter(); }} />}</Show>}
+              onAdd={() => { setReturnTo(sp()); setInvite(""); setStage("choose"); }} />}</Show>}
           </Match>
         </Switch>
       )}
@@ -464,7 +486,7 @@ function Lock(p: { space?: Space; how?: How; link: string; count: number; onDone
   const [forgot, setForgot] = createSignal(false);
   // A new space joined by anything but a contact link is a group, not the personal one.
   const group = p.how === "join" && !p.link.startsWith("mycel://contact/");
-  const defaultName = simple() && !group ? SIMPLE_NAME : p.count ? `Пространство ${p.count + 1}` : "Моё пространство";
+  const defaultName = simple() && !group && p.how !== "create" ? SIMPLE_NAME : p.count ? `Пространство ${p.count + 1}` : "Моё пространство";
   const [name, setName] = createSignal(defaultName);
   const [pw, setPw] = createSignal("");
   const [pw2, setPw2] = createSignal("");
@@ -498,7 +520,7 @@ function Lock(p: { space?: Space; how?: How; link: string; count: number; onDone
           {exists() ? "Введите пароль, чтобы открыть переписку"
             : `Придумайте пароль: им шифруются все данные на этом устройстве${joining() ? ". Ссылку-приглашение вставите на следующем шаге" : p.how === "password" ? ". Пароль аккаунта введёте на следующем шаге" : ""}`}
         </p>
-        <Show when={!exists() && !joining() && !simple()}>
+        <Show when={!exists() && !joining() && (!simple() || p.how === "create")}>
           <input placeholder="Название (видно только вам)" maxLength={64} value={name()} onInput={(e) => setName(e.currentTarget.value)} />
         </Show>
         <input type="password" placeholder="Пароль" value={pw()} onInput={(e) => setPw(e.currentTarget.value)} autofocus />
@@ -1215,7 +1237,7 @@ async function scanQr(): Promise<string> {
   }
 }
 
-function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink: (v: string) => void; onDone: () => Promise<void>; onCancel?: () => void; canceling: boolean }) {
+function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink: (v: string) => void; onDone: () => Promise<void>; prepareAccount: (password: string) => Promise<string>; discardDraft: () => Promise<void>; onCancel?: () => void; canceling: boolean }) {
   const [name, setName] = createSignal("");
   // Set while the camera scanner is open: if it is still set on the next start, the scanner crashed the app.
   const crashed = localStorage.getItem("scanning") === "1";
@@ -1223,7 +1245,6 @@ function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink
   const [err, setErr] = createSignal(crashed ? "Сканер QR не сработал на этом телефоне. Скопируйте ссылку-приглашение и вставьте её в поле выше" : "");
   const [busy, setBusy] = createSignal("");
   const [stage, setStage] = createSignal("");
-  const [other, setOther] = createSignal(false);
   const run = async (what: string, cmd: string, args?: Record<string, unknown>) => {
     if (busy() || p.canceling) return;
     setBusy(what);
@@ -1244,9 +1265,9 @@ function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink
     setBusy("");
   };
   return (
-    <Show when={(p.how && p.how !== "password") || other()} fallback={
+    <Show when={p.how && p.how !== "password"} fallback={
       <div class="center">
-        <QuickStart space={spaceId} startByPassword={p.how === "password"} color={Math.floor(Math.random() * PALETTE.length)} onDone={p.onDone} onOther={() => setOther(true)} scan={android ? scanQr : undefined} onCancel={p.onCancel} canceling={p.canceling} />
+        <QuickStart prepare={p.prepareAccount} discard={p.discardDraft} startByPassword={p.how === "password"} color={Math.floor(Math.random() * PALETTE.length)} onDone={p.onDone} scan={android ? scanQr : undefined} onCancel={p.onCancel} canceling={p.canceling} />
       </div>
     }>
     <div class="center">

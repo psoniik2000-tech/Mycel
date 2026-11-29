@@ -24,6 +24,8 @@ pub(super) fn dir_err(e: anyhow::Error) -> String {
         "Вход по паролю уже включён".into()
     } else if t.contains("contact mailbox unavailable") {
         "Сервер не принял приглашение. Попробуйте добавить контакт ещё раз".into()
+    } else if t.contains("offline contact key unavailable") {
+        "В каталоге нет доступного ключа для офлайн-приглашения. Собеседнику нужно один раз открыть обновлённый Mycel с общим сервером".into()
     } else if t.contains("main server unreachable") || t.contains("not a Mycel main server") {
         format!("Сервер имён недоступен ({t})")
     } else if t.contains(dir::DIR_DENIED) {
