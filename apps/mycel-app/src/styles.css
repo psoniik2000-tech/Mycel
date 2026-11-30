@@ -288,6 +288,53 @@ input, textarea {
 .msg.big .bubble::after { display: none; }
 .msg.big .text { display: block; line-height: 1.15; }
 .msg.big .text .emoji { width: 1em; height: 1em; vertical-align: top; }
+.large-emoji, .large-emoji-frame, .large-emoji-art { display: inline-block; }
+.large-emoji { vertical-align: top; border-radius: 12px; }
+.large-emoji[role="button"] { cursor: pointer; }
+.large-emoji:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.large-emoji-frame { position: relative; }
+.large-emoji-art { transform-origin: 50% 75%; }
+.large-emoji-frame.playing .large-emoji-art { animation: emoji-bounce .85s cubic-bezier(.22,.75,.26,1) both; }
+.large-emoji[data-kind="heart"] .playing .large-emoji-art { animation-name: emoji-heart; }
+.large-emoji[data-kind="wave"] .playing .large-emoji-art { animation-name: emoji-wave; }
+.large-emoji[data-kind="party"] .playing .large-emoji-art { animation-name: emoji-party; }
+.large-emoji[data-kind="spark"] .playing .large-emoji-art { animation-name: emoji-spark; }
+.large-emoji-effect {
+  position: absolute; inset: -9%; width: 118%; height: 118%; overflow: visible; pointer-events: none;
+  animation: emoji-effect .82s ease-out both;
+}
+@keyframes emoji-bounce {
+  14% { transform: scale(1.07,.92); }
+  38% { transform: translateY(-.13em) rotate(-7deg) scale(.98,1.08); }
+  66% { transform: translateY(.015em) rotate(4deg) scale(1.05,.95); }
+  83% { transform: translateY(-.025em) rotate(-2deg); }
+}
+@keyframes emoji-heart {
+  24% { transform: scale(1.17); }
+  43% { transform: scale(.97); }
+  66% { transform: scale(1.11); }
+}
+@keyframes emoji-wave {
+  22% { transform: rotate(-15deg) translateY(-.04em); }
+  44% { transform: rotate(13deg) translateY(-.06em); }
+  65% { transform: rotate(-9deg); }
+  82% { transform: rotate(5deg); }
+}
+@keyframes emoji-party {
+  19% { transform: scale(.91) rotate(-6deg); }
+  44% { transform: translateY(-.13em) rotate(7deg) scale(1.08); }
+  73% { transform: rotate(-3deg) scale(1.02,.97); }
+}
+@keyframes emoji-spark {
+  23% { transform: translateY(.03em) scale(.94,1.04); }
+  54% { transform: translateY(-.1em) scale(1.08); }
+  78% { transform: translateY(-.02em) scale(1.01); }
+}
+@keyframes emoji-effect {
+  0%, 14% { opacity: 0; transform: scale(.56) rotate(-9deg); }
+  43% { opacity: .95; transform: scale(1); }
+  100% { opacity: 0; transform: translateY(-.06em) scale(1.18) rotate(8deg); }
+}
 .msg.big .meta, .msg.mine.big .meta { clear: both; margin: 2px 0 0; padding: 1px 6px; border-radius: 10px; background: rgb(0 0 0 / 45%); color: #fff; }
 .msg.big .author { width: fit-content; padding: 1px 8px; border-radius: 10px; background: var(--theirs); }
 .msg.big .reacts button { background: var(--theirs); }
@@ -361,16 +408,24 @@ button.del { color: var(--danger); }
 .dialog .chat-row:hover { background: var(--hover); }
 @keyframes pop { from { opacity: 0; transform: translateY(4px); } }
 
+:where(.modal > .card, .emoji-panel, .menu) { animation: panel-in .18s cubic-bezier(.2,.75,.25,1) both; }
+:where(.replybar, .searchbar, .callbar, .incoming > .call-buttons) { animation: pop .16s ease-out both; }
+.reacts button.on .emoji { animation: reaction-pop .22s ease-out; }
+:where(.call-buttons .round, .composer .send, .emoji-panel button) { transition: scale .14s ease, background .15s; }
+:root[data-motion="on"] :where(.call-buttons .round, .composer .send, .emoji-panel button):active { scale: .94; }
+@keyframes panel-in { from { opacity: 0; transform: translateY(6px) scale(.98); } }
+@keyframes reaction-pop { 45% { scale: 1.23; } }
+
 .composer {
+  --composer-control: 44px;
   display: flex; align-items: flex-end; gap: 4px; padding: 6px 8px;
   background: var(--panel); border-top: 1px solid var(--line);
 }
-/* The field is a pill with the smiley inside on the left, as in Telegram. */
-.field-wrap { flex: 1; min-width: 0; display: flex; align-items: flex-end; border-radius: 22px; background: var(--hover); }
-.field-wrap > .icon { flex: none; }
-.composer textarea { flex: 1; align-self: center; border: 0; background: none; border-radius: 0; max-height: 160px; padding: 10px 12px 10px 0; font-size: var(--msg-size); line-height: 1.4; overflow-y: auto; scrollbar-width: none; resize: none; }
+.field-wrap { flex: 1; min-width: 0; display: flex; align-items: center; min-height: var(--composer-control); border-radius: calc(var(--composer-control) / 2); background: var(--hover); }
+.composer > .icon, .field-wrap > .emoji-toggle { flex: none; width: var(--composer-control); height: var(--composer-control); padding: 0; }
+.composer textarea { flex: 1; min-width: 0; align-self: center; border: 0; background: none; border-radius: 0; max-height: 160px; padding: 10px 12px 10px 0; font-size: var(--msg-size); line-height: 1.4; overflow-y: auto; scrollbar-width: none; resize: none; }
 .composer textarea:focus-visible { outline: none; }
-.field-wrap:focus-within { box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent); }
+.field-wrap:not(.rec):has(> textarea:focus) { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent); }
 .composer textarea::-webkit-scrollbar { display: none; }
 ::-webkit-scrollbar { width: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
@@ -400,7 +455,7 @@ button.del { color: var(--danger); }
   button.icon { padding: 12px; }
   .row { padding: 14px 16px; }
   .nav { min-height: 56px; }
-  .composer { gap: 2px; padding: 8px; }
+  .composer { --composer-control: 46px; gap: 2px; padding: 8px; }
   /* iOS zooms the page on focus when a field is under 16px; keep it that way off the phone too. */
   input, textarea, select { font-size: 16px; }
 }
@@ -409,8 +464,11 @@ button.del { color: var(--danger); }
   .msg { user-select: none; -webkit-touch-callout: none; }
 }
 
+:root[data-motion="off"] :where(*, *::before, *::after) {
+  transition: none !important; animation: none !important; scroll-behavior: auto !important;
+}
 @media (prefers-reduced-motion: reduce) {
-  * { transition: none !important; animation: none !important; }
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
 
 /* Media (§8.2) */
@@ -480,35 +538,36 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 @media (hover: none) { .viewer button.nav-btn { display: none; } }
 .drop { position: absolute; inset: 8px; border: 2px dashed var(--accent); border-radius: 16px; display: grid; place-items: center; background: rgb(232 163 61 / 12%); font-weight: 600; z-index: 40; pointer-events: none; }
 /* The recording bar lies over the hidden field: the composer keeps its height. */
-.field-wrap.rec { position: relative; background: none; box-shadow: none; }
+.field-wrap.rec { position: relative; background: none; }
 /* Not visibility: that would blur the textarea and close the phone keyboard under the finger. */
 .field-wrap.rec > :not(.recording) { opacity: 0; pointer-events: none; }
-.recording { position: absolute; inset: 0; display: flex; align-items: center; gap: 10px; padding: 0 76px 0 8px; font-variant-numeric: tabular-nums; }
+.recording { position: absolute; inset: 0; display: flex; align-items: center; gap: 10px; padding: 0 8px; font-variant-numeric: tabular-nums; }
 .recording.cancel { color: var(--danger); }
 .recording .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--danger); animation: blink 1s infinite; }
 @keyframes blink { 50% { opacity: .3; } }
 .recording .muted { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* Hold-to-record mic: while live a 64px circle in the corner; it and its halo (up to 1.25×) stay inside the window.
-   The inline transform carries the slide. No long-press selection/callout: Android would add its own strong buzz. */
-.icon.mic { position: relative; flex: none; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+/* Keep the button in the composer and grow the recording circle from its centre. */
+.icon.mic { position: relative; isolation: isolate; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; transition: color .18s ease-out; }
 /* The press targets the button itself, not the icon: a finger's capture never moves between them. */
 .icon.mic > * { pointer-events: none; }
 .icon.mic.arming { animation: mic-hold .2s ease-out forwards; }
 @keyframes mic-hold { to { scale: .88; } }
 /* A tap on a touch screen must not leave the button looking selected. */
 @media (hover: none) { .icon.mic:hover:not(.live) { background: none; } }
-.icon.mic.live { position: absolute; right: 8px; bottom: 8px; z-index: 6; width: 64px; height: 64px; padding: 0; display: grid; place-items: center;
-  outline: none; background: var(--danger); color: #fff; animation: rec-pop .15s ease-out; }
-@keyframes rec-pop { from { scale: .6; } }
+.icon.mic::before, .icon.mic .halo {
+  position: absolute; inset: -5px; border-radius: 50%; opacity: 0; scale: .74; pointer-events: none;
+  transition: opacity .18s ease-out, scale .18s ease-out;
+}
+.icon.mic::before { content: ""; z-index: -1; background: var(--danger); }
+.icon.mic .halo { z-index: -2; background: color-mix(in srgb, var(--danger) 35%, transparent); }
+.icon.mic > svg { transition: scale .18s ease-out; }
+.icon.mic.live { z-index: 6; background: none; color: #fff; }
+.icon.mic.live::before, .icon.mic.live .halo { opacity: 1; scale: 1; }
+.icon.mic.live > svg { scale: 1.25; }
 .recording { animation: rec-in .18s ease-out; }
 @keyframes rec-in { from { opacity: 0; transform: translateX(8px); } }
-@media (prefers-reduced-motion: reduce) {
-  .icon.mic.arming, .icon.mic.live, .recording, .recording .dot { animation: none; }
-}
-.icon.mic .halo { display: none; position: absolute; inset: 0; border-radius: 50%; background: rgb(196 69 47 / 35%); z-index: -1; pointer-events: none; }
-.icon.mic.live .halo { display: block; }
 /* Centred above the live circle. */
-.lock-tip { position: absolute; right: 22px; bottom: 96px; z-index: 6; width: 36px; padding: 8px 0 4px; border-radius: 18px; display: flex; flex-direction: column; align-items: center; gap: 4px;
+.lock-tip { position: absolute; right: calc(8px + (var(--composer-control) - 36px) / 2); bottom: 72px; z-index: 6; width: 36px; padding: 8px 0 4px; border-radius: 18px; display: flex; flex-direction: column; align-items: center; gap: 4px;
   background: var(--panel); border: 1px solid var(--line); color: var(--muted); box-shadow: var(--shadow); pointer-events: none; }
 .rec-hint { position: absolute; right: 8px; bottom: calc(100% + 8px); z-index: 6; max-width: calc(100% - 16px); padding: 8px 12px; border-radius: 10px;
   background: #000c; color: #fff; font-size: 13px; pointer-events: none; animation: pop .15s; }
@@ -613,8 +672,8 @@ details.muted summary { cursor: pointer; margin: 8px 0; }
 .mentions .row { width: 100%; border: 0; background: none; text-align: left; }
 .mentions .row[aria-selected="true"], .mentions .row:hover { background: var(--hover); }
 .mentions .avatar { width: 32px; height: 32px; font-size: 13px; }
-.emoji-panel { position: absolute; left: 8px; bottom: calc(100% + 6px); z-index: 56; width: min(352px, calc(100% - 16px)); display: flex; flex-direction: column; }
-.emoji-tabs { display: flex; overflow-x: auto; gap: 2px; padding: 4px; border-bottom: 1px solid var(--line); }
+.emoji-panel { position: absolute; left: 8px; bottom: calc(100% + 6px); z-index: 56; width: min(352px, calc(100% - 16px)); max-height: max(104px, calc(100dvh - 120px)); display: flex; flex-direction: column; }
+.emoji-tabs { display: flex; flex: none; overflow-x: auto; gap: 2px; padding: 4px; border-bottom: 1px solid var(--line); }
 .emoji-tabs button { flex: none; border: 0; background: none; padding: 6px; font-size: 18px; border-radius: 8px; color: var(--muted); }
 .emoji-tabs button.active { background: var(--hover); }
 .emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(40px, 1fr)); height: 260px; overflow-y: auto; padding: 4px; align-content: start; }
@@ -627,6 +686,9 @@ details.muted summary { cursor: pointer; margin: 8px 0; }
 .pad > .row { padding-left: 0; padding-right: 0; }
 
 /* Settings → Appearance (look.tsx) */
+.motion-setting { display: flex; align-items: center; gap: 12px; padding: 12px 0; cursor: pointer; }
+.motion-setting input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+.motion-setting small { display: block; margin-top: 2px; }
 .look-preview { display: flex; flex-direction: column; gap: 8px; padding: 14px 0; border: 1px solid var(--line); border-radius: 12px; background: var(--wall); overflow: hidden; }
 .look-preview .msg:not(.cont) { margin: 0; }
 .size-row { display: flex; align-items: center; gap: 12px; margin-top: 8px; }

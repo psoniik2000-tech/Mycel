@@ -16,13 +16,14 @@ import { label, Media, MediaView } from "./media";
 import { Album, albums } from "./album";
 import { Shot, useBack, Viewer } from "./viewer";
 import { EMOJI, emojiOnly, recentEmoji, useEmoji } from "./emoji";
-import { Emoji, rich } from "./rich";
+import { Emoji, LargeEmoji, rich } from "./rich";
 import { Picker, Sticker } from "./stickers";
 import { analyzeVoice, record, recordNative, Recording } from "./capture";
 import { CallMedia, camError, Peer, ring } from "./call";
 import { Signal, VoiceSettings } from "./voice";
 import { groupTitle, mode, ModeChoice, ModeSettings, setMode, simple, SIMPLE_NAME } from "./simple";
 import { Appearance, msgSize } from "./look";
+import { motionEnabled } from "./motion";
 import { Accounts, clearUsernames, DirSearch, JoinGroup, joinLink, keepRegistered, NewGroup, QuickStart, refreshRegistration, server, SpaceRows, Username, UsernameBanner, UsernameSettings, withBox, withServer } from "./directory";
 import { lastSeen, PrivacySettings } from "./privacy";
 import { mentionIds, mentionText, useMention } from "./mention";
@@ -1898,7 +1899,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
                 </Show>
                 <div class="list">
                   <For each={([
-                    ["Оформление", Palette, "Тема, обои, размер текста"],
+                    ["Оформление", Palette, "Тема, обои, текст и анимации"],
                     ["Голос и видео", Mic, "Микрофон, камера, громкость"],
                     ["Связь", Wifi, "Серверы, почтовый ящик" + (android || simple() ? "" : ", якорь")],
                     ["Приложение", Monitor, android ? "Обновления" : "Автозапуск, трей, обновления"],
@@ -2199,7 +2200,7 @@ function People(p: { members: Member[]; simple: boolean; onWrite: (id: string) =
               <Show when={status(m) === "changed"}><div class="error">Ключ сменился (новое устройство?) — проверьте код безопасности заново</div></Show>
             </div>
             <Show when={!m.me}>
-              <button class="icon" onClick={(e) => (e.stopPropagation(), openSafe(m), e.currentTarget.closest(".scroll")?.scrollTo({ top: 0, behavior: "smooth" }))} title="Код безопасности">
+              <button class="icon" onClick={(e) => (e.stopPropagation(), openSafe(m), e.currentTarget.closest(".scroll")?.scrollTo({ top: 0, behavior: motionEnabled() ? "smooth" : "auto" }))} title="Код безопасности">
                 {status(m) === "changed" ? <ShieldAlert size={20} /> : <ShieldCheck size={20} />}
               </button>
               <button class="icon" disabled={p.inCall} onClick={(e) => (e.stopPropagation(), p.onCall(m.id, false))} title="Позвонить"><Phone size={20} /></button>
@@ -2304,7 +2305,7 @@ function Chat(p: {
   const jump = (id: string) => {
     const el = list.querySelector(`[data-id~="${id}"]`);
     if (!el) return;
-    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.scrollIntoView({ block: "center", behavior: motionEnabled() ? "smooth" : "auto" });
     el.classList.add("flash");
     setTimeout(() => el.classList.remove("flash"), 1600);
   };
@@ -2414,10 +2415,23 @@ function Chat(p: {
   const [hint, setHint] = createSignal(""); // shown after a press too short to record
   const [arming, setArming] = createSignal(false);
   const [emo, setEmo] = createSignal<number>(); // open emoji panel: tab index, -1 = recent
+  let composer!: HTMLDivElement;
+  const keepInputFocus = (e: PointerEvent) => {
+    if (e.button === 0 && document.activeElement === input) e.preventDefault();
+  };
+  createEffect(() => {
+    if (emo() === undefined) return;
+    const dismiss = (e: PointerEvent) => {
+      if (e.target instanceof Node && !composer.contains(e.target)) setEmo(undefined);
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    onCleanup(() => document.removeEventListener("pointerdown", dismiss, true));
+  });
   const insertEmoji = (e: string) => {
     const a = input.selectionStart, b = input.selectionEnd, t = text();
     setText(t.slice(0, a) + e + t.slice(b));
     input.value = text();
+    if (document.activeElement !== input) input.focus({ preventScroll: true });
     input.setSelectionRange(a + e.length, a + e.length);
     useEmoji(e);
     grow();
@@ -2586,6 +2600,7 @@ function Chat(p: {
     if (!e.isPrimary || e.button !== 0 || changingRecorder) return;
     // Locked: the big button is Send.
     if (locked()) return void stopRec(true);
+    setEmo(undefined);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     startX = e.clientX;
     startY = e.clientY;
@@ -2691,6 +2706,7 @@ function Chat(p: {
   const send = () => {
     const t = text().trim();
     if (!t) return;
+    setEmo(undefined);
     const ed = editing(), r = reply();
     setText(ed ? getDraft(key) : "");
     setEditing(undefined);
@@ -2860,7 +2876,9 @@ function Chat(p: {
                         <Show when={head().sticker}>{(id) => <Sticker id={id()} emoji={head().text} />}</Show>
                         <Show when={!head().sticker && head().text}>
                           <span class="text" style={big() ? { "font-size": `${112 - 16 * big()}px` } : undefined}>
-                            {re() ? head().text.split(re()!).map((s, i) => (i % 2 ? <mark>{rich(s)}</mark> : rich(s))) : p.chat ? rich(head().text) : mentionText(head().text, people(), p.onMention)}
+                            {re() ? head().text.split(re()!).map((s, i) => (i % 2 ? <mark>{rich(s)}</mark> : rich(s)))
+                              : big() ? <LargeEmoji text={head().text} canReplay={() => !sel().length && !held} />
+                              : p.chat ? rich(head().text) : mentionText(head().text, people(), p.onMention)}
                           </span>
                         </Show>
                         <Show when={!p.readOnly && joinLink(head().text ?? "")}><JoinGroup text={head().text} mine={m.mine} /></Show>
@@ -3016,7 +3034,7 @@ function Chat(p: {
       </Show>
       <Show when={!p.readOnly}>
       <input ref={picker} type="file" multiple hidden onChange={pick} />
-      <div class="composer">
+      <div ref={composer} class="composer">
         <button class="icon" onClick={attach} title="Прикрепить файл (или перетащите в окно)"><Paperclip size={22} /></button>
         <Show when={rec() && !locked()}>
           <div class="lock-tip" style={{ transform: `translate(${slide()}px, ${-lift()}px)` }}><LockIcon size={18} /><ChevronUp size={16} /></div>
@@ -3035,7 +3053,8 @@ function Chat(p: {
               </Show>
             </div>
           </Show>
-          <button class="icon" classList={{ on: emo() !== undefined }} title="Смайлики"
+          <button class="icon emoji-toggle" classList={{ on: emo() !== undefined }} title="Смайлики" aria-expanded={emo() !== undefined}
+            onPointerDown={keepInputFocus}
             onClick={() => setEmo(emo() !== undefined ? undefined : recentEmoji().length ? -1 : 0)}><Smile size={22} /></button>
         <textarea ref={input} rows={1} placeholder={video() ? "Сообщение · удерживайте 📹 для видеосообщения" : "Сообщение"} value={text()}
           onInput={(e) => {
@@ -3056,8 +3075,9 @@ function Chat(p: {
         </div>
         {mention.view()}
         <Show when={emo() !== undefined}>
-          <div class="overlay" onClick={() => setEmo(undefined)} />
-          <div class="emoji-panel card">
+          <div class="emoji-panel card" onPointerDown={(e) => {
+            if (e.target instanceof Element && e.target.closest("button")) keepInputFocus(e);
+          }}>
             <Picker send={sendSticker}>
               <div class="emoji-tabs">
                 <Show when={recentEmoji().length}>
@@ -3067,7 +3087,7 @@ function Chat(p: {
               </div>
               <div class="emoji-grid">
                 <For each={emo() === -1 ? recentEmoji() : EMOJI[emo()!][1].split(" ")}>
-                  {(e) => <button onClick={() => (insertEmoji(e), input.focus())}><Emoji e={e} /></button>}
+                  {(e) => <button onClick={() => insertEmoji(e)}><Emoji e={e} /></button>}
                 </For>
               </div>
             </Picker>
@@ -3080,10 +3100,10 @@ function Chat(p: {
             onContextMenu={(e) => e.preventDefault()}
             title={video() ? "Удерживайте — видеосообщение; нажмите — голосовое" : "Удерживайте — голосовое; нажмите — видеосообщение"}>
             <i class="halo" ref={halo} />
-            {locked() ? <Send size={rec() ? 28 : 22} /> : video() ? <Video size={rec() ? 28 : 22} /> : <Mic size={rec() ? 28 : 22} />}
+            {locked() ? <Send size={22} /> : video() ? <Video size={22} /> : <Mic size={22} />}
           </button>
         }>
-          <button class="icon send" disabled={!text().trim()} onClick={send} title={editing() ? "Сохранить" : "Отправить"}>
+          <button class="icon send" disabled={!text().trim()} onPointerDown={keepInputFocus} onClick={send} title={editing() ? "Сохранить" : "Отправить"}>
             {editing() ? <Check size={22} /> : <Send size={22} />}
           </button>
         </Show>

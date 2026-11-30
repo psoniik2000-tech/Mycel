@@ -2,6 +2,7 @@
 // Both live in localStorage like the theme and reach the page as CSS variables.
 import { createSignal, For, onCleanup } from "solid-js";
 import { CheckCheck, ImagePlus } from "lucide-solid";
+import { animations, saveAnimations } from "./motion";
 
 type Side = "light" | "dark";
 
@@ -84,6 +85,10 @@ export function Appearance(p: { theme: string }) {
   let file!: HTMLInputElement;
   return (
     <>
+      <label class="motion-setting">
+        <input type="checkbox" checked={animations()} onChange={(e) => saveAnimations(e.currentTarget.checked)} />
+        <span><b>Анимации</b><small class="muted">Переходы интерфейса и крупные эмодзи</small></span>
+      </label>
       <h3>Размер текста сообщений</h3>
       <div class="look-preview" aria-hidden="true">
         <div class="msg tail"><div class="bubble"><span class="text">Как тебе новые обои?</span><span class="meta">12:30</span></div></div>
