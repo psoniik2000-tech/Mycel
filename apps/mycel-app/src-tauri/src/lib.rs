@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(target_os = "android"))]
 use tauri_plugin_notification::NotificationExt;
 
 mod directory;
@@ -198,6 +199,38 @@ fn shown(app: &AppHandle, v: bool) {
     }
 }
 
+fn notification_media(kind: MediaKind, caption: Option<&str>) -> String {
+    let label = match kind {
+        MediaKind::File => "📎 Файл",
+        MediaKind::Photo => "📷 Фото",
+        MediaKind::Video => "🎬 Видео",
+        MediaKind::Voice => "🎤 Голосовое сообщение",
+        MediaKind::VideoNote => "📹 Видеосообщение",
+    };
+    match caption.filter(|c| !c.trim().is_empty()) {
+        Some(c) => format!("{label} · {c}"),
+        None => label.into(),
+    }
+}
+
+#[test]
+fn notification_distinguishes_media_and_keeps_caption() {
+    assert_eq!(
+        notification_media(MediaKind::Voice, None),
+        "🎤 Голосовое сообщение"
+    );
+    assert_eq!(
+        notification_media(MediaKind::Photo, Some("Кот")),
+        "📷 Фото · Кот"
+    );
+    assert_eq!(notification_media(MediaKind::Video, Some("  ")), "🎬 Видео");
+    assert_eq!(
+        notification_media(MediaKind::VideoNote, None),
+        "📹 Видеосообщение"
+    );
+    assert_eq!(notification_media(MediaKind::File, None), "📎 Файл");
+}
+
 /// The system notification for a new event from someone else: (title, body).
 fn note(n: &Node, ev: &Event, chat: &Chat) -> Option<(String, String)> {
     if n.account_of(&ev.author_device) == n.account() {
@@ -211,7 +244,7 @@ fn note(n: &Node, ev: &Event, chat: &Chat) -> Option<(String, String)> {
         } => return Some((who, "Входящий звонок".into())),
         EventBody::Text { text, .. } if ev.body.sticker().is_some() => format!("{text} Стикер"),
         EventBody::Text { text, .. } => text.clone(),
-        EventBody::Media { .. } => "Медиа".into(),
+        EventBody::Media { kind, caption, .. } => notification_media(*kind, caption.as_deref()),
         _ => return None,
     };
     if chat.is_none() {
@@ -237,32 +270,66 @@ fn fresh_call(ev: &Event) -> bool {
 }
 
 /// `space`, `chat`: Android groups a chat's messages and adds Reply / Read buttons (Push.kt).
-fn notify(app: &AppHandle, space: &str, chat: &str, title: String, body: String) {
-    if app.state::<Visible>().0.load(Ordering::Relaxed) {
-        return;
-    }
+fn notify(app: &AppHandle, space: &str, chat: &str, ev: &Event, title: String, body: String) {
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (space, chat);
+        let _ = (space, chat, ev);
+        if app.state::<Visible>().0.load(Ordering::Relaxed) {
+            return;
+        }
         let _ = app.notification().builder().title(title).body(body).show();
     }
     #[cfg(target_os = "android")]
-    let _ = vault::with_class("org.mycel.app.Push", |env, class, ctx| {
-        use jni::objects::{JObject, JValue};
-        let s = [space, chat, &title, &body]
-            .map(|t| env.new_string(t).map(JObject::from))
-            .into_iter()
-            .collect::<jni::errors::Result<Vec<_>>>()?;
-        env.call_static_method(
+    let _ = (
+        app,
+        vault::with_class("org.mycel.app.Push", |env, class, ctx| {
+            use jni::objects::{JObject, JValue};
+            let id = event_notification_id(ev);
+            let s = [space, chat, &id, &title, &body]
+                .map(|t| env.new_string(t).map(JObject::from))
+                .into_iter()
+                .collect::<jni::errors::Result<Vec<_>>>()?;
+            env.call_static_method(
             class,
             "show",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
             &[
                 JValue::Object(ctx),
                 JValue::Object(&s[0]),
                 JValue::Object(&s[1]),
                 JValue::Object(&s[2]),
                 JValue::Object(&s[3]),
+                JValue::Object(&s[4]),
+            ],
+        )?;
+            Ok(())
+        }),
+    );
+}
+
+#[cfg(target_os = "android")]
+fn event_notification_id(ev: &Event) -> String {
+    if is_call_offer(ev) {
+        String::new()
+    } else {
+        hex(&ev.id)
+    }
+}
+
+#[cfg(target_os = "android")]
+fn clear_chat_notifications(space: &str, chat: &str) {
+    let _ = vault::with_class("org.mycel.app.Push", |env, class, ctx| {
+        use jni::objects::{JObject, JValue};
+        let space = JObject::from(env.new_string(space)?);
+        let chat = JObject::from(env.new_string(chat)?);
+        env.call_static_method(
+            class,
+            "clearChat",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(ctx),
+                JValue::Object(&space),
+                JValue::Object(&chat),
             ],
         )?;
         Ok(())
@@ -274,19 +341,38 @@ fn notify(app: &AppHandle, space: &str, chat: &str, title: String, body: String)
 static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
 /// A push came (Push.kt). A space open in this process pulls now: it shows the message itself and
-/// confirms delivery. 0 → no node here, Push.kt shows its content-free notice.
+/// confirms delivery. 0 → no node here, 1 → sync finished, 2 → retry after timeout.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 extern "C" fn Java_org_mycel_app_Push_wake(
     _env: *mut std::ffi::c_void,
     _cls: *mut std::ffi::c_void,
-) -> u8 {
+) -> i32 {
     let Some(n) = APP.get().and_then(|a| a.state::<App>().node().ok()) else {
         return 0;
     };
-    tauri::async_runtime::spawn(async move { n.sync_now().await });
-    1
+    match tauri::async_runtime::block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(12), n.sync_now()).await
+    }) {
+        Ok(true) => 1,
+        Ok(false) | Err(_) => 2,
+    }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_mycel_app_Push_tokenChanged(
+    mut env: jni::JNIEnv<'_>,
+    _cls: jni::objects::JClass<'_>,
+    token: jni::objects::JString<'_>,
+) {
+    if let Some(n) = APP.get().and_then(|a| a.state::<App>().node().ok())
+        && let Ok(t) = env.get_string(&token)
+    {
+        n.set_push_token(String::from(t));
+        tauri::async_runtime::spawn(async move { n.sync_now().await });
+    }
 }
 
 /// A push came and no node lives in this process (Push.kt): opens the last space with its remembered
@@ -310,7 +396,7 @@ extern "system" fn Java_org_mycel_app_Push_pull<'l>(
         let notes = tauri::async_runtime::block_on(pull(&root, &id, &pw, &list))?;
         let s = env.find_class("java/lang/String").ok()?;
         let arr = env
-            .new_object_array(4 * notes.len() as i32, s, jni::objects::JObject::null())
+            .new_object_array(5 * notes.len() as i32, s, jni::objects::JObject::null())
             .ok()?;
         for (i, t) in notes.into_iter().flatten().enumerate() {
             let t = env.new_string(t).ok()?;
@@ -357,10 +443,10 @@ async fn open_bg(
     Some((node, rx))
 }
 
-/// `Push_pull`'s node: everything new within ~8 s (FCM gives onMessageReceived about 10);
-/// None if it did not open or ran out of time with nothing.
+/// A bounded mailbox pull for Android's background worker.
+/// None if the mailbox could not be checked and no messages arrived.
 #[cfg(target_os = "android")]
-async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Vec<[String; 4]>> {
+async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Vec<[String; 5]>> {
     use tokio::time::{Duration, Instant, sleep, timeout_at};
     let end = Instant::now() + Duration::from_secs(8);
     let (node, mut rx) = open_bg(root, id, pw, list, end).await?;
@@ -368,7 +454,7 @@ async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Ve
     // Something of a muted chat came: no content-free notice for it either.
     let mut muted = false;
     let done = timeout_at(end, async {
-        node.sync_now().await;
+        let polled = node.sync_now().await;
         // Then a moment more for peers online and the receipts' mailbox posts (sent in the background).
         let quiet = sleep(Duration::from_secs(2));
         tokio::pin!(quiet);
@@ -384,16 +470,17 @@ async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Ve
                         {
                             muted = true;
                         } else {
-                            notes.push([id.to_string(), chat_id(&chat), title, body]);
+                            notes.push([id.to_string(), chat_id(&chat), event_notification_id(&ev), title, body]);
                         }
                     }
                 }
                 _ = &mut quiet => break,
             }
         }
+        polled
     })
     .await
-    .is_ok();
+    .unwrap_or(false);
     node.close().await;
     (done || muted || !notes.is_empty()).then_some(notes)
 }
@@ -410,12 +497,19 @@ extern "system" fn Java_org_mycel_app_Push_act<'l>(
     cache: jni::objects::JString<'l>,
     space: jni::objects::JString<'l>,
     chat: jni::objects::JString<'l>,
+    message: jni::objects::JString<'l>,
     text: jni::objects::JString<'l>,
 ) -> u8 {
     use tokio::time::{Duration, Instant, sleep, timeout_at};
     let res = (|| {
         let mut get = |s: &jni::objects::JString| env.get_string(s).ok().map(String::from);
-        let (root, cache, space, chat) = (get(&root)?, get(&cache)?, get(&space)?, get(&chat)?);
+        let (root, cache, space, chat, message) = (
+            get(&root)?,
+            get(&cache)?,
+            get(&space)?,
+            get(&chat)?,
+            get(&message)?,
+        );
         let text = if text.is_null() {
             None
         } else {
@@ -424,7 +518,19 @@ extern "system" fn Java_org_mycel_app_Push_act<'l>(
         let act = |n: &Node| {
             let c = chat_of(n, &chat).ok()?;
             match &text {
-                Some(t) => n.send_text(&c, t, None).map(|_| ()),
+                Some(t) => {
+                    let id = unhex(&message).ok()?;
+                    let (event_chat, ev) = n.event(&id).ok()?;
+                    if event_chat != c
+                        || !matches!(
+                            ev.body.msg(),
+                            EventBody::Text { .. } | EventBody::Media { .. }
+                        )
+                    {
+                        return None;
+                    }
+                    n.send_text(&c, t, Some(id)).map(|_| ())
+                }
                 None => n.mark_read(&c),
             }
             .ok()
@@ -439,13 +545,16 @@ extern "system" fn Java_org_mycel_app_Push_act<'l>(
         let list = spaces::List::load(&root).ok()?;
         let pw = vault::load_in(&mut env, &root, &space)?;
         tauri::async_runtime::block_on(async {
-            let end = Instant::now() + Duration::from_secs(15);
+            // The BroadcastReceiver must finish quickly even when the mailbox is slow.
+            let end = Instant::now() + Duration::from_secs(6);
             let (node, _rx) = open_bg(&root, &space, &pw, &list, end).await?;
-            // The newest messages first, so Read covers them.
-            let _ = timeout_at(end, node.sync_now()).await;
+            if text.is_none() {
+                let sync_end = end.min(Instant::now() + Duration::from_secs(2));
+                let _ = timeout_at(sync_end, node.sync_now()).await;
+            }
             let r = act(&node);
             // Peers online get it at once; the mailbox post runs in the background.
-            sleep(Duration::from_secs(3)).await;
+            sleep(Duration::from_secs(2)).await;
             node.close().await;
             r
         })
@@ -1296,7 +1405,7 @@ async fn unlock(
                     && (!spaces::List::arrived(&root, &space, &chat_id(&chat))
                         || node.mentions_me(&ev))
                 {
-                    notify(&app, &space, &chat_id(&chat), who, text);
+                    notify(&app, &space, &chat_id(&chat), &ev, who, text);
                 }
             }
             if !current
@@ -1664,8 +1773,13 @@ async fn history(st: State<'_, App>, chat: String) -> R<Vec<Msg>> {
 /// The chat is open and the window visible: Read receipt up to its newest message (§7.4).
 #[tauri::command]
 async fn mark_read(st: State<'_, App>, chat: String) -> R<()> {
-    let n = &st.node()?;
-    n.mark_read(&chat_of(n, &chat)?).map_err(err)
+    let (n, space) = st.open()?;
+    n.mark_read(&chat_of(&n, &chat)?).map_err(err)?;
+    #[cfg(target_os = "android")]
+    clear_chat_notifications(&space, &chat);
+    #[cfg(not(target_os = "android"))]
+    let _ = space;
+    Ok(())
 }
 
 /// The space chat and every 1:1 chat with its last message and unread count.
@@ -3030,6 +3144,8 @@ pub fn run() {
             directory::dir_register,
             directory::dir_enroll_password,
             directory::dir_password_login,
+            directory::dir_account_link_state,
+            directory::dir_resume_account_link,
             directory::dir_phrase_login,
             directory::dir_cluster,
             directory::dir_search,

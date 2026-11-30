@@ -255,6 +255,10 @@ input, textarea {
 .msg.tail.mine .bubble { border-bottom-right-radius: 0; }
 .msg.tail.mine .bubble::after { left: auto; right: -8px; -webkit-mask: radial-gradient(10px 16px at 100% 0, transparent 98%, #000 100%); }
 .msg.flash .bubble { animation: flash 1.6s ease-out; }
+:root[data-motion="off"] .msg.flash .bubble { outline: 2px solid var(--accent); }
+@media (prefers-reduced-motion: reduce) {
+  .msg.flash .bubble { outline: 2px solid var(--accent); }
+}
 @keyframes flash { 0%, 50% { box-shadow: 0 0 0 3px var(--accent); } }
 .author { font-size: calc(var(--msg-size) - 2px); font-weight: 600; margin-bottom: 2px; }
 .fwd { font-size: calc(var(--msg-size) - 2px); color: var(--accent); margin-bottom: 2px; }

@@ -34,6 +34,7 @@ export const clearUsernames = () => names.clear();
 export async function register(space: string, username: string) {
   const pinned = await invoke<string>("dir_register", { server: server(), username: norm(username) });
   rememberUsername(space, username, pinned);
+  return pinned;
 }
 
 function rememberUsername(space: string, username: string, pinned: string) {
@@ -128,6 +129,7 @@ function DeviceLogin(p: AccountPreparation & { onDone: () => Promise<void>; onBa
 function PasswordLogin(p: AccountPreparation & { onDone: () => Promise<void>; onBack: () => void; onDevice: () => void; onCancel?: () => void; canceling: boolean }) {
   const [user, setUser] = createSignal("");
   const [password, setPassword] = createSignal("");
+  const [endpoint, setEndpoint] = createSignal(server());
   const [recovery, setRecovery] = createSignal(false);
   const [words, setWords] = createSignal("");
   const [busy, setBusy] = createSignal(false);
@@ -139,11 +141,13 @@ function PasswordLogin(p: AccountPreparation & { onDone: () => Promise<void>; on
     setErr("");
     try {
       const phrase = words().trim().toLowerCase().split(/\s+/).join(" ");
+      const loginServer = endpoint().trim();
       const space = await p.prepare(recovery() ? phrase : password());
       try {
         const [username, pin] = recovery()
-          ? await invoke<[string, string]>("dir_phrase_login", { server: server(), phrase })
-          : [norm(user()), await invoke<string>("dir_password_login", { server: server(), username: norm(user()), password: password() })];
+          ? await invoke<[string, string]>("dir_phrase_login", { server: loginServer, phrase })
+          : [norm(user()), await invoke<string>("dir_password_login", { server: loginServer, username: norm(user()), password: password() })];
+        if (loginServer !== server()) localStorage.setItem("server", loginServer);
         rememberUsername(space, username, pin);
       } catch (e) {
         await p.discard();
@@ -169,8 +173,13 @@ function PasswordLogin(p: AccountPreparation & { onDone: () => Promise<void>; on
         <p class="muted">Введите 24 слова, по которым включили восстановление аккаунта. Файл не нужен.</p>
         <textarea aria-label="24 слова восстановления" rows={4} autocomplete="off" autocapitalize="off" spellcheck={false} value={words()} onInput={(e) => setWords(e.currentTarget.value)} placeholder="24 слова по порядку" />
       </Show>
+      <details>
+        <summary>Сервер аккаунта</summary>
+        <input aria-label="Адрес сервера аккаунта" value={endpoint()} onInput={(e) => setEndpoint(e.currentTarget.value)} disabled={busy()} />
+        <p class="muted small">Если вы меняли сервер, укажите адрес из настроек другого устройства.</p>
+      </details>
       <Show when={err()}><p class="error" role="alert">{err()}</p></Show>
-      <button class="primary" disabled={busy() || p.canceling || (recovery() ? words().trim().split(/\s+/).length !== 24 : !validUsername(user()) || !password())}>{busy() ? "Входим…" : recovery() ? "Восстановить доступ" : "Войти"}</button>
+      <button class="primary" disabled={busy() || p.canceling || !endpoint().trim() || (recovery() ? words().trim().split(/\s+/).length !== 24 : !validUsername(user()) || !password())}>{busy() ? "Входим…" : recovery() ? "Восстановить доступ" : "Войти"}</button>
       <button type="button" disabled={busy()} onClick={() => { setRecovery(!recovery()); setWords(""); setPassword(""); setErr(""); }}>{recovery() ? "Войти по паролю" : "Восстановить аккаунт по 24 словам"}</button>
       <button type="button" disabled={busy()} onClick={p.onDevice}><QrCode size={18} /> Войти по QR или ссылке</button>
       <button type="button" class="link" disabled={busy()} onClick={p.onBack}>Назад</button>
@@ -185,7 +194,7 @@ export function QuickStart(p: AccountPreparation & { startByPassword: boolean; o
   const [byPassword, setByPassword] = createSignal(p.startByPassword);
   const [user, setUser] = createSignal("");
   const [password, setPassword] = createSignal("");
-  const [registered, setRegistered] = createSignal(false);
+  const [registered, setRegistered] = createSignal<string>();
   const [err, setErr] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [made, setMade] = createSignal(false);
@@ -208,10 +217,9 @@ export function QuickStart(p: AccountPreparation & { startByPassword: boolean; o
       }
       if (!registered()) {
         await invoke("set_profile", { name: username, avatar: "", color: p.color });
-        await register(space, username);
-        setRegistered(true);
+        setRegistered(await register(space, username));
       }
-      await invoke("dir_enroll_password", { server: server(), username, password: password() });
+      await invoke("dir_enroll_password", { server: registered(), username, password: password() });
       await p.onDone();
     } catch (e) {
       setErr(errText(e));
@@ -223,7 +231,7 @@ export function QuickStart(p: AccountPreparation & { startByPassword: boolean; o
     <Show when={!byPassword()} fallback={<PasswordLogin prepare={p.prepare} discard={p.discard} onDone={p.onDone} onBack={() => setByPassword(false)} onDevice={() => setDevice(true)} onCancel={p.onCancel} canceling={p.canceling} />}>
     <form class="card intro" onSubmit={go}>
       <h1>Регистрация аккаунта</h1>
-      <input placeholder="@имя_пользователя" autocomplete="username" maxLength={33} value={user()} disabled={registered()} onInput={(e) => setUser(e.currentTarget.value)} autofocus />
+      <input placeholder="@имя_пользователя" autocomplete="username" maxLength={33} value={user()} disabled={!!registered()} onInput={(e) => setUser(e.currentTarget.value)} autofocus />
       <input type="password" autocomplete="new-password" placeholder="Пароль аккаунта" value={password()} disabled={made()} onInput={(e) => setPassword(e.currentTarget.value)} />
       <p class="muted small">Пароль от 12 символов. Он подходит и для входа на новом устройстве.</p>
       <Show when={user() && !validUsername(user())}><p class="muted small">5–32 знака: латиница, цифры и _</p></Show>
@@ -335,6 +343,26 @@ export function UsernameSettings(p: { space: string }) {
   const [password, setPassword] = createSignal("");
   const [repeat, setRepeat] = createSignal("");
   const [passwordMsg, setPasswordMsg] = createSignal("");
+  const [needsLink, setNeedsLink] = createSignal(false);
+  const [linkQueued, setLinkQueued] = createSignal(false);
+  const repairLink = async (e: Event) => {
+    e.preventDefault();
+    const username = cur();
+    if (busy() || !username || !password()) return;
+    setBusy(true);
+    setPasswordMsg("");
+    try {
+      const pinned = await invoke<string>("dir_resume_account_link", { server: server(), username, password: password() });
+      rememberUsername(p.space, username, pinned);
+      setPassword("");
+      setNeedsLink(false);
+      setLinkQueued(true);
+    } catch (e) {
+      setPasswordMsg(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const enablePassword = async (e: Event) => {
     e.preventDefault();
     const username = cur();
@@ -342,8 +370,8 @@ export function UsernameSettings(p: { space: string }) {
     setBusy(true);
     setPasswordMsg("");
     try {
-      if (!server().split(/\s+/)[0].includes("#")) await register(p.space, username);
-      await invoke("dir_enroll_password", { server: server(), username, password: password() });
+      const pinned = await register(p.space, username);
+      await invoke("dir_enroll_password", { server: pinned, username, password: password() });
       setPassword("");
       setRepeat("");
       setPasswordMsg("Теперь можно войти по @имени и паролю на новом устройстве");
@@ -353,7 +381,13 @@ export function UsernameSettings(p: { space: string }) {
       setBusy(false);
     }
   };
-  onMount(() => usernameOf("").then((u) => u && setCur(u)));
+  onMount(() => {
+    void usernameOf("").then((u) => u && setCur(u));
+    void invoke<"pending" | "required" | null>("dir_account_link_state").then((state) => {
+      setNeedsLink(state === "required");
+      setLinkQueued(state === "pending");
+    }, () => {});
+  });
   const save = async (e: Event) => {
     e.preventDefault();
     setBusy(true);
@@ -376,7 +410,7 @@ export function UsernameSettings(p: { space: string }) {
       <Show when={msg()}><p class="muted small">{msg()}</p></Show>
       <button class="primary" disabled={busy() || !validUsername(user())}>{cur() ? "Сменить" : "Сохранить"}</button>
       <h3>Сервер имён</h3>
-      <p class="muted small">Адрес главного сервера, который хранит имена пользователей. Переписка через него не идёт.</p>
+      <p class="muted small">Адрес сервера для поиска по имени пользователя и входа по паролю.</p>
       <input value={srv()} onInput={(e) => setSrv(e.currentTarget.value)} />
       <button type="button" disabled={srv().trim() === server()} onClick={() => {
         srv().trim() && srv().trim() !== DEFAULT_SERVER ? localStorage.setItem("server", srv().trim()) : localStorage.removeItem("server");
@@ -384,7 +418,17 @@ export function UsernameSettings(p: { space: string }) {
         setSrv(server());
       }}>Сохранить адрес</button>
     </form>
-    <Show when={cur()}>
+    <Show when={needsLink()}>
+      <form class="profile" onSubmit={repairLink}>
+        <h3>Подключить синхронизацию</h3>
+        <p class="muted small">Введите пароль аккаунта и откройте Mycel на устройстве, где он создан.</p>
+        <input type="password" autocomplete="current-password" placeholder="Пароль аккаунта" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} />
+        <Show when={passwordMsg()}><p class="error" role="alert">{passwordMsg()}</p></Show>
+        <button disabled={busy() || !cur() || !password()}>Подключить</button>
+      </form>
+    </Show>
+    <Show when={linkQueued()}><p class="muted small" role="status">Синхронизация начнётся, когда Mycel на исходном устройстве выйдет в сеть.</p></Show>
+    <Show when={cur() && !needsLink() && !linkQueued()}>
       <form class="profile" onSubmit={enablePassword}>
         <h3>Вход на новом устройстве</h3>
         <p class="muted small">Задайте пароль входа длиной от 12 символов. Включить эту возможность можно на устройстве, где создан аккаунт.</p>

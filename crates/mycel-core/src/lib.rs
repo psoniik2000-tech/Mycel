@@ -480,7 +480,7 @@ pub struct Node {
     /// This phone's FCM token: the mailbox wakes it when something new is posted.
     push_token: Mutex<Option<String>>,
     /// Mailboxes (urls) that have the token since it last changed.
-    push_registered: Mutex<HashSet<String>>,
+    push_registered: Mutex<HashSet<(String, String)>>,
     /// Per chat: (lamport, send time) of the newest own message nobody has confirmed yet.
     unacked: Mutex<HashMap<Chat, (u64, Instant)>>,
     /// Own messages a mailbox accepted: ✓ even while the partner's phone is off. Moved to the
@@ -492,6 +492,7 @@ pub struct Node {
     typing_sent: Mutex<HashMap<Chat, (Instant, bool)>>,
     /// The app is on screen (`set_active`).
     active: std::sync::atomic::AtomicBool,
+    recover_wake: Arc<tokio::sync::Notify>,
 }
 
 /// Own messages a mailbox accepted, and the chat of the latest one (`stored_events`).
@@ -624,6 +625,7 @@ impl Node {
             typing_tx: Default::default(),
             typing_sent: Default::default(),
             active: Default::default(),
+            recover_wake: Default::default(),
         });
         let (tx, rx) = mpsc::channel(256);
         let n = node.clone();
@@ -731,6 +733,22 @@ impl Node {
                 }
                 if due || n.awaiting_receipt() {
                     n.poll_box().await;
+                }
+            }
+        });
+        let weak = Arc::downgrade(&node);
+        let wake = node.recover_wake.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(n) = weak.upgrade() else { break };
+                if n.net.is_closed() {
+                    break;
+                }
+                let _ = n.sync_recovered_account().await;
+                drop(n);
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(RESYNC) => {}
                 }
             }
         });
@@ -937,6 +955,9 @@ impl Node {
                 st.my_account(me)? == me,
                 "only the first device of the account can unlink others"
             );
+            st.store.set_meta(&format!("revoked:{}", hex(&dev)), &[])?;
+            st.store
+                .take_meta(&format!("account-welcome:{}", hex(&dev)))?;
             let mut out = vec![];
             let groups: Vec<_> = st.dms()?.into_iter().map(|(g, _)| g).collect();
             for gid in [st.group()?].into_iter().chain(groups) {
@@ -963,10 +984,16 @@ impl Node {
 
     /// Root side of a device link: adds the new device to the space and every 1:1 group, tells
     /// everyone it is ours, and answers with the Welcomes and the history (§4.4).
-    fn accept_link(&self, from: EndpointId, req: &JoinReq) -> Result<Vec<u8>> {
+    fn accept_link(&self, from: EndpointId, req: &JoinReq, certified: bool) -> Result<Vec<u8>> {
         let dev = *from.as_bytes();
         let (space_w, groups, commits) = {
             let mut st = self.st.lock().unwrap();
+            if certified {
+                ensure!(
+                    st.store.meta(&format!("revoked:{}", hex(&dev)))?.is_none(),
+                    "revoked device"
+                );
+            }
             let space = st.group()?;
             let contacts = st.contacts()?;
             let mut welcomes = vec![];
@@ -1079,6 +1106,10 @@ impl Node {
         }
         // Last resort: one KeyPackage joins every group.
         let resp = self.ask_join(to, secret, true).await?;
+        self.finish_device_link(root, &ticket, resp)
+    }
+
+    fn finish_device_link(&self, root: [u8; 32], ticket: &str, resp: JoinResp) -> Result<()> {
         let (space_w, groups, history, cert): LinkPack = postcard::from_bytes(&resp.welcome)
             .or_else(|_| {
                 postcard::from_bytes(&resp.welcome).map(|(w, g, h): (_, _, _)| (w, g, h, vec![]))
@@ -1086,9 +1117,6 @@ impl Node {
         {
             let mut st = self.st.lock().unwrap();
             let gid = st.mls.join(&space_w)?;
-            st.store.set_meta("group", &gid)?;
-            st.store.set_meta("admin", &root)?;
-            st.store.set_meta("account", &root)?;
             if !cert.is_empty() {
                 st.store.set_meta("devcert", &cert)?;
             }
@@ -1101,6 +1129,12 @@ impl Node {
                 }
             }
             st.save_mls()?;
+            if st.group().is_ok_and(|previous| gid != previous) {
+                st.store.set_meta("account-joined", &[])?;
+            }
+            st.store.set_meta("group", &gid)?;
+            st.store.set_meta("admin", &root)?;
+            st.store.set_meta("account", &root)?;
             for (c, e) in history {
                 if verify_event(&e) {
                     st.store_event(&e, &chat_from(&c))?;
@@ -1108,6 +1142,8 @@ impl Node {
             }
             st.store.upsert_peer(&root, ticket.as_bytes())?;
             self.add_peers(&st, &resp.peers)?;
+            st.store.take_meta("recover-link")?;
+            st.store.take_meta("recover-link-kp")?;
         }
         self.push_registered.lock().unwrap().clear();
         match self.profiles()?.remove(&root) {
@@ -1121,6 +1157,46 @@ impl Node {
             }
         }
         self.sync()
+    }
+
+    /// Password/phrase recovery can sign an enrollment for the new device. It remains queued
+    /// while the original device is offline; joining later preserves the placeholder's history.
+    async fn sync_recovered_account(&self) -> Result<()> {
+        let (relay, proof, root) = {
+            let st = self.st.lock().unwrap();
+            let Some(bytes) = st.store.meta("recover-link")? else {
+                return Ok(());
+            };
+            let (relay, proof): (String, Vec<u8>) = postcard::from_bytes(&bytes)?;
+            (relay, proof, st.my_account(self.device_id())?)
+        };
+        let to = EndpointAddr::new(EndpointId::from_bytes(&root)?).with_relay_url(relay.parse()?);
+        let ticket = EndpointTicket::new(to.clone()).to_string();
+        let req = {
+            let st = self.st.lock().unwrap();
+            let key_package = if let Some(bytes) = st.store.meta("recover-link-kp")? {
+                bytes
+            } else {
+                let bytes = st.mls.key_package(true)?;
+                st.save_mls()?;
+                st.store.set_meta("recover-link-kp", &bytes)?;
+                bytes
+            };
+            JoinReq {
+                secret: [0; 16],
+                key_package,
+                addr: self.my_addr()?,
+            }
+        };
+        let mut bytes = postcard::to_allocvec(&req)?;
+        bytes.extend(proof);
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(8), self.net.join(to, &bytes))
+                .await??;
+        ensure!(!response.is_empty(), "account device enrollment refused");
+        self.finish_device_link(root, &ticket, postcard::from_bytes(&response)?)?;
+        self.poll_box().await;
+        Ok(())
     }
 
     /// Proves an invite secret to `to` with a KeyPackage and our address; returns its answer.
@@ -2433,11 +2509,11 @@ impl Node {
     }
 
     /// Syncs with peers and pulls the mailbox now (the app came to the foreground or got a push).
-    pub async fn sync_now(&self) {
+    pub async fn sync_now(&self) -> bool {
         // After sleep or Android background the network may differ: iroh re-checks paths first.
         self.net.network_change().await;
         let _ = self.sync();
-        self.poll_box().await;
+        self.poll_box().await
     }
 
     /// Puts a new envelope into the mailbox in the background; peers online get it directly anyway.
@@ -2544,10 +2620,12 @@ impl Node {
     }
 
     /// Pulls the envelopes posted to the mailbox since the last pull into the inbox loop.
-    async fn poll_box(&self) {
+    async fn poll_box(&self) -> bool {
         if let Err(e) = self.try_poll_box(&self.box_tx).await {
             eprintln!("mycel: mailbox poll failed: {e}");
+            return false;
         }
+        true
     }
 
     /// Pulls the topic of the space and of every contact (each has its own space id, §4.2).
@@ -2597,37 +2675,64 @@ impl Node {
         // (space id, meta key of its last seen seq).
         let topics: Vec<(Vec<u8>, String)> = {
             let st = self.st.lock().unwrap();
-            let mut t = vec![(st.group()?[..16].to_vec(), format!("box_seq{at}"))];
+            let group = st.group()?;
+            let key = if st.store.meta("account-joined")?.is_some() {
+                format!("box_seq:linked:{}{at}", hex(&group[..16]))
+            } else {
+                format!("box_seq{at}")
+            };
+            let mut t = vec![(group[..16].to_vec(), key)];
             for g in st.contacts()? {
                 t.push((g[..16].to_vec(), format!("box_seq:{}{at}", hex(&g[..16]))));
             }
             t
         };
-        let token = self.push_token.lock().unwrap().clone();
-        if let Some(t) = token
-            && !self.push_registered.lock().unwrap().contains(&b.url)
-        {
-            for space in topics
-                .iter()
-                .map(|(space, _)| space.as_slice())
-                .chain(offline.iter().map(|inbox| inbox.as_slice()))
-            {
-                let path = format!("/push/{}", Mailbox::topic(space));
-                let mut req = b
-                    .http
-                    .post(format!("{}{path}", b.url))
-                    .header("x-device", Mailbox::device_tag(space, &self.device_id()));
-                for (k, v) in serverbox::sign(self.net.secret_key(), "POST", &path, t.as_bytes()) {
-                    req = req.header(k, v);
-                }
-                req.body(t.clone()).send().await?.error_for_status()?;
+        let mut pulled = Ok(());
+        for (space, key) in &topics {
+            if let Err(error) = self.pull_box_topic(b, space, key, tx, false).await {
+                pulled = Err(error);
             }
-            self.push_registered.lock().unwrap().insert(b.url.clone());
         }
-        for (space, key) in topics {
-            self.pull_box_topic(b, &space, &key, tx, false).await?;
+        let token = self.push_token.lock().unwrap().clone();
+        let Some(token) = token else {
+            return pulled;
+        };
+        // Register each topic once. A rate limit must not abort message delivery or make
+        // every retry start with topics the server already accepted.
+        for space in topics
+            .iter()
+            .map(|(space, _)| space.as_slice())
+            .chain(offline.iter().map(|inbox| inbox.as_slice()))
+        {
+            let topic = Mailbox::topic(space);
+            let registration = (b.url.clone(), topic);
+            if self.push_registered.lock().unwrap().contains(&registration) {
+                continue;
+            }
+            let path = format!("/push/{}", registration.1);
+            let mut req = b
+                .http
+                .post(format!("{}{path}", b.url))
+                .header("x-device", Mailbox::device_tag(space, &self.device_id()));
+            for (k, v) in serverbox::sign(self.net.secret_key(), "POST", &path, token.as_bytes()) {
+                req = req.header(k, v);
+            }
+            if let Err(error) = req
+                .body(token.clone())
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+            {
+                eprintln!("mycel: push registration failed: {error}");
+                break;
+            }
+            let current = self.push_token.lock().unwrap();
+            if current.as_ref() != Some(&token) {
+                break;
+            }
+            self.push_registered.lock().unwrap().insert(registration);
         }
-        Ok(())
+        pulled
     }
 
     async fn pull_box_topic(
@@ -2847,15 +2952,41 @@ impl Node {
 
     /// Admin side of §4.3: burns the secret, adds the KeyPackage, sends the commit to old members.
     fn accept_join(&self, from: EndpointId, req: &[u8]) -> Result<Vec<u8>> {
-        let req: JoinReq = postcard::from_bytes(req)?;
+        let (req, proof): (JoinReq, _) = postcard::take_from_bytes(req)?;
         let ticket: EndpointTicket = req.addr.ticket.parse()?;
         ensure!(
             ticket.endpoint_addr().id == from && verify_addr(&req.addr, from.as_bytes()),
             "address is not the sender's"
         );
+        if !proof.is_empty() {
+            let dev = *from.as_bytes();
+            let me = self.device_id();
+            ensure!(
+                mycel_crypto::verify_bytes(&me, &dir::account_link_msg(&dev), proof),
+                "invalid account enrollment proof"
+            );
+            let key = format!("account-welcome:{}", hex(&dev));
+            {
+                let st = self.st.lock().unwrap();
+                ensure!(
+                    st.my_account(me)? == me && st.admin()? == me,
+                    "not the account root"
+                );
+                ensure!(
+                    st.store.meta(&format!("revoked:{}", hex(&dev)))?.is_none(),
+                    "revoked device"
+                );
+                if let Some(welcome) = st.store.meta(&key)? {
+                    return Ok(welcome);
+                }
+            }
+            let welcome = self.accept_link(from, &req, true)?;
+            self.st.lock().unwrap().store.set_meta(&key, &welcome)?;
+            return Ok(welcome);
+        }
         let link = format!("link:{}", hex(&req.secret));
         if self.st.lock().unwrap().store.take_meta(&link)? {
-            return self.accept_link(from, &req);
+            return self.accept_link(from, &req, false);
         }
         let sib = self.sibling_kps()?;
         // The directory's reusable contact link (§4.6) is not burned.

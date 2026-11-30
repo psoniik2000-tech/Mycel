@@ -22,6 +22,8 @@ pub(super) fn dir_err(e: anyhow::Error) -> String {
         "Проверьте все 24 слова и их порядок".into()
     } else if t.contains("account password is already set") {
         "Вход по паролю уже включён".into()
+    } else if t.contains("password belongs to a different account") {
+        "Укажите имя и пароль текущего аккаунта".into()
     } else if t.contains("contact mailbox unavailable") {
         "Сервер не принял приглашение. Попробуйте добавить контакт ещё раз".into()
     } else if t.contains("offline contact key unavailable") {
@@ -77,6 +79,24 @@ pub async fn dir_password_login(
 ) -> R<String> {
     st.node()?
         .dir_password_login(&server, &username, &password)
+        .await
+        .map_err(dir_err)
+}
+
+#[tauri::command]
+pub fn dir_account_link_state(st: State<'_, App>) -> R<Option<&'static str>> {
+    st.node()?.account_link_state().map_err(dir_err)
+}
+
+#[tauri::command]
+pub async fn dir_resume_account_link(
+    st: State<'_, App>,
+    server: String,
+    username: String,
+    password: String,
+) -> R<String> {
+    st.node()?
+        .resume_account_link(&server, &username, &password)
         .await
         .map_err(dir_err)
 }

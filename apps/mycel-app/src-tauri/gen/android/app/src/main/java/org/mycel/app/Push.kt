@@ -1,18 +1,24 @@
 package org.mycel.app
 
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
-import androidx.core.app.Person
 import androidx.core.app.RemoteInput
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.work.ForegroundInfo
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
@@ -52,106 +58,246 @@ object Push {
     runCatching { FirebaseMessaging.getInstance().token.addOnSuccessListener { save(c, it) } }
   }
 
-  fun save(c: Context, token: String) = File(c.dataDir, "push_token").writeText(token)
-
-  // Also the per-message ones from `pullNode`; the foreground service's notice stays.
-  fun clear(c: Context) = c.getSystemService(NotificationManager::class.java).cancelAll()
+  @Synchronized fun save(c: Context, token: String) {
+    val file = File(c.dataDir, "push_token")
+    if (runCatching { file.readText() }.getOrNull() == token) return
+    val pending = File(c.dataDir, "push_token.tmp")
+    pending.writeText(token)
+    if (!pending.renameTo(file)) return
+    runCatching { tokenChanged(token) }
+  }
 
   private const val NOTE_ID = 2
+  private const val SUMMARY_ID = 3
+  private const val MESSAGE_ID = 4
+  private const val GROUP = "mycel-messages"
+  private const val MESSAGE_TAG = "message/"
+  private val syncLock = Any()
 
-  /** lib.rs: an open space pulls now and notifies with the text; false = no node in this process. */
-  @JvmStatic external fun wake(): Boolean
+  @Volatile var visible = false
 
-  // A process the push started has no Rust library loaded (and no node): UnsatisfiedLinkError → false.
-  fun wakeNode() = runCatching { wake() }.getOrDefault(false)
+  private fun foreground(c: Context) =
+    visible && c.getSystemService(PowerManager::class.java).isInteractive &&
+      !c.getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
-  /** lib.rs: opens the last space with its remembered password, pulls, confirms delivery, closes.
-   *  Space, chat, title, body of each new message; null = no remembered password (or it failed). */
-  @JvmStatic external fun pull(root: String, cache: String): Array<String>?
+  @JvmStatic private external fun tokenChanged(token: String)
 
-  // false → show the content-free notice.
-  fun pullNode(c: Context): Boolean = runCatching {
-    System.loadLibrary("mycel_app_lib")
-    val m = pull(c.dataDir.path, c.cacheDir.path) ?: return false
-    for (i in m.indices step 4) show(c, m[i], m[i + 1], m[i + 2], m[i + 3])
-    true
-  }.getOrDefault(false)
+  /** An open space syncs now. 0 = no live node, 1 = success, 2 = timed out. */
+  @JvmStatic private external fun wake(): Int
+  @JvmStatic private external fun pull(root: String, cache: String): Array<String>?
+  @JvmStatic external fun act(root: String, cache: String, space: String, chat: String, message: String, text: String?): Boolean
 
-  /** lib.rs: Reply (`text`) or Read (null) in a chat, through the node in this process or a space opened
-   *  without UI; false = failed. */
-  @JvmStatic external fun act(root: String, cache: String, space: String, chat: String, text: String?): Boolean
+  fun enqueue(c: Context, expedited: Boolean) {
+    val request = OneTimeWorkRequestBuilder<PullWorker>()
+    if (expedited) request.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+    WorkManager.getInstance(c).enqueue(request.build())
+  }
 
-  private fun channel(c: Context): NotificationManager {
+  fun sync(c: Context): Boolean = synchronized(syncLock) {
+    runCatching {
+      System.loadLibrary("mycel_app_lib")
+      when (wake()) {
+        1 -> return true
+        2 -> return false
+      }
+      val messages = pull(c.dataDir.path, c.cacheDir.path) ?: return false
+      for (i in messages.indices step 5) {
+        show(c, messages[i], messages[i + 1], messages[i + 2], messages[i + 3], messages[i + 4])
+      }
+      true
+    }.getOrDefault(false)
+  }
+
+  private fun channels(c: Context): NotificationManager {
     val nm = c.getSystemService(NotificationManager::class.java)
     if (Build.VERSION.SDK_INT >= 26) {
-      nm.createNotificationChannel(NotificationChannel("msg", "Сообщения", NotificationManager.IMPORTANCE_HIGH))
+      nm.createNotificationChannels(listOf(
+        NotificationChannel("msg", "Сообщения", NotificationManager.IMPORTANCE_HIGH),
+        NotificationChannel("msg-summary", "Сводка сообщений", NotificationManager.IMPORTANCE_LOW).apply {
+          setShowBadge(false)
+        },
+        NotificationChannel("msg-wake", "Входящие события", NotificationManager.IMPORTANCE_HIGH).apply {
+          setShowBadge(false)
+        },
+        NotificationChannel("msg-sync", "Получение сообщений", NotificationManager.IMPORTANCE_MIN).apply {
+          setShowBadge(false)
+        }
+      ))
     }
     return nm
   }
 
-  private fun open(c: Context) = PendingIntent.getActivity(
-    c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+  private fun route(space: String, chat: String, message: String): Uri =
+    Uri.Builder().scheme("mycel").authority("notification")
+      .appendQueryParameter("space", space).appendQueryParameter("chat", chat)
+      .appendQueryParameter("message", message).build()
+
+  private fun open(c: Context, uri: Uri? = null): PendingIntent {
+    val intent = Intent(c, MainActivity::class.java)
+    if (uri != null) intent.setAction(Intent.ACTION_VIEW).setData(uri)
+    return PendingIntent.getActivity(c, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+  }
+
+  fun clearFallback(c: Context) {
+    val nm = c.getSystemService(NotificationManager::class.java)
+    nm.cancel(NOTE_ID)
+    nm.cancel("call", NOTE_ID)
+    // 0.2.13 used untagged chat notifications that cannot be matched to a read chat.
+    nm.activeNotifications.filter { it.tag == null && it.id in 1000..0x100003E7 }
+      .forEach { nm.cancel(it.id) }
+  }
+
+  fun foregroundInfo(c: Context): ForegroundInfo {
+    channels(c)
+    val notification = NotificationCompat.Builder(c, "msg-sync")
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle("Получение сообщений")
+      .setOngoing(true)
+      .build()
+    return ForegroundInfo(5, notification)
+  }
 
   fun notifyNew(c: Context) {
-    channel(c).notify(NOTE_ID, NotificationCompat.Builder(c, "msg")
+    if (foreground(c)) return
+    channels(c).notify(NOTE_ID, NotificationCompat.Builder(c, "msg-wake")
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("Mycel")
       .setContentText("Новое сообщение")
+      .setDefaults(NotificationCompat.DEFAULT_ALL)
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setAutoCancel(true)
+      .setOnlyAlertOnce(true)
       .setContentIntent(open(c))
       .build())
   }
 
-  /** One notification per chat (its messages pile up) with Reply and Read; also from lib.rs `notify`. */
-  @JvmStatic fun show(c: Context, space: String, chat: String, title: String, text: String) {
-    val nm = channel(c)
-    val id = ("$space/$chat".hashCode() and 0xFFFFFFF) + 1000  // clear of NOTE_ID and the service's 1
-    val style = nm.activeNotifications.find { it.id == id }
-      ?.let { NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it.notification) }
-      ?: NotificationCompat.MessagingStyle(Person.Builder().setName("Вы").build())
-    style.addMessage(text, System.currentTimeMillis(), Person.Builder().setName(title).build())
-    // The action makes the two intents distinct; the reply one must be mutable to carry the typed text.
-    fun intent(action: String, flag: Int) = PendingIntent.getBroadcast(c, id,
-      Intent(c, ActionReceiver::class.java).setAction(action)
-        .putExtra("space", space).putExtra("chat", chat).putExtra("id", id),
+  private fun summary(c: Context, nm: NotificationManager, titles: List<CharSequence>) {
+    if (titles.isEmpty()) {
+      nm.cancel(SUMMARY_ID)
+      return
+    }
+    val style = NotificationCompat.InboxStyle()
+    titles.takeLast(5).forEach { style.addLine(it) }
+    nm.notify(SUMMARY_ID, NotificationCompat.Builder(c, "msg-summary")
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle("Mycel")
+      .setContentText("Новые сообщения: ${titles.size}")
+      .setStyle(style)
+      .setGroup(GROUP)
+      .setGroupSummary(true)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setOnlyAlertOnce(true)
+      .setContentIntent(open(c))
+      .build())
+  }
+
+  // Count only children present in the shade, never the foreground-service notice or a wake hint.
+  private fun titles(nm: NotificationManager, keep: (String) -> Boolean): List<CharSequence> =
+    nm.activeNotifications.filter { it.id == MESSAGE_ID && it.tag?.startsWith(MESSAGE_TAG) == true && keep(it.tag) }
+      .mapNotNull { it.notification.extras?.getCharSequence(android.app.Notification.EXTRA_TITLE) }
+
+  private fun tag(space: String, chat: String, message: String) = "$MESSAGE_TAG$space/$chat/$message"
+
+  @JvmStatic @Synchronized fun clearChat(c: Context, space: String, chat: String) {
+    val nm = c.getSystemService(NotificationManager::class.java)
+    val prefix = tag(space, chat, "")
+    nm.activeNotifications.filter { it.id == MESSAGE_ID && it.tag?.startsWith(prefix) == true }
+      .forEach { nm.cancel(it.tag, MESSAGE_ID) }
+    summary(c, nm, titles(nm) { !it.startsWith(prefix) })
+  }
+
+  @Synchronized fun remove(c: Context, space: String, chat: String, message: String) {
+    val nm = c.getSystemService(NotificationManager::class.java)
+    val key = tag(space, chat, message)
+    nm.cancel(key, MESSAGE_ID)
+    summary(c, nm, titles(nm) { it != key })
+  }
+
+  /** One native child per message lets Android expose a separate direct reply for each. */
+  @JvmStatic @Synchronized fun show(c: Context, space: String, chat: String, message: String, title: String, text: String) {
+    if (foreground(c)) return
+    val nm = channels(c)
+    nm.cancel(NOTE_ID)
+    val uri = route(space, chat, message)
+    val b = NotificationCompat.Builder(c, if (message.isEmpty()) "msg-wake" else "msg")
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle(title)
+      .setContentText(text)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setAutoCancel(message.isEmpty())
+      .setDefaults(NotificationCompat.DEFAULT_ALL)
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setContentIntent(open(c, uri))
+    if (message.isEmpty()) {
+      nm.notify("call", NOTE_ID, b.setCategory(NotificationCompat.CATEGORY_CALL).build())
+      return
+    }
+
+    val key = tag(space, chat, message)
+    fun action(action: String, flag: Int) = PendingIntent.getBroadcast(c, 0,
+      Intent(c, ActionReceiver::class.java).setData(uri).setAction(action)
+        .putExtra("space", space).putExtra("chat", chat).putExtra("message", message),
       PendingIntent.FLAG_UPDATE_CURRENT or flag)
-    val reply = NotificationCompat.Action.Builder(0, "Ответить", intent("reply", PendingIntent.FLAG_MUTABLE))
-      .addRemoteInput(RemoteInput.Builder("text").setLabel("Сообщение").build())
+    val reply = NotificationCompat.Action.Builder(0, "Ответить", action("reply", PendingIntent.FLAG_MUTABLE))
+      .addRemoteInput(RemoteInput.Builder("text").setLabel("Ответ на сообщение").build())
       .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
       .setShowsUserInterface(false)
       .build()
-    val read = NotificationCompat.Action.Builder(0, "Прочитано", intent("read", PendingIntent.FLAG_IMMUTABLE))
+    val read = NotificationCompat.Action.Builder(0, "Прочитать чат", action("read", PendingIntent.FLAG_IMMUTABLE))
       .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
       .setShowsUserInterface(false)
       .build()
-    nm.notify(id, NotificationCompat.Builder(c, "msg")
-      .setSmallIcon(R.mipmap.ic_launcher)
-      .setStyle(style)
-      .setAutoCancel(true)
-      .setContentIntent(open(c))
-      .addAction(reply)
-      .addAction(read)
+    summary(c, nm, titles(nm) { it != key } + title)
+    nm.notify(key, MESSAGE_ID, b.setGroup(GROUP)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+      .setOnlyAlertOnce(true)
+      .setDeleteIntent(action("dismiss", PendingIntent.FLAG_IMMUTABLE))
+      .addAction(reply).addAction(read)
       .build())
   }
 }
 
-/** Reply / Read on a message notification (`Push.show`): done without opening the app. */
+class PullWorker(c: Context, p: WorkerParameters) : Worker(c, p) {
+  override fun getForegroundInfo(): ForegroundInfo = Push.foregroundInfo(applicationContext)
+
+  override fun doWork(): Result {
+    if (Push.sync(applicationContext)) return Result.success()
+    Push.notifyNew(applicationContext)
+    return if (runAttemptCount == 0) Result.retry() else Result.success()
+  }
+}
+
+/** Reply / Read on a message notification: done without opening the app. */
 class ActionReceiver : BroadcastReceiver() {
   override fun onReceive(c: Context, i: Intent) {
     val space = i.getStringExtra("space") ?: return
     val chat = i.getStringExtra("chat") ?: return
-    val text = if (i.action == "reply") {
-      RemoteInput.getResultsFromIntent(i)?.getCharSequence("text")?.toString()?.takeIf { it.isNotBlank() } ?: return
-    } else null
+    val message = i.getStringExtra("message") ?: return
+    if (i.action == "dismiss") {
+      Push.remove(c, space, chat, message)
+      return
+    }
+    val text = when (i.action) {
+      "reply" -> RemoteInput.getResultsFromIntent(i)?.getCharSequence("text")?.toString()
+        ?.trim()?.takeIf { it.isNotEmpty() } ?: return
+      "read" -> null
+      else -> return
+    }
     val done = goAsync()
     thread {
-      val ok = runCatching {
-        System.loadLibrary("mycel_app_lib")
-        Push.act(c.dataDir.path, c.cacheDir.path, space, chat, text)
-      }.getOrDefault(false)
-      c.getSystemService(NotificationManager::class.java).cancel(i.getIntExtra("id", 0))
-      if (!ok && text != null) Push.show(c, space, chat, "Mycel", "Не отправлено: $text")
-      done.finish()
+      try {
+        val ok = runCatching {
+          System.loadLibrary("mycel_app_lib")
+          Push.act(c.dataDir.path, c.cacheDir.path, space, chat, message, text)
+        }.getOrDefault(false)
+        if (ok && text == null) Push.clearChat(c, space, chat)
+        if (ok && text != null) Push.remove(c, space, chat, message)
+        if (!ok && text != null) Push.show(c, space, chat, message, "Mycel", "Не удалось отправить ответ")
+      } finally {
+        done.finish()
+      }
     }
   }
 }
@@ -160,8 +306,8 @@ class PushService : FirebaseMessagingService() {
   override fun onNewToken(token: String) = Push.save(this, token)
 
   override fun onMessageReceived(m: RemoteMessage) {
-    // App on screen: it pulls by itself and shows the message.
-    if (ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-    if (!Push.wakeNode() && !Push.pullNode(this)) Push.notifyNew(this)
+    Push.enqueue(this, m.priority == RemoteMessage.PRIORITY_HIGH)
   }
+
+  override fun onDeletedMessages() = Push.enqueue(this, false)
 }

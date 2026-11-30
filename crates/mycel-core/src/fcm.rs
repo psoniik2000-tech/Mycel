@@ -119,6 +119,23 @@ impl Fcm {
             .body(msg.to_string())
             .send()
             .await?;
-        Ok(!matches!(r.status().as_u16(), 400 | 404))
+        if r.status().is_success() {
+            return Ok(true);
+        }
+        let status = r.status();
+        let body: serde_json::Value = r.json().await?;
+        let invalid_token = body["error"]["details"].as_array().is_some_and(|details| {
+            details.iter().any(|detail| {
+                detail["@type"] == "type.googleapis.com/google.firebase.fcm.v1.FcmError"
+                    && matches!(
+                        detail["errorCode"].as_str(),
+                        Some("UNREGISTERED" | "INVALID_ARGUMENT")
+                    )
+            })
+        });
+        if invalid_token {
+            return Ok(false);
+        }
+        bail!("Firebase rejected push: {status}")
     }
 }

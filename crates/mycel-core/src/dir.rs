@@ -54,6 +54,11 @@ pub(crate) fn device_cert_msg(dev: &[u8; 32]) -> Vec<u8> {
     postcard::to_allocvec(&(b"mycel-device", dev)).expect("cert serializes")
 }
 
+/// Separate from the public directory certificate, which never grants MLS access.
+pub(crate) fn account_link_msg(dev: &[u8; 32]) -> Vec<u8> {
+    postcard::to_allocvec(&(b"mycel-account-link", dev)).expect("proof serializes")
+}
+
 impl DirRecord {
     fn msg(&self) -> Vec<u8> {
         postcard::to_allocvec(&(

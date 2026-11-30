@@ -263,36 +263,104 @@ impl Node {
             !self.st.lock().unwrap().in_space()?,
             "this device is already set up"
         );
-        let name = username(name).context(BAD_LOGIN)?;
-        let first = server
-            .split_whitespace()
-            .next()
-            .context("no main server set")?;
-        let (pin, DirResp::Found(Some(record))) = self
-            .dir_call_one(first, &DirReq::Lookup(name.clone()))
-            .await?
-        else {
-            bail!(BAD_LOGIN);
-        };
-        record.check()?;
-        let key = self.dir_recover_account_key(&pin, &name, password).await?;
-        self.provision_account(&record, &key)?;
+        let (pin, record, key) = self.authenticate_account(server, name, password).await?;
+        self.provision_account(&record, &key, &pin)?;
         Ok(pin)
     }
 
-    fn provision_account(&self, record: &super::DirRecord, key: &SecretKey) -> Result<()> {
+    /// Old password logins made a separate space. They need reauthentication to ask the
+    /// original device for its existing groups, without recreating local storage.
+    pub fn account_link_state(&self) -> Result<Option<&'static str>> {
+        let me = self.device_id();
+        let st = self.st.lock().unwrap();
+        if !st.in_space()? || st.my_account(me)? == me || st.admin()? != me {
+            return Ok(None);
+        }
+        Ok(Some(if st.store.meta("recover-link")?.is_some() {
+            "pending"
+        } else {
+            "required"
+        }))
+    }
+
+    pub async fn resume_account_link(
+        &self,
+        server: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<String> {
+        ensure!(
+            self.account_link_state()? == Some("required"),
+            "this device is already linked"
+        );
+        let (pin, record, key) = self.authenticate_account(server, name, password).await?;
+        ensure!(
+            self.account() == record.owner(),
+            "password belongs to a different account"
+        );
+        self.queue_account_link(&key, &pin)?;
+        Ok(pin)
+    }
+
+    async fn authenticate_account(
+        &self,
+        server: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<(String, super::DirRecord, SecretKey)> {
+        let name = username(name).context(BAD_LOGIN)?;
+        ensure!(
+            !password.is_empty() && password.chars().count() <= 1024,
+            BAD_LOGIN
+        );
+        let req = DirReq::Lookup(name.clone());
+        let mut last = anyhow::anyhow!("no main server set");
+        let mut bad_login = false;
+        for endpoint in server.split_whitespace() {
+            let (pin, record) = match self.dir_call_one(endpoint, &req).await {
+                Ok((pin, DirResp::Found(Some(record)))) => (pin, record),
+                Ok(_) => {
+                    bad_login = true;
+                    continue;
+                }
+                Err(err) => {
+                    last = err;
+                    continue;
+                }
+            };
+            record.check()?;
+            // Directory mirrors may know the username without having its password vault.
+            match self.dir_recover_account_key(&pin, &name, password).await {
+                Ok(key) => {
+                    ensure!(
+                        key.public().as_bytes() == &record.owner(),
+                        "account changed during login"
+                    );
+                    return Ok((pin, record, key));
+                }
+                Err(err) if err.to_string() == BAD_LOGIN => bad_login = true,
+                Err(err) => last = err,
+            }
+        }
+        if bad_login {
+            bail!(BAD_LOGIN);
+        }
+        Err(last)
+    }
+
+    fn provision_account(
+        &self,
+        record: &super::DirRecord,
+        key: &SecretKey,
+        pin: &str,
+    ) -> Result<()> {
         let owner = record.owner();
         ensure!(
             key.public().as_bytes() == &owner,
             "account changed during login"
         );
-        let cert = mycel_crypto::sign_bytes(key, &super::device_cert_msg(&self.device_id()));
         self.create_space()?;
-        {
-            let st = self.st.lock().unwrap();
-            st.store.set_meta("account", &owner)?;
-            st.store.set_meta("devcert", &cert)?;
-        }
+        self.st.lock().unwrap().store.set_meta("account", &owner)?;
         let display = record.name.trim_end_matches(super::UNLISTED).trim();
         self.set_profile(
             if display.is_empty() {
@@ -303,6 +371,26 @@ impl Node {
             "",
             0,
         )?;
+        self.queue_account_link(key, pin)
+    }
+
+    fn queue_account_link(&self, key: &SecretKey, pin: &str) -> Result<()> {
+        let me = self.device_id();
+        let cert = mycel_crypto::sign_bytes(key, &super::device_cert_msg(&me));
+        let proof = mycel_crypto::sign_bytes(key, &super::account_link_msg(&me));
+        let relay = pin.split('#').next().unwrap_or_default().to_string();
+        let st = self.st.lock().unwrap();
+        ensure!(
+            st.my_account(me)? == *key.public().as_bytes()
+                && st.admin()? == me
+                && st.store.meta("recover-link")?.is_none(),
+            "this device is already linked"
+        );
+        st.store.set_meta("devcert", &cert)?;
+        self.learn_relays(&st, std::slice::from_ref(&relay))?;
+        st.store
+            .set_meta("recover-link", &postcard::to_allocvec(&(relay, proof))?)?;
+        self.recover_wake.notify_one();
         Ok(())
     }
 
@@ -353,7 +441,7 @@ impl Node {
             bail!("account username is no longer registered");
         };
         record.check()?;
-        self.provision_account(&record, &authority)?;
+        self.provision_account(&record, &authority, &pin)?;
         Ok((record.username, pin))
     }
 
@@ -482,8 +570,20 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}");
         let anchor = crate::spawn_anchor(&url, server_data.path()).await.unwrap();
         let server = format!("{url}#{}", anchor.dir_id().unwrap());
+        let mirror_data = tempfile::tempdir().unwrap();
+        let mirror_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mirror_url = format!("http://127.0.0.1:{mirror_port}");
+        let mirror = crate::spawn_anchor(&mirror_url, mirror_data.path())
+            .await
+            .unwrap();
+        let mirror_server = format!("{mirror_url}#{}", mirror.dir_id().unwrap());
+        let cluster = format!("{mirror_server} {server}");
         let opts = Opts {
-            extra_relays: vec![url],
+            extra_relays: vec![url, mirror_url],
             n0: false,
             ..Opts::default()
         };
@@ -500,8 +600,13 @@ mod tests {
             .dir_enroll_password(&server, "offline_account", "correct test password")
             .await
             .unwrap();
+        original
+            .dir_register(&mirror_server, "offline_account")
+            .await
+            .unwrap();
         let words = crate::backup::new_phrase().unwrap();
         original.dir_enroll_phrase(&server, &words).await.unwrap();
+        let before_login = original.send_text(&None, "before login", None).unwrap();
         original.close().await;
         drop(original);
 
@@ -519,9 +624,12 @@ mod tests {
             .await;
         assert_eq!(wrong.err().unwrap().to_string(), BAD_LOGIN);
         assert!(!new.st.lock().unwrap().in_space().unwrap());
-        new.dir_password_login(&server, "offline_account", "correct test password")
-            .await
-            .unwrap();
+        assert_eq!(
+            new.dir_password_login(&cluster, "offline_account", "correct test password")
+                .await
+                .unwrap(),
+            server
+        );
         assert_eq!(new.account(), account);
         assert_ne!(new.device_id(), account);
         new.dir_register(&server, "offline_account").await.unwrap();
@@ -532,7 +640,6 @@ mod tests {
             .unwrap();
         assert_eq!((record.owner(), record.key), (account, new.device_id()));
         record.check().unwrap();
-        new.close().await;
         let (recovered, _rx) = Node::open(recovery_data.path(), "recovery local", &opts)
             .await
             .unwrap();
@@ -547,5 +654,76 @@ mod tests {
         assert_eq!(recovered.account(), account);
         assert_ne!(recovered.device_id(), account);
         recovered.close().await;
+
+        let local = new
+            .send_text(&None, "while the account root was offline", None)
+            .unwrap();
+        // An account signed into on an earlier release has no pending enrollment proof.
+        new.st
+            .lock()
+            .unwrap()
+            .store
+            .take_meta("recover-link")
+            .unwrap();
+        assert_eq!(new.account_link_state().unwrap(), Some("required"));
+        assert!(
+            new.resume_account_link(&cluster, "offline_account", "some other password")
+                .await
+                .is_err()
+        );
+        new.resume_account_link(&cluster, "offline_account", "correct test password")
+            .await
+            .unwrap();
+        let (original, _rx) = Node::open(original_data.path(), "local", &opts)
+            .await
+            .unwrap();
+        original.relay_connected().await;
+        new.relay_connected().await;
+        new.recover_wake.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while new
+                .st
+                .lock()
+                .unwrap()
+                .store
+                .meta("recover-link")
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(original.devices().contains(&new.device_id()));
+        assert_eq!(new.account_link_state().unwrap(), None);
+        let history = new.history(&None).unwrap();
+        assert!(history.iter().any(|e| e.id == before_login.id));
+        assert!(history.iter().any(|e| e.id == local.id));
+
+        let to_new = original.send_text(&None, "from original", None).unwrap();
+        let to_root = new.send_text(&None, "from recovered", None).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if new
+                    .history(&None)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.id == to_new.id)
+                    && original
+                        .history(&None)
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.id == to_root.id)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        new.close().await;
+        original.close().await;
     }
 }

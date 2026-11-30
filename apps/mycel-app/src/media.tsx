@@ -1,5 +1,5 @@
 // Media bubbles (§8.2): photo, video, voice, video note, file; downloads with progress (§8.3).
-import { createSignal, For, Match, onMount, Show, Switch } from "solid-js";
+import { createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -160,6 +160,20 @@ export function MediaView(p: { id: string; m: Media; onView: () => void; tile?: 
   );
 }
 
+let activeVoice: HTMLAudioElement | undefined;
+
+function selectVoice(audio: HTMLAudioElement) {
+  if (activeVoice === audio) return;
+  const previous = activeVoice;
+  activeVoice = audio;
+  previous?.pause();
+}
+
+function playVoice(audio: HTMLAudioElement) {
+  selectVoice(audio);
+  void audio.play().catch(() => { if (activeVoice === audio) activeVoice = undefined; });
+}
+
 function Voice(p: { src: string; wave: number[]; ms: number; ready: boolean; busy: boolean; pct: number; fetch: () => void }) {
   let audio!: HTMLAudioElement;
   const [playing, setPlaying] = createSignal(false);
@@ -169,7 +183,11 @@ function Voice(p: { src: string; wave: number[]; ms: number; ready: boolean; bus
   // The recorded length; a WebM without it in its header reports Infinity (or junk while loading).
   const len = () => p.ms || dur();
   const bars = () => (p.wave.length ? p.wave : Array(64).fill(40));
-  const toggle = () => (audio.paused ? audio.play() : audio.pause());
+  const toggle = () => (audio.paused ? playVoice(audio) : audio.pause());
+  onCleanup(() => {
+    audio.pause();
+    if (activeVoice === audio) activeVoice = undefined;
+  });
   const seek = (e: MouseEvent) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     if (len()) { audio.currentTime = (((e.clientX - r.left) / r.width) * len()) / 1000; setPos(audio.currentTime * 1000); }
@@ -188,14 +206,21 @@ function Voice(p: { src: string; wave: number[]; ms: number; ready: boolean; bus
       <button class="link rate" onClick={() => { const r = rate() === 1 ? 1.5 : rate() === 1.5 ? 2 : 1; setRate(r); audio.playbackRate = r; }}>{rate()}×</button>
       {/* Keeps the position on pause: playback continues from where it stopped. */}
       <audio ref={audio} src={p.src} preload="auto"
-        onPlay={() => { audio.playbackRate = rate(); setPlaying(true); }}
+        onPlay={() => {
+          if (audio.paused) return;
+          selectVoice(audio);
+          audio.playbackRate = rate();
+          setPlaying(true);
+        }}
         onPause={() => setPlaying(false)}
         onEnded={() => {
           setPlaying(false);
           setPos(0);
-          // As in Telegram: the next voice message in the chat plays on.
-          const all = [...document.querySelectorAll<HTMLAudioElement>(".voice audio")];
-          all[all.indexOf(audio) + 1]?.play().catch(() => {});
+          if (activeVoice !== audio) return;
+          activeVoice = undefined;
+          const all = Array.from(audio.closest(".msgs")?.querySelectorAll<HTMLAudioElement>(".voice audio") ?? []);
+          const next = all[all.indexOf(audio) + 1];
+          if (next?.getAttribute("src")) playVoice(next);
         }}
         onDurationChange={() => isFinite(audio.duration) && setDur(audio.duration * 1000)}
         onTimeUpdate={() => !audio.paused && setPos(audio.currentTime * 1000)} />

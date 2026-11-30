@@ -359,8 +359,9 @@ impl ServerBox {
     }
 
     fn save_push(&self) -> Result<()> {
+        let push = self.push.lock().unwrap();
         let tmp = self.data.join("push.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&*self.push.lock().unwrap())?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&*push)?)?;
         std::fs::rename(&tmp, self.data.join("push.json"))?;
         Ok(())
     }

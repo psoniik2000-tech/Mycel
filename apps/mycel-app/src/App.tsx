@@ -24,6 +24,7 @@ import { Signal, VoiceSettings } from "./voice";
 import { groupTitle, mode, ModeChoice, ModeSettings, setMode, simple, SIMPLE_NAME } from "./simple";
 import { Appearance, msgSize } from "./look";
 import { motionEnabled } from "./motion";
+import { messageSound, playSendSound, prepareSendSound, setMessageSound } from "./message-sound";
 import { Accounts, clearUsernames, DirSearch, JoinGroup, joinLink, keepRegistered, NewGroup, QuickStart, refreshRegistration, server, SpaceRows, Username, UsernameBanner, UsernameSettings, withBox, withServer } from "./directory";
 import { lastSeen, PrivacySettings } from "./privacy";
 import { mentionIds, mentionText, useMention } from "./mention";
@@ -44,6 +45,7 @@ type Active = { id: string; space: string; video: boolean; started: number; peer
 type Member = { id: string; me: boolean; admin: boolean; name: string | null; avatar: string; color: number | null; link: "direct" | "relay" | null; online: boolean; seen: number | null; hidden: boolean; removed: boolean };
 type ChatRow = { id: string; name?: string | null; readOnly?: boolean; last: Msg | null; unread: number; muted: boolean; mention: boolean; pin: number | null; archived: boolean };
 type Space = { id: string; name: string; remembered: boolean; archiveOnly?: boolean };
+type MessageNotification = { space: string; chat: string; message: string };
 type Status = { spaces: Space[]; last: string | null; current: string | null; dir: string; in_space: boolean };
 type Tab = "chats" | "people" | "groups" | "calls" | "settings";
 // What the user came to do, picked before the password (unknown: Onboard offers both).
@@ -329,6 +331,7 @@ export default function App() {
   const [restoring, setRestoring] = createSignal(false);
   const [incoming, setIncoming] = createSignal<CallSignal>();
   const [pendingAnswer, setPendingAnswer] = createSignal<CallSignal>();
+  const [pendingNotification, setPendingNotification] = createSignal<MessageNotification>();
   const [theme, setTheme] = createSignal(localStorage.getItem("theme") ?? "system");
   createEffect(() => {
     document.documentElement.dataset.theme = theme();
@@ -394,6 +397,7 @@ export default function App() {
   };
   const back = async (id?: string) => {
     setPendingAnswer(undefined);
+    setPendingNotification(undefined);
     const previous = returnTo();
     setCanceling(true);
     try {
@@ -425,8 +429,30 @@ export default function App() {
     if (last) return enter(last);
     setStage("spaces");
   };
-  // A mycel://join/… link only fills in the join field: joining stays a button press.
-  const invited = async (urls: string[] | null) => {
+  createEffect(on([stage, () => status()?.current, pendingNotification], ([page, current, notification]) => {
+    if (!notification || (page !== "spaces" && (page !== "main" || current === notification.space))) return;
+    const accounts = status()?.spaces ?? [];
+    const target = accounts.find((account) => account.id === notification.space);
+    if (target) {
+      setReturnTo(accounts.find((account) => account.id === current));
+      void enter(target);
+    }
+  }));
+  let receivedNotificationLink = false;
+  const invited = async (urls: string[] | null, launch = false) => {
+    const notification = urls?.find((u) => u.startsWith("mycel://notification?"));
+    if (notification) {
+      if (launch && receivedNotificationLink) return;
+      const params = new URL(notification).searchParams;
+      const target = status()?.spaces.find((account) => account.id === params.get("space"));
+      const chat = params.get("chat"), message = params.get("message");
+      if (!target || target.archiveOnly || chat === null || !/^(?:[0-9a-f]{8})?$/.test(chat)
+        || !message || !/^[0-9a-f]{64}$/.test(message)) return;
+      receivedNotificationLink = true;
+      setPendingNotification({ space: target.id, chat, message });
+      return;
+    }
+    // A join link only fills in the field: joining stays a button press.
     const url = urls?.find((u) => u.startsWith("mycel://join/") || u.startsWith("mycel://contact/"));
     // Android may hand the launch link over again later: a used one is skipped.
     if (!url || url === localStorage.getItem("joined")) return;
@@ -483,11 +509,12 @@ export default function App() {
     setIncoming(undefined);
     if (status()?.current === c.space) void invoke("call_reject", { id: c.id, space: c.space }).catch(() => {});
   };
-  onMount(async () => {
+  onMount(() => {
     checkUpdate().then(setRelease, () => {});
-    await start();
-    await onOpenUrl(invited);
-    await invited(await getCurrent());
+    const ready = start();
+    const subscribed = onOpenUrl((urls) => ready.then(() => invited(urls)));
+    onCleanup(() => void subscribed.then((unlisten) => unlisten()).catch(() => {}));
+    void Promise.all([ready, subscribed]).then(() => getCurrent()).then((urls) => invited(urls, true));
   });
   onMount(() => {
     const subscribed = listen<CallSignal>("call", (e) => onCall(e.payload));
@@ -535,6 +562,7 @@ export default function App() {
             {(sp) => /* Another space is another node: Main starts over (chats, messages, listeners). */ <Show when={sp().id} keyed>{(_) => <Main dir={s().dir} theme={theme()} setTheme={setTheme} space={sp()} spaces={s().spaces} onLeave={leave} refresh={refresh}
               onEnter={(id) => { const next = s().spaces.find((x) => x.id === id); if (next) { setReturnTo(sp()); enter(next); } }}
               pendingAnswer={pendingAnswer()} onAnswerHandled={() => setPendingAnswer(undefined)}
+              pendingNotification={pendingNotification()} onNotificationHandled={() => setPendingNotification(undefined)}
               onAdd={() => { setReturnTo(sp()); setInvite(""); setStage("choose"); }} />}</Show>}
           </Match>
         </Switch>
@@ -955,6 +983,10 @@ function AppSettings() {
   return (
     <>
       <h3>Приложение</h3>
+      <label class="check">
+        <input type="checkbox" checked={messageSound()} onChange={(e) => setMessageSound(e.currentTarget.checked)} />
+        Звук отправки сообщений
+      </label>
       <Show when={!android}>
         <label class="check">
           <input type="checkbox" checked={on()} onChange={(e) => invoke<boolean>("autostart", { on: e.currentTarget.checked }).then(setOn, (err) => alert(errText(err)))} />
@@ -1388,7 +1420,7 @@ let media: CallMedia | undefined;
 let callStarting = false;
 let callEnding = false;
 
-function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void; pendingAnswer?: CallSignal; onAnswerHandled: () => void }) {
+function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void; pendingAnswer?: CallSignal; onAnswerHandled: () => void; pendingNotification?: MessageNotification; onNotificationHandled: () => void }) {
   const [del, setDel] = createSignal(false);
   const [deleteAccount, setDeleteAccount] = createSignal<Space>();
   const archiveOnly = () => !!p.space.archiveOnly;
@@ -1517,6 +1549,18 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     if (!chatOpen()) history.pushState(null, "");
     setChatOpen(true);
   };
+  const [notificationTarget, setNotificationTarget] = createSignal<MessageNotification>();
+  createEffect(on(() => p.pendingNotification, async (target) => {
+    if (!target || target.space !== p.space.id) return;
+    if (!target.chat && personal()) return p.onNotificationHandled();
+    await openChat(target.chat);
+    if (p.pendingNotification !== target) return;
+    p.onNotificationHandled();
+    if (chat() === target.chat && chatOpen()) {
+      setNotificationTarget(target);
+      if (!msgs().some((m) => m.id === target.message)) await reload().catch(() => {});
+    }
+  }));
 
   // Calls (§9): `incoming` rings full screen; `active` (module level: a call outlives a space
   // switch, its node stays open in the background) is the call screen (started = 0 while ringing out).
@@ -1902,7 +1946,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
                     ["Оформление", Palette, "Тема, обои, текст и анимации"],
                     ["Голос и видео", Mic, "Микрофон, камера, громкость"],
                     ["Связь", Wifi, "Серверы, почтовый ящик" + (android || simple() ? "" : ", якорь")],
-                    ["Приложение", Monitor, android ? "Обновления" : "Автозапуск, трей, обновления"],
+                    ["Приложение", Monitor, android ? "Звук отправки, обновления" : "Звук отправки, автозапуск, обновления"],
                     ["Устройства", Smartphone, "Телефон и ПК как один аккаунт"],
                     ["Конфиденциальность", EyeOff, "Время захода, звонки, прочтение, поиск"],
                     ["Вход", LockIcon, "Пароль при открытии аккаунта"],
@@ -1999,6 +2043,8 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
           <Chat chat={k.c} title={chatName(k.c)} readOnly={archiveOnly() || !!rows().find((r) => r.id === k.c)?.readOnly} msgs={msgs()} members={members().length} me={members().find((m) => m.me)?.id ?? ""} admin={members().some((m) => m.me && m.admin)}
             peers={peers()} back={() => history.back()} reload={reload} inCall={!!active()} onCall={(v) => startCall(v)} callErr={callErr()}
             openChat={openChat} onJoin={acceptCall} muted={!!rows().find((r) => r.id === k.c)?.muted} onMute={toggleMute}
+            notificationTarget={notificationTarget()?.chat === k.c ? notificationTarget() : undefined}
+            onNotificationJumped={(target) => { if (notificationTarget() === target) setNotificationTarget(undefined); }}
             onProfile={() => setProfile(k.c)} onMention={setProfile} onDelete={() => deleteChat(k.c, false)} />
         )}
       </Show>
@@ -2237,6 +2283,8 @@ function Chat(p: {
   chat: string; title: string; readOnly: boolean; msgs: Msg[]; members: number; me: string; admin: boolean; peers: number; back: () => void; reload: () => Promise<void>;
   inCall: boolean; onCall: (video: boolean) => void; callErr: string; openChat: (id: string) => void; onJoin: (c: CallView) => void;
   muted: boolean; onMute: (on: boolean) => void; onProfile: () => void; onMention: (id: string) => void; onDelete: () => void;
+  notificationTarget?: MessageNotification;
+  onNotificationJumped: (target: MessageNotification) => void;
 }) {
   const key = draftKey(p.chat);
   const [text, setText] = createSignal(getDraft(key));
@@ -2285,12 +2333,14 @@ function Chat(p: {
   // One send at a time: parallel invokes would reach the node (and get their order) in any order.
   let chain: Promise<unknown> = Promise.resolve();
   const queue = async (m: Partial<Msg>, run: () => Promise<string>, undo?: () => void) => {
+    prepareSendSound();
     const id = `tmp-${++tmp}`;
     setPending((ps) => [...ps, { id, author: p.me, mine: true, text: "", ts: Date.now(), status: 0, media: null, call: null, reply: null, edited: false, pinned: false, reactions: [], ttl: 0, fwd: null, service: false, ...m }]);
     try {
       const job = chain.then(run);
       chain = job.catch(() => {});
       const real = await job;
+      playSendSound();
       setPending((ps) => ps.map((x) => (x.id === id ? { ...x, real } : x)));
       setErr("");
       await p.reload();
@@ -2309,6 +2359,15 @@ function Chat(p: {
     el.classList.add("flash");
     setTimeout(() => el.classList.remove("flash"), 1600);
   };
+  createEffect(() => {
+    const target = p.notificationTarget;
+    if (!target || !shown().some((m) => m.id === target.message)) return;
+    const frame = requestAnimationFrame(() => {
+      jump(target.message);
+      p.onNotificationJumped(target);
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
   // Search in the loaded history; query undefined = closed. Starts at the newest match.
   const [query, setQuery] = createSignal<string>();
   const [cur, setCur] = createSignal("");
@@ -2463,6 +2522,7 @@ function Chat(p: {
       () => void p.reload());
   };
   const attach = async () => {
+    prepareSendSound();
     if (android) return picker.click();
     const paths = await open({ multiple: true });
     if (paths) sendFiles(paths);
@@ -2579,6 +2639,7 @@ function Chat(p: {
         await r.cancel();
         return;
       }
+      prepareSendSound();
       blob = await r.stop();
     } catch (e) {
       setErr("Не удалось завершить запись: " + errText(e));
@@ -2963,10 +3024,11 @@ function Chat(p: {
                       const ids = d().ids;
                       setDlg(undefined);
                       setSel([]);
-                      if (!space) return act(invoke("forward", { ids, to }));
+                      prepareSendSound();
+                      if (!space) return act(invoke("forward", { ids, to }).then(playSendSound));
                       // Another space is opened for this: it takes a few seconds.
                       setHint(`Пересылаю в «${name}»…`);
-                      act(invoke("forward_to_space", { ids, space, to }).then(() => setHint(`Переслано в «${name}»`))
+                      act(invoke("forward_to_space", { ids, space, to }).then(() => { playSendSound(); setHint(`Переслано в «${name}»`); })
                         .finally(() => (clearTimeout(hintTimer), (hintTimer = window.setTimeout(() => setHint(""), 2000)))));
                     }} />
                 </>
