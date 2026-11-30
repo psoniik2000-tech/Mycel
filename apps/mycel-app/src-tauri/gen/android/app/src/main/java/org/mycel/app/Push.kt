@@ -2,6 +2,7 @@ package org.mycel.app
 
 import android.app.Application
 import android.app.KeyguardManager
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -11,6 +12,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
+import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
@@ -21,6 +24,7 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
@@ -93,14 +97,30 @@ object Push {
   @JvmStatic private external fun pull(root: String, cache: String): Array<String>?
   @JvmStatic external fun act(root: String, cache: String, space: String, chat: String, message: String, text: String?): Boolean
 
-  fun enqueue(c: Context, expedited: Boolean) {
+  private var pendingWake = 0L
+
+  @Synchronized fun receive(c: Context, expedited: Boolean) {
+    val wake = SystemClock.elapsedRealtimeNanos()
+    pendingWake = wake
+    // FCM can lower the priority of future messages when a background wake stays invisible.
+    runCatching { notifyNew(c) }
+    enqueue(c, expedited, wake)
+  }
+
+  @Synchronized fun finishWake(c: Context, wake: Long, success: Boolean) {
+    if (wake == 0L || wake != pendingWake) return
+    pendingWake = 0L
+    if (success) clearWake(c)
+  }
+
+  fun enqueue(c: Context, expedited: Boolean, wake: Long = 0) {
     runCatching {
       val request = OneTimeWorkRequestBuilder<PullWorker>()
+        .setInputData(workDataOf("wake" to wake))
       if (expedited) request.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
       WorkManager.getInstance(c).enqueue(request.build())
     }.onFailure { error ->
       Log.w("Mycel", "Could not schedule a notification refresh", error)
-      if (expedited) runCatching { notifyNew(c) }
     }
   }
 
@@ -124,9 +144,6 @@ object Push {
     if (Build.VERSION.SDK_INT >= 26) {
       nm.createNotificationChannels(listOf(
         NotificationChannel("msg", "Сообщения", NotificationManager.IMPORTANCE_HIGH),
-        NotificationChannel("msg-summary", "Сводка сообщений", NotificationManager.IMPORTANCE_LOW).apply {
-          setShowBadge(false)
-        },
         NotificationChannel("msg-wake", "Входящие события", NotificationManager.IMPORTANCE_HIGH).apply {
           setShowBadge(false)
         },
@@ -168,7 +185,11 @@ object Push {
     return ForegroundInfo(5, notification)
   }
 
-  fun notifyNew(c: Context) {
+  private fun clearWake(c: Context) {
+    c.getSystemService(NotificationManager::class.java).cancel(NOTE_ID)
+  }
+
+  private fun notifyNew(c: Context) {
     if (foreground(c)) return
     channels(c).notify(NOTE_ID, NotificationCompat.Builder(c, "msg-wake")
       .setSmallIcon(R.mipmap.ic_launcher)
@@ -178,50 +199,65 @@ object Push {
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setAutoCancel(true)
       .setOnlyAlertOnce(true)
+      .setSilent(true)
       .setContentIntent(open(c))
       .build())
   }
 
-  private fun summary(c: Context, nm: NotificationManager, titles: List<CharSequence>) {
-    if (titles.isEmpty()) {
+  private data class Preview(val title: CharSequence, val text: CharSequence, val target: PendingIntent?)
+
+  private fun summary(c: Context, nm: NotificationManager, previews: List<Preview>, alert: Boolean = false) {
+    if (previews.isEmpty()) {
       nm.cancel(SUMMARY_ID)
       return
     }
-    val style = NotificationCompat.InboxStyle()
-    titles.takeLast(5).forEach { style.addLine(it) }
-    nm.notify(SUMMARY_ID, NotificationCompat.Builder(c, "msg-summary")
+    val latest = previews.last()
+    val style = NotificationCompat.InboxStyle().setSummaryText("Новые сообщения: ${previews.size}")
+    previews.takeLast(5).asReversed().forEach { style.addLine("${it.title}: ${it.text}") }
+    nm.notify(SUMMARY_ID, NotificationCompat.Builder(c, "msg")
       .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("Mycel")
-      .setContentText("Новые сообщения: ${titles.size}")
+      .setContentTitle(latest.title)
+      .setContentText(latest.text)
       .setStyle(style)
       .setGroup(GROUP)
       .setGroupSummary(true)
-      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
-      .setOnlyAlertOnce(true)
-      .setContentIntent(open(c))
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setDefaults(NotificationCompat.DEFAULT_ALL)
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setOnlyAlertOnce(!alert)
+      .setContentIntent(latest.target ?: open(c))
       .build())
   }
 
   // Count only children present in the shade, never the foreground-service notice or a wake hint.
-  private fun titles(nm: NotificationManager, keep: (String) -> Boolean): List<CharSequence> =
-    nm.activeNotifications.filter { it.id == MESSAGE_ID && it.tag?.startsWith(MESSAGE_TAG) == true && keep(it.tag) }
-      .mapNotNull { it.notification.extras?.getCharSequence(android.app.Notification.EXTRA_TITLE) }
+  private fun children(nm: NotificationManager): List<StatusBarNotification> = nm.activeNotifications
+    .filter { it.id == MESSAGE_ID && it.tag?.startsWith(MESSAGE_TAG) == true }
+    .sortedBy { it.postTime }
+
+  private fun previews(notes: List<StatusBarNotification>): List<Preview> = notes.mapNotNull {
+    val extras = it.notification.extras
+    val title = extras.getCharSequence(Notification.EXTRA_TITLE) ?: return@mapNotNull null
+    Preview(title, extras.getCharSequence(Notification.EXTRA_TEXT) ?: "", it.notification.contentIntent)
+  }
 
   private fun tag(space: String, chat: String, message: String) = "$MESSAGE_TAG$space/$chat/$message"
 
   @JvmStatic @Synchronized fun clearChat(c: Context, space: String, chat: String) {
     val nm = c.getSystemService(NotificationManager::class.java)
     val prefix = tag(space, chat, "")
-    nm.activeNotifications.filter { it.id == MESSAGE_ID && it.tag?.startsWith(prefix) == true }
+    val children = children(nm)
+    children.filter { it.tag.startsWith(prefix) }
       .forEach { nm.cancel(it.tag, MESSAGE_ID) }
-    summary(c, nm, titles(nm) { !it.startsWith(prefix) })
+    summary(c, nm, previews(children.filterNot { it.tag.startsWith(prefix) }))
   }
 
   @Synchronized fun remove(c: Context, space: String, chat: String, message: String) {
     val nm = c.getSystemService(NotificationManager::class.java)
     val key = tag(space, chat, message)
     nm.cancel(key, MESSAGE_ID)
-    summary(c, nm, titles(nm) { it != key })
+    summary(c, nm, previews(children(nm).filterNot { it.tag == key }))
   }
 
   /** One native child per message lets Android expose a separate direct reply for each. */
@@ -230,6 +266,7 @@ object Push {
     val nm = channels(c)
     nm.cancel(NOTE_ID)
     val uri = route(space, chat, message)
+    val target = open(c, uri)
     val b = NotificationCompat.Builder(c, if (message.isEmpty()) "msg-wake" else "msg")
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
@@ -239,7 +276,7 @@ object Push {
       .setAutoCancel(message.isEmpty())
       .setDefaults(NotificationCompat.DEFAULT_ALL)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
-      .setContentIntent(open(c, uri))
+      .setContentIntent(target)
     if (message.isEmpty()) {
       nm.notify("call", NOTE_ID, b.setCategory(NotificationCompat.CATEGORY_CALL).build())
       return
@@ -259,14 +296,16 @@ object Push {
       .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
       .setShowsUserInterface(false)
       .build()
-    summary(c, nm, titles(nm) { it != key } + title)
+    val children = children(nm)
+    val isNew = children.none { it.tag == key }
     nm.notify(key, MESSAGE_ID, b.setGroup(GROUP)
-      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setOnlyAlertOnce(true)
       .setDeleteIntent(action("dismiss", PendingIntent.FLAG_IMMUTABLE))
       .addAction(reply).addAction(read)
       .build())
+    summary(c, nm, previews(children.filterNot { it.tag == key }) + Preview(title, text, target), alert = isNew)
   }
 }
 
@@ -274,9 +313,10 @@ class PullWorker(c: Context, p: WorkerParameters) : Worker(c, p) {
   override fun getForegroundInfo(): ForegroundInfo = Push.foregroundInfo(applicationContext)
 
   override fun doWork(): Result {
-    if (Push.sync(applicationContext)) return Result.success()
-    Push.notifyNew(applicationContext)
-    return if (runAttemptCount == 0) Result.retry() else Result.success()
+    val success = Push.sync(applicationContext)
+    if (!success && runAttemptCount == 0) return Result.retry()
+    Push.finishWake(applicationContext, inputData.getLong("wake", 0), success)
+    return Result.success()
   }
 }
 
@@ -317,7 +357,11 @@ class PushService : FirebaseMessagingService() {
   override fun onNewToken(token: String) = Push.save(this, token)
 
   override fun onMessageReceived(m: RemoteMessage) {
-    Push.enqueue(this, m.priority == RemoteMessage.PRIORITY_HIGH)
+    val expedited = m.priority == RemoteMessage.PRIORITY_HIGH
+    if (!expedited && m.originalPriority == RemoteMessage.PRIORITY_HIGH) {
+      Log.w("Mycel", "Firebase lowered the priority of a message wake")
+    }
+    Push.receive(this, expedited)
   }
 
   override fun onDeletedMessages() = Push.enqueue(this, false)

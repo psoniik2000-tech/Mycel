@@ -1687,6 +1687,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     const onMsg = (c: string) => (c === chat() ? reload() : loadChats());
     const un = await listen<string>("message", (e) => onMsg(e.payload));
     const unChanged = await listen<string>("changed", (e) => (onMsg(e.payload), loadMembers()));
+    const unHistory = await listen("history-changed", () => void Promise.allSettled([reload(), loadMembers()]));
     const unCall = await listen<CallSignal>("call", (e) => onCall(e.payload));
     const unTyping = await listen<TypingSignal>("typing", (e) => onTyping(e.payload));
     const unStatus = await listen<[string, number][]>("status", (e) => {
@@ -1699,8 +1700,9 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
       invoke("set_visible", { v: !document.hidden });
       if (!document.hidden && !archiveOnly()) {
         const id = p.space.id;
-        invoke("sync_now").then(() => {
-          if (!document.hidden && spaceId === id) return refreshRegistration(id);
+        invoke("sync_now").then(async () => {
+          if (document.hidden || spaceId !== id) return;
+          await Promise.allSettled([reload(), loadMembers(), refreshRegistration(id)]);
         }).catch(() => {});
       }
     };
@@ -1724,6 +1726,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
       removeEventListener("popstate", onBack);
       un();
       unChanged();
+      unHistory();
       unCall();
       unTyping();
       unStatus();

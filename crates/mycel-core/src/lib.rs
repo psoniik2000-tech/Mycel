@@ -88,6 +88,7 @@ pub type Profile = (String, String, u8, Vec<u8>);
 
 /// Latest Account event of each author: (timestamp, account, devices) (§4.4).
 type Accounts = HashMap<[u8; 32], (u64, [u8; 32], Vec<[u8; 32]>)>;
+type EnvelopeIndex = ([u8; 32], [u8; 32], u8);
 
 /// What a linked device gets from the account root in its join answer: the space Welcome,
 /// (group, partner, is a contact group, Welcome) of every 1:1 group, the history and the root's
@@ -114,6 +115,7 @@ fn chat_from(k: &[u8]) -> Chat {
 // shortcut: a node is in exactly one space = one MLS group, plus one 2-member group per 1:1 chat
 // (a space member's, or a contact's: a pair group with its own space id, §4.2).
 struct State {
+    history_changed: bool,
     store: Store,
     mls: Mls,
 }
@@ -231,6 +233,15 @@ impl State {
             let a = self.account_of(p)?;
             if a != *p {
                 self.store.move_chat(p, &a)?;
+                for prefix in ["dir_display", "dir_copy"] {
+                    let incoming = format!("{prefix}:{}", hex(p));
+                    let canonical = format!("{prefix}:{}", hex(&a));
+                    if self.store.meta(&canonical)?.is_none()
+                        && let Some(name) = self.store.meta(&incoming)?
+                    {
+                        self.store.set_meta(&canonical, &name)?;
+                    }
+                }
                 *p = a;
                 changed = true;
             }
@@ -252,12 +263,12 @@ impl State {
             .collect())
     }
 
-    /// (id, group) of every stored envelope.
-    fn env_groups(&self) -> Result<Vec<([u8; 32], [u8; 32])>> {
+    /// (id, group, version) of every stored envelope.
+    fn env_groups(&self) -> Result<Vec<EnvelopeIndex>> {
         let mut out = vec![];
         for (id, data) in self.store.envelopes()? {
             let e: Envelope = postcard::from_bytes(&data)?;
-            out.extend(id.try_into().ok().map(|id| (id, e.group_id)));
+            out.extend(id.try_into().ok().map(|id| (id, e.group_id, e.version)));
         }
         Ok(out)
     }
@@ -360,12 +371,29 @@ impl State {
                 Err(e) => eprintln!("mycel: bad envelope: {e}"),
             }
         }
+        // An Account event later in this batch can move earlier messages to its root chat.
+        if out
+            .iter()
+            .any(|(_, ev)| matches!(ev.body, EventBody::Account { .. }))
+        {
+            for (chat, _) in &mut out {
+                if let Some(peer) = chat
+                    && let Ok(account) = self.account_of(peer)
+                {
+                    *peer = account;
+                }
+            }
+        }
         out
     }
 
     /// Decrypts and stores one envelope; returns the new events (several when it is the
     /// Welcome of a 1:1 chat whose messages came first).
     fn receive(&mut self, env: &Envelope, me: [u8; 32]) -> Result<Vec<(Chat, Event)>> {
+        if env.version == dir::offline::SNAPSHOT_VERSION {
+            dir::offline::receive_snapshot(self, env, me)?;
+            return Ok(vec![]);
+        }
         ensure!(env.version == 1, "unexpected envelope version");
         // A contact group has its own space id; an unknown one may be a Welcome from our device.
         let own = self.contacts()?.contains(&env.group_id)
@@ -445,6 +473,7 @@ impl State {
         ensure!(peer != [0; 32], "no partner");
         if contact {
             self.add_contact(env.group_id, peer)?;
+            self.history_changed = true;
         } else {
             self.add_dm(env.group_id, peer)?;
         }
@@ -481,6 +510,7 @@ pub struct Node {
     push_token: Mutex<Option<String>>,
     /// Mailboxes (urls) that have the token since it last changed.
     push_registered: Mutex<HashSet<(String, String)>>,
+    history_updates: tokio::sync::watch::Sender<()>,
     /// Per chat: (lamport, send time) of the newest own message nobody has confirmed yet.
     unacked: Mutex<HashMap<Chat, (u64, Instant)>>,
     /// Own messages a mailbox accepted: ✓ even while the partner's phone is off. Moved to the
@@ -576,6 +606,7 @@ impl Node {
             }
         };
         let st = State {
+            history_changed: false,
             mls: Mls::new(&key, None, &[])?,
             store,
         };
@@ -620,6 +651,7 @@ impl Node {
             box_tx,
             push_token: Mutex::new(None),
             push_registered: Default::default(),
+            history_updates: tokio::sync::watch::channel(()).0,
             unacked: Default::default(),
             stored: Default::default(),
             typing_tx: Default::default(),
@@ -637,6 +669,7 @@ impl Node {
                     Some(envs) = box_rx.recv() => (None, n.take_envs(envs)),
                     else => break,
                 };
+                let history_changed = std::mem::take(&mut n.st.lock().unwrap().history_changed);
                 // Someone joined: they cannot read our older profile, so send it again.
                 if n.group_size() > before
                     && let Err(e) = n.refresh_profile(true)
@@ -645,8 +678,17 @@ impl Node {
                 }
                 match res {
                     Ok(mut evs) => {
+                        if evs.iter().any(|(_, ev)| {
+                            matches!(
+                                ev.body,
+                                EventBody::Profile { .. } | EventBody::Account { .. }
+                            )
+                        }) && let Err(e) = n.repair_offline_contacts()
+                        {
+                            eprintln!("mycel: contact device repair failed: {e}");
+                        }
                         n.note_receipts(&evs);
-                        if !evs.is_empty() {
+                        if history_changed || !evs.is_empty() {
                             match n.apply_deletes() {
                                 Ok(gone) => evs.retain(|(_, e)| !gone.contains(&e.id)),
                                 Err(e) => eprintln!("mycel: delete failed: {e}"),
@@ -666,6 +708,9 @@ impl Node {
                         }
                     }
                     Err(e) => eprintln!("mycel: dropped message from {from:?}: {e}"),
+                }
+                if history_changed {
+                    n.history_updates.send_replace(());
                 }
             }
         });
@@ -1161,7 +1206,7 @@ impl Node {
 
     /// Password/phrase recovery can sign an enrollment for the new device. It remains queued
     /// while the original device is offline; joining later preserves the placeholder's history.
-    async fn sync_recovered_account(&self) -> Result<()> {
+    async fn sync_recovered_account(self: &Arc<Self>) -> Result<()> {
         let (relay, proof, root) = {
             let st = self.st.lock().unwrap();
             let Some(bytes) = st.store.meta("recover-link")? else {
@@ -1787,6 +1832,8 @@ impl Node {
             let st = self.st.lock().unwrap();
             for id in ids {
                 if let Some(b) = st.store.take_event(id)? {
+                    st.store
+                        .set_meta(&format!("removed-event:{}", hex(id)), &[])?;
                     gone.push(postcard::from_bytes::<Event>(&b)?);
                 }
             }
@@ -2460,7 +2507,14 @@ impl Node {
 
     /// Exchanges addresses with every known peer and asks for what we miss (offering what they miss).
     fn sync(&self) -> Result<()> {
+        if let Err(error) = self.repair_offline_contacts() {
+            eprintln!("mycel: contact device repair failed: {error}");
+        }
         self.sync_with(None)
+    }
+
+    pub fn history_updates(&self) -> tokio::sync::watch::Receiver<()> {
+        self.history_updates.subscribe()
     }
 
     /// `sync` with one peer only (`Some`) or with all of them.
@@ -2471,6 +2525,7 @@ impl Node {
         }
         let (sees, envs) = (st.audience()?, st.env_groups()?);
         let (me, online) = (self.device_id(), self.active.load(Ordering::Relaxed));
+        let mine = st.mine(me)?;
         if online {
             st.touch_active()?;
         }
@@ -2483,8 +2538,11 @@ impl Node {
             }
             let ids = envs
                 .iter()
-                .filter(|(_, g)| sees(g, &id))
-                .map(|(i, _)| *i)
+                .filter(|(_, g, version)| {
+                    sees(g, &id)
+                        && (*version != dir::offline::SNAPSHOT_VERSION || mine.contains(&id))
+                })
+                .map(|(i, _, _)| *i)
                 .collect();
             let to = vec![p];
             self.broadcast(to.clone(), SyncMsg::Peers(self.peer_list(&st, &id)?));
@@ -2509,7 +2567,7 @@ impl Node {
     }
 
     /// Syncs with peers and pulls the mailbox now (the app came to the foreground or got a push).
-    pub async fn sync_now(&self) -> bool {
+    pub async fn sync_now(self: &Arc<Self>) -> bool {
         // After sleep or Android background the network may differ: iroh re-checks paths first.
         self.net.network_change().await;
         let _ = self.sync();
@@ -2620,28 +2678,35 @@ impl Node {
     }
 
     /// Pulls the envelopes posted to the mailbox since the last pull into the inbox loop.
-    async fn poll_box(&self) -> bool {
-        if let Err(e) = self.try_poll_box(&self.box_tx).await {
-            eprintln!("mycel: mailbox poll failed: {e}");
-            return false;
+    async fn poll_box(self: &Arc<Self>) -> bool {
+        let mut pulls = tokio::task::JoinSet::new();
+        for i in 0..self.mailbox.len() {
+            let node = Arc::clone(self);
+            pulls.spawn(async move {
+                let b = &node.mailbox[i];
+                // Each mailbox counts its own seq: the first keeps the old keys.
+                let at = match i {
+                    0 => String::new(),
+                    _ => format!("@{}", &Hash::new(b.url.as_bytes()).to_hex()[..8]),
+                };
+                node.try_poll_one(b, &at, &node.box_tx).await
+            });
         }
-        true
-    }
-
-    /// Pulls the topic of the space and of every contact (each has its own space id, §4.2).
-    async fn try_poll_box(&self, tx: &mpsc::Sender<Vec<Envelope>>) -> Result<()> {
-        let mut res = Ok(());
-        for (i, b) in self.mailbox.iter().enumerate() {
-            // Each mailbox counts its own seq: the first keeps the old keys.
-            let at = match i {
-                0 => String::new(),
-                _ => format!("@{}", &Hash::new(b.url.as_bytes()).to_hex()[..8]),
-            };
-            if let Err(e) = self.try_poll_one(b, &at, tx).await {
-                res = Err(e);
+        let mut success = true;
+        while let Some(result) = pulls.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("mycel: mailbox poll failed: {e}");
+                    success = false;
+                }
+                Err(e) => {
+                    eprintln!("mycel: mailbox poll task failed: {e}");
+                    success = false;
+                }
             }
         }
-        res
+        success
     }
 
     async fn try_poll_one(
@@ -2774,12 +2839,18 @@ impl Node {
             }
             if offline {
                 let mut st = self.st.lock().unwrap();
+                let mut changed = false;
                 for env in envs {
                     match dir::offline::receive(&mut st, &env, self.device_id(), None) {
-                        Ok(true) => self.push_registered.lock().unwrap().clear(),
+                        Ok(true) => changed = true,
                         Ok(false) => {}
                         Err(e) => eprintln!("mycel: invalid contact invitation: {e}"),
                     }
+                }
+                drop(st);
+                if changed {
+                    self.push_registered.lock().unwrap().clear();
+                    self.history_updates.send_replace(());
                 }
             } else if !envs.is_empty() {
                 tx.send(envs).await?;
@@ -2872,6 +2943,7 @@ impl Node {
             && env.version == dir::offline::WELCOME_VERSION
         {
             if dir::offline::receive(&mut st, env, me, Some(who))? {
+                st.history_changed = true;
                 self.push_registered.lock().unwrap().clear();
             }
             return Ok(vec![]);
@@ -2888,16 +2960,21 @@ impl Node {
             SyncMsg::Have { ids, reply } => {
                 let theirs: HashSet<_> = ids.into_iter().collect();
                 let sees = st.audience()?;
+                let own = st.mine(me)?.contains(&who);
+                let to = vec![st.store.peer(from.as_bytes())?];
                 let mut missing = vec![];
                 for (id, data) in st.store.envelopes()? {
                     if !theirs.contains(id.as_slice()) {
                         let e: Envelope = postcard::from_bytes(&data)?;
                         if sees(&e.group_id, &who) {
-                            missing.push(e);
+                            if e.version != dir::offline::SNAPSHOT_VERSION {
+                                missing.push(e);
+                            } else if own {
+                                self.broadcast(to.clone(), SyncMsg::Envs(vec![e]));
+                            }
                         }
                     }
                 }
-                let to = vec![st.store.peer(from.as_bytes())?];
                 if !missing.is_empty() {
                     self.broadcast(to.clone(), SyncMsg::Envs(missing));
                 }
@@ -2910,8 +2987,10 @@ impl Node {
                     let ids = st
                         .env_groups()?
                         .into_iter()
-                        .filter(|(_, g)| sees(g, &who))
-                        .map(|(i, _)| i)
+                        .filter(|(_, g, version)| {
+                            sees(g, &who) && (*version != dir::offline::SNAPSHOT_VERSION || own)
+                        })
+                        .map(|(i, _, _)| i)
                         .collect();
                     self.broadcast(to, SyncMsg::Have { ids, reply: false });
                 }

@@ -228,6 +228,51 @@ impl Mls {
             .to_bytes()?)
     }
 
+    /// Seals a device snapshot in a disposable MLS group with just the selected siblings.
+    pub fn seal_snapshot(
+        key: &crate::SecretKey,
+        gid: &[u8; 32],
+        recipients: &[([u8; 32], Vec<u8>)],
+        snapshot: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut mls = Self::new(key, None, &[])?;
+        mls.create_group(gid)?;
+        let kps: Vec<_> = recipients.iter().map(|(_, kp)| kp.clone()).collect();
+        let (ids, _, welcome) = mls.add_members(gid, &kps)?;
+        ensure!(
+            ids.iter().eq(recipients.iter().map(|(id, _)| id)),
+            "wrong snapshot recipient"
+        );
+        Ok((welcome, mls.encrypt(gid, snapshot)?))
+    }
+
+    pub fn open_snapshot(&self, sender: &[u8; 32], welcome: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+        let staged = self.stage_welcome(welcome)?;
+        ensure!(
+            staged.welcome_sender()?.signature_key().as_slice() == sender,
+            "wrong snapshot author"
+        );
+        ensure!(
+            !self
+                .groups
+                .contains_key(staged.group_context().group_id().as_slice()),
+            "snapshot overlaps a live group"
+        );
+        let message = MlsMessageIn::tls_deserialize_exact(data)?.try_into_protocol_message()?;
+        let mut group = staged.into_group(&self.provider)?;
+        let decoded = group.process_message(&self.provider, message);
+        group.delete(self.provider.storage())?;
+        let decoded = decoded?;
+        ensure!(
+            device(decoded.credential())? == *sender,
+            "wrong snapshot author"
+        );
+        match decoded.into_content() {
+            ProcessedMessageContent::ApplicationMessage(app) => Ok(app.into_bytes()),
+            _ => Err(anyhow!("not a device snapshot")),
+        }
+    }
+
     /// Decrypts a message; commits are merged only if sent by `admin` (any member when `None`).
     pub fn process(
         &mut self,
@@ -285,6 +330,30 @@ fn device(c: &Credential) -> Result<[u8; 32]> {
 mod tests {
     use super::*;
     use crate::SecretKey;
+
+    #[test]
+    fn temporary_snapshot_requires_the_authorized_device_and_sender() -> Result<()> {
+        let (a, b, c) = (
+            SecretKey::generate(),
+            SecretKey::generate(),
+            SecretKey::generate(),
+        );
+        let b_state = Mls::new(&b, None, &[])?;
+        let c_state = Mls::new(&c, None, &[])?;
+        let kp = b_state.key_package(true)?;
+        let (welcome, data) =
+            Mls::seal_snapshot(&a, &[3; 32], &[(*b.public().as_bytes(), kp)], b"history")?;
+        let a_id = *a.public().as_bytes();
+        assert!(c_state.open_snapshot(&a_id, &welcome, &data).is_err());
+        assert!(
+            b_state
+                .open_snapshot(c.public().as_bytes(), &welcome, &data)
+                .is_err()
+        );
+        assert_eq!(b_state.open_snapshot(&a_id, &welcome, &data)?, b"history");
+        assert!(b_state.members(&[3; 32]).is_empty());
+        Ok(())
+    }
 
     #[test]
     fn add_encrypt_restart() {

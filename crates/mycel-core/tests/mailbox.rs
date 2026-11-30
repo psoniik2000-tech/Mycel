@@ -90,7 +90,18 @@ async fn offline_message_through_mailbox() {
     a.close().await;
     drop(a);
 
-    let (b, mut rx_b) = Node::open(dirs[1].path(), "pb", &opts).await.unwrap();
+    // The first mirror accepts connections but never responds. Its HTTP timeout must
+    // not hold up the healthy mirror and miss the phone's short background window.
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirrored = Opts {
+        mailbox: Some(format!(
+            "http://{} {}",
+            stalled.local_addr().unwrap(),
+            opts.mailbox.as_deref().unwrap()
+        )),
+        ..opts
+    };
+    let (b, mut rx_b) = Node::open(dirs[1].path(), "pb", &mirrored).await.unwrap();
     let ev = loop {
         let ev = tokio::time::timeout(Duration::from_secs(10), rx_b.recv())
             .await

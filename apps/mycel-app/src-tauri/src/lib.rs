@@ -447,19 +447,25 @@ async fn open_bg(
 /// None if the mailbox could not be checked and no messages arrived.
 #[cfg(target_os = "android")]
 async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Vec<[String; 5]>> {
-    use tokio::time::{Duration, Instant, sleep, timeout_at};
+    use tokio::time::{Duration, Instant, sleep_until};
     let end = Instant::now() + Duration::from_secs(8);
     let (node, mut rx) = open_bg(root, id, pw, list, end).await?;
     let mut notes = vec![];
     // Something of a muted chat came: no content-free notice for it either.
     let mut muted = false;
-    let done = timeout_at(end, async {
-        let polled = node.sync_now().await;
-        // Then a moment more for peers online and the receipts' mailbox posts (sent in the background).
-        let quiet = sleep(Duration::from_secs(2));
-        tokio::pin!(quiet);
+    let done = {
+        let sync = node.sync_now();
+        let quiet = sleep_until(end);
+        tokio::pin!(sync, quiet);
+        let mut polled = None;
         loop {
             tokio::select! {
+                // Drain events while mailboxes are checked. A slow mirror can use the entire
+                // deadline even though a fast one already delivered and stored the message.
+                result = &mut sync, if polled.is_none() => {
+                    polled = Some(result);
+                    quiet.as_mut().reset(end.min(Instant::now() + Duration::from_secs(2)));
+                }
                 Some(ev) = rx.recv() => {
                     let chat = node.event(&ev.id).map(|e| e.0).unwrap_or(None);
                     if is_call_offer(&ev) && (!fresh_call(&ev) || node.call_busy().await) {
@@ -477,10 +483,8 @@ async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Ve
                 _ = &mut quiet => break,
             }
         }
-        polled
-    })
-    .await
-    .unwrap_or(false);
+        polled.unwrap_or(false)
+    };
     node.close().await;
     (done || muted || !notes.is_empty()).then_some(notes)
 }
@@ -1362,6 +1366,12 @@ async fn unlock(
         while stored.changed().await.is_ok() {
             let chat = *stored.borrow_and_update();
             let _ = app2.emit("status", statuses(&node2, &chat));
+        }
+    });
+    let (mut updated, app2) = (node.history_updates(), app.clone());
+    tauri::async_runtime::spawn(async move {
+        while updated.changed().await.is_ok() {
+            let _ = app2.emit("history-changed", ());
         }
     });
     let (mut typing, app2, node2) = (node.typing_events(), app.clone(), node.clone());
