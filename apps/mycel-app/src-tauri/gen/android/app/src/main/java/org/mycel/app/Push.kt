@@ -11,8 +11,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
+import androidx.work.Configuration
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
@@ -28,10 +30,14 @@ import java.io.File
 import kotlin.concurrent.thread
 
 /** Initializes Firebase in every process start (also when a push starts the app). */
-class MycelApp : Application() {
+class MycelApp : Application(), Configuration.Provider {
+  override val workManagerConfiguration: Configuration
+    get() = Configuration.Builder().build()
+
   override fun onCreate() {
     super.onCreate()
-    Push.init(this)
+    runCatching { Push.init(this) }
+      .onFailure { Log.w("Mycel", "Firebase initialization failed", it) }
   }
 }
 
@@ -88,9 +94,14 @@ object Push {
   @JvmStatic external fun act(root: String, cache: String, space: String, chat: String, message: String, text: String?): Boolean
 
   fun enqueue(c: Context, expedited: Boolean) {
-    val request = OneTimeWorkRequestBuilder<PullWorker>()
-    if (expedited) request.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-    WorkManager.getInstance(c).enqueue(request.build())
+    runCatching {
+      val request = OneTimeWorkRequestBuilder<PullWorker>()
+      if (expedited) request.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+      WorkManager.getInstance(c).enqueue(request.build())
+    }.onFailure { error ->
+      Log.w("Mycel", "Could not schedule a notification refresh", error)
+      if (expedited) runCatching { notifyNew(c) }
+    }
   }
 
   fun sync(c: Context): Boolean = synchronized(syncLock) {

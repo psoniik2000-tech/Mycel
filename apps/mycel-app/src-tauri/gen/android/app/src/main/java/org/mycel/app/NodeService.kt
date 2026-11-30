@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 
@@ -21,6 +22,17 @@ class NodeService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (runCatching { showForegroundNotification() }
+        .onFailure { Log.w("Mycel", "Could not run the background service", it) }.isFailure) {
+      stopSelf(startId)
+      return START_NOT_STICKY
+    }
+    // Android restricts launching an Activity from the background. Recover mail without a window.
+    if (intent == null) Push.enqueue(this, false)
+    return START_STICKY
+  }
+
+  private fun showForegroundNotification() {
     if (Build.VERSION.SDK_INT >= 26) {
       getSystemService(NotificationManager::class.java).createNotificationChannel(
         NotificationChannel(CHANNEL, "Связь в фоне", NotificationManager.IMPORTANCE_MIN).apply {
@@ -38,10 +50,5 @@ class NodeService : Service() {
       .build()
     val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING else 0
     ServiceCompat.startForeground(this, 1, n, type)
-    // Android restricts launching an Activity from the background. Recover mail without a window.
-    if (intent == null) {
-      Push.enqueue(this, false)
-    }
-    return START_STICKY
   }
 }

@@ -2,6 +2,7 @@ package org.mycel.app
 
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
@@ -9,6 +10,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
+  private var requestedNodeService = false
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
@@ -19,14 +22,19 @@ class MainActivity : TauriActivity() {
       v.setPadding(i.left, i.top, i.right, i.bottom)
       WindowInsetsCompat.CONSUMED
     }
-    ContextCompat.startForegroundService(this, Intent(this, NodeService::class.java))
     Push.fetchToken(this)
   }
 
   override fun onResume() {
     super.onResume()
     Push.visible = true
-    Push.clearFallback(this)
+    runCatching { Push.clearFallback(this) }
+      .onFailure { Log.w("Mycel", "Could not clear old notifications", it) }
+    if (!requestedNodeService) {
+      requestedNodeService = runCatching {
+        ContextCompat.startForegroundService(this, Intent(this, NodeService::class.java))
+      }.onFailure { Log.w("Mycel", "Could not start the background service", it) }.isSuccess
+    }
   }
 
   override fun onPause() {
