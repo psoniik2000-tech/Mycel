@@ -22,6 +22,8 @@
 # ML Kit (QR scanner) finds its parts by reflection; R8 stripped them and the release app crashed on scan.
 -keep class com.google.mlkit.** { *; }
 -keep class com.google.android.gms.internal.mlkit_** { *; }
+# Room opens this generated WorkManager database through a reflected no-arg constructor.
+-keep class androidx.work.impl.WorkDatabase_Impl { <init>(); }
 # Called only from Rust over JNI.
 -keep class org.mycel.app.Vault { *; }
 -keep class org.mycel.app.Save { *; }
