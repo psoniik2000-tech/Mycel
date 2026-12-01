@@ -86,6 +86,7 @@ object Push {
   private const val MESSAGE_TAG = "message/"
   private const val MESSAGE_CHANNEL = "msg"
   private const val ALERT_CHANNEL = "msg-alerts"
+  private const val FLOATING_CHANNEL = "msg-floating"
   private val syncLock = Any()
 
   @Volatile var visible = false
@@ -179,12 +180,21 @@ object Push {
 
   fun messageAlertChannel(c: Context): String = messageChannel(channels(c))
 
-  fun floatingEnabled(c: Context, channel: String): Boolean {
-    if (!Settings.canDrawOverlays(c)) return false
+  fun floatingChannel(c: Context, channel: String): String? {
+    if (!Settings.canDrawOverlays(c)) return null
+    if (Build.VERSION.SDK_INT < 26) return channel
     val nm = c.getSystemService(NotificationManager::class.java)
-    return Build.VERSION.SDK_INT < 26 ||
-      (nm.getNotificationChannel(channel)?.importance ?: NotificationManager.IMPORTANCE_NONE) >=
-        NotificationManager.IMPORTANCE_DEFAULT
+    val native = nm.getNotificationChannel(channel) ?: return null
+    if (native.importance < NotificationManager.IMPORTANCE_DEFAULT) return null
+    // Android supplies sound and the shade entry while Mycel supplies the banner.
+    if (nm.getNotificationChannel(FLOATING_CHANNEL) == null) {
+      nm.createNotificationChannel(
+        NotificationChannel(FLOATING_CHANNEL, "Сообщения с плашкой Mycel", NotificationManager.IMPORTANCE_DEFAULT)
+          .apply { setSound(native.sound, native.audioAttributes) }
+      )
+    }
+    val delivery = nm.getNotificationChannel(FLOATING_CHANNEL) ?: return null
+    return delivery.id.takeIf { delivery.importance >= NotificationManager.IMPORTANCE_DEFAULT }
   }
 
   private fun route(space: String, chat: String, message: String): Uri =
@@ -304,7 +314,10 @@ object Push {
     val uri = route(space, chat, message)
     val target = open(c, uri)
     val channel = if (message.isEmpty()) "msg-wake" else messageChannel(nm)
-    val b = NotificationCompat.Builder(c, channel)
+    val floating = if (message.isEmpty()) null else runCatching {
+      if (FloatingMessage.canShow(c)) floatingChannel(c, channel) else null
+    }.onFailure { Log.w("Mycel", "Could not prepare floating message channel", it) }.getOrNull()
+    val b = NotificationCompat.Builder(c, floating ?: channel)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
       .setContentText(text)
@@ -312,8 +325,11 @@ object Push {
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setAutoCancel(message.isEmpty())
       .setDefaults(NotificationCompat.DEFAULT_ALL)
-      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setPriority(if (floating == null) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
       .setContentIntent(target)
+    if (Build.VERSION.SDK_INT >= 26 && floating != null && nm.getNotificationChannel(channel)?.sound == null) {
+      b.setSilent(true)
+    }
     if (message.isEmpty()) {
       nm.notify("call", NOTE_ID, b.setCategory(NotificationCompat.CATEGORY_CALL).build())
       clearWake(c)
@@ -347,8 +363,8 @@ object Push {
     runCatching {
       summary(c, nm, previews(children.filterNot { it.tag == key }) + Preview(title, text, target))
     }.onFailure { Log.w("Mycel", "Could not update the message notification group", it) }
-    if (fresh) runCatching {
-      if (floatingEnabled(c, channel)) FloatingMessage.show(c, title, text, uri)
+    if (fresh && floating != null) runCatching {
+      FloatingMessage.show(c, title, text, uri)
     }.onFailure { Log.w("Mycel", "Could not request a floating message", it) }
   }
 }

@@ -48,27 +48,29 @@ object NotificationSettings {
     if (Build.VERSION.SDK_INT >= 26) {
       val importance = nm.getNotificationChannel(channel)?.importance
       if (importance != null && importance < NotificationManager.IMPORTANCE_HIGH &&
-        !Push.floatingEnabled(c, channel)) {
+        Push.floatingChannel(c, channel) == null) {
         return "Включите всплывающие уведомления в настройках Android или разрешите показ плашек поверх приложений."
       }
     }
-    val notice = NotificationCompat.Builder(c, channel)
-      .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("Mycel")
-      .setContentText("Проверка всплывающего уведомления")
-      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-      .setDefaults(NotificationCompat.DEFAULT_SOUND)
-      .setPriority(NotificationCompat.PRIORITY_HIGH)
-      .setTimeoutAfter(30_000)
-      .build()
     handler.removeCallbacksAndMessages(testToken)
     handler.postAtTime({
       runCatching {
-        nm.notify("test-alert", 1, notice)
-        if (Push.floatingEnabled(c, channel)) {
-          FloatingMessage.show(c, "Mycel", "Проверка всплывающего уведомления", null)
+        val floating = if (FloatingMessage.canShow(c)) Push.floatingChannel(c, channel) else null
+        val text = "Проверка всплывающего уведомления"
+        val notice = NotificationCompat.Builder(c, floating ?: channel)
+          .setSmallIcon(R.mipmap.ic_launcher)
+          .setContentTitle("Mycel")
+          .setContentText(text)
+          .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+          .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+          .setDefaults(NotificationCompat.DEFAULT_SOUND)
+          .setPriority(if (floating == null) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+          .setTimeoutAfter(30_000)
+        if (Build.VERSION.SDK_INT >= 26 && floating != null && nm.getNotificationChannel(channel)?.sound == null) {
+          notice.setSilent(true)
         }
+        nm.notify("test-alert", 1, notice.build())
+        if (floating != null) FloatingMessage.show(c, "Mycel", text, null)
       }
         .onFailure { Log.w("Mycel", "Could not show a test notification", it) }
     }, testToken, SystemClock.uptimeMillis() + 5_000)
