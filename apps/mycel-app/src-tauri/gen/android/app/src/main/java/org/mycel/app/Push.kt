@@ -138,7 +138,9 @@ object Push {
       }
       val messages = pull(c.dataDir.path, c.cacheDir.path) ?: return false
       for (i in messages.indices step 5) {
-        show(c, messages[i], messages[i + 1], messages[i + 2], messages[i + 3], messages[i + 4])
+        val (space, chat, message, title, text) = messages.asList().subList(i, i + 5)
+        if (title.isEmpty() && text.isEmpty()) removeMessage(c, space, message)
+        else show(c, space, chat, message, title, text)
       }
       true
     }.onFailure { Log.w("Mycel", "Could not pull Android message notifications", it) }
@@ -305,6 +307,17 @@ object Push {
     val key = tag(space, chat, message)
     nm.cancel(key, MESSAGE_ID)
     summary(c, nm, previews(children(nm).filterNot { it.tag == key }))
+  }
+
+  @JvmStatic @Synchronized fun removeMessage(c: Context, space: String, message: String) {
+    FloatingMessage.remove(c, space, message)
+    val nm = c.getSystemService(NotificationManager::class.java)
+    val (removed, remaining) = children(nm).partition {
+      it.tag.startsWith("$MESSAGE_TAG$space/") && it.tag.endsWith("/$message")
+    }
+    if (removed.isEmpty()) return
+    removed.forEach { nm.cancel(it.tag, MESSAGE_ID) }
+    summary(c, nm, previews(remaining))
   }
 
   /** One native child per message lets Android expose a separate direct reply for each. */

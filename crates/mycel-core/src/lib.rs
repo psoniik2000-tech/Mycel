@@ -1690,6 +1690,17 @@ impl Node {
         Ok((chat_from(&c), postcard::from_bytes(&b)?))
     }
 
+    /// Whether this device has wiped the event and recorded its removal.
+    pub fn event_removed(&self, id: &EventId) -> Result<bool> {
+        Ok(self
+            .st
+            .lock()
+            .unwrap()
+            .store
+            .meta(&format!("removed-event:{}", hex(id)))?
+            .is_some())
+    }
+
     /// Replaces the text of an own message (or the caption of own media).
     pub fn edit(&self, target: EventId, text: &str) -> Result<Event> {
         let (chat, t) = self.event(&target)?;
@@ -2321,15 +2332,16 @@ impl Node {
     /// Signs, encrypts (MLS), stores and sends an event to every known peer; 1:1 chats too,
     /// so any member (an anchor) can keep and forward the ciphertext while the partner is away.
     fn send_event(&self, chat: &Chat, body: EventBody) -> Result<Event> {
-        // Messages and incoming calls wake the other phones; receipts and edits wait for the next pull.
+        // A deletion also wakes other phones so they can remove its notification.
         let push = is_msg(&body)
             || matches!(
                 body,
-                EventBody::Call {
-                    action: mycel_proto::CallAction::Offer { .. }
-                        | mycel_proto::CallAction::Invite { .. },
-                    ..
-                }
+                EventBody::Delete { .. }
+                    | EventBody::Call {
+                        action: mycel_proto::CallAction::Offer { .. }
+                            | mycel_proto::CallAction::Invite { .. },
+                        ..
+                    }
             );
         let (ev, env, peers) = {
             let mut st = self.st.lock().unwrap();

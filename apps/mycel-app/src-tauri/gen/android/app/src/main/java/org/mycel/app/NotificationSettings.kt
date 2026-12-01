@@ -20,57 +20,54 @@ object NotificationSettings {
   @JvmStatic fun openFloating(context: Context) = FloatingMessage.openSettings(context)
 
   @JvmStatic fun open(context: Context) {
-    val packageName = context.packageName
-    val intent = if (Build.VERSION.SDK_INT >= 26) {
-      Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-        .putExtra(Settings.EXTRA_CHANNEL_ID, Push.messageAlertChannel(context))
-    } else {
-      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+    val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+    if (Build.VERSION.SDK_INT >= 26) {
+      val app = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+      val channel = Push.messageAlertChannel(context)
+      val nm = context.getSystemService(NotificationManager::class.java)
+      // Xiaomi's Floating notifications switch applies to the whole app.
+      if (!Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true) && nm.areNotificationsEnabled() &&
+        start(context, Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+          .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+          .putExtra(Settings.EXTRA_CHANNEL_ID, channel))) return
+      if (start(context, app)) return
     }
+    if (!start(context, details)) start(context, Intent(Settings.ACTION_SETTINGS))
+  }
+
+  private fun start(context: Context, intent: Intent): Boolean =
     try {
       context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      true
     } catch (_: ActivityNotFoundException) {
-      val appSettings = if (Build.VERSION.SDK_INT >= 26) {
-        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-      } else {
-        Intent(Settings.ACTION_SETTINGS)
-      }
-      context.startActivity(appSettings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      false
+    } catch (_: SecurityException) {
+      false
     }
-  }
 
   @JvmStatic fun test(context: Context): String {
     val c = context.applicationContext
     val nm = c.getSystemService(NotificationManager::class.java)
-    if (!nm.areNotificationsEnabled()) return "Android отключил уведомления Mycel."
+    if (!nm.areNotificationsEnabled()) return "Разрешите уведомления Mycel в настройках Android."
     val channel = Push.messageAlertChannel(c)
-    if (Build.VERSION.SDK_INT >= 26) {
-      val importance = nm.getNotificationChannel(channel)?.importance
-      if (importance != null && importance < NotificationManager.IMPORTANCE_HIGH &&
-        Push.floatingChannel(c, channel) == null) {
-        return "Включите всплывающие уведомления в настройках Android или разрешите показ плашек поверх приложений."
-      }
+    if (Build.VERSION.SDK_INT >= 26 &&
+      nm.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) {
+      return "Включите категорию «Сообщения» в настройках уведомлений Android."
     }
     handler.removeCallbacksAndMessages(testToken)
     handler.postAtTime({
       runCatching {
-        val floating = if (FloatingMessage.canShow(c)) Push.floatingChannel(c, channel) else null
-        val text = "Проверка всплывающего уведомления"
-        val notice = NotificationCompat.Builder(c, floating ?: channel)
+        val notice = NotificationCompat.Builder(c, channel)
           .setSmallIcon(R.mipmap.ic_launcher)
           .setContentTitle("Mycel")
-          .setContentText(text)
+          .setContentText("Проверка системного уведомления")
           .setCategory(NotificationCompat.CATEGORY_MESSAGE)
           .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
           .setDefaults(NotificationCompat.DEFAULT_SOUND)
-          .setPriority(if (floating == null) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+          .setPriority(NotificationCompat.PRIORITY_HIGH)
           .setTimeoutAfter(30_000)
-        if (Build.VERSION.SDK_INT >= 26 && floating != null && nm.getNotificationChannel(channel)?.sound == null) {
-          notice.setSilent(true)
-        }
         nm.notify("test-alert", 1, notice.build())
-        if (floating != null) FloatingMessage.show(c, "Mycel", text, null)
       }
         .onFailure { Log.w("Mycel", "Could not show a test notification", it) }
     }, testToken, SystemClock.uptimeMillis() + 5_000)

@@ -69,6 +69,20 @@ object FloatingMessage {
     handler.post { clear() }
   }
 
+  fun remove(context: Context, space: String, message: String) {
+    val c = context.applicationContext
+    handler.post {
+      val remaining = previews.filterNot {
+        val target = it.target ?: return@filterNot false
+        target.getQueryParameter("space") == space && target.getQueryParameter("message") == message
+      }
+      if (remaining.size == previews.size) return@post
+      clear()
+      if (remaining.isNotEmpty() && canShow(c)) runCatching { attach(c, remaining) }
+        .onFailure { Log.w("Mycel", "Could not update floating messages", it) }
+    }
+  }
+
   private fun clear() {
     handler.removeCallbacks(timeout)
     removeBanner?.invoke()

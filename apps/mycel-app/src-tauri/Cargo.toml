@@ -34,6 +34,9 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tokio.workspace = true
 tauri-plugin-global-shortcut = "2"
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk-context = "0.1"

@@ -5,7 +5,6 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ask, message, open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
-import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 import {
   ArrowLeft, Bell, BellOff, EllipsisVertical, Camera, Check, CheckCheck, ChevronDown, ChevronUp, CircleCheck, Clock, Contact, Copy, Forward, Hash, Link, Lock as LockIcon, LogOut, MessageCircle, Mic, MicOff, Paperclip, Pencil, Phone, PhoneMissed, PhoneOff, Pin, PinOff, Plus, Reply, Search, Send,
   Settings, ShieldAlert, Smile, ShieldCheck, Trash2, UserMinus, UserPlus, ScreenShare, ScreenShareOff, Users, Video, VideoOff, X, ChevronRight, Database, Layers, Monitor, Palette, Wifi, Archive, ArchiveRestore, Smartphone, Timer, SwitchCamera,
@@ -440,7 +439,7 @@ export default function App() {
   }));
   let receivedNotificationLink = false;
   const invited = async (urls: string[] | null, launch = false) => {
-    const notification = urls?.find((u) => u.startsWith("mycel://notification?"));
+    const notification = urls?.find((u) => /^mycel:\/\/notification\/?\?/.test(u));
     if (notification) {
       if (launch && receivedNotificationLink) return;
       const params = new URL(notification).searchParams;
@@ -976,7 +975,6 @@ function AppSettings() {
   invoke<boolean>("autostart", { on: null }).then(setOn, () => {});
   const notificationSettings = async (action: "system" | "test" | "floating") => {
     try {
-      if (action === "test" && !(await isPermissionGranted())) await requestPermission();
       setNotificationHint(await invoke<string>("android_notification_settings", { action }));
     } catch (e) {
       setNotificationHint(errText(e));
@@ -997,10 +995,11 @@ function AppSettings() {
         Звук отправки сообщений
       </label>
       <Show when={android}>
-        <h3>Всплывающие уведомления</h3>
-        <button onClick={() => notificationSettings("floating")}>Разрешить показ поверх приложений</button>
-        <button onClick={() => notificationSettings("system")}>Открыть настройки Android</button>
-        <button onClick={() => notificationSettings("test")}>Проверить всплывающее уведомление</button>
+        <h3>Уведомления Android</h3>
+        <button onClick={() => notificationSettings("system")}>Настройки уведомлений и баннеров</button>
+        <p class="muted">На Xiaomi: Настройки → Уведомления и строка состояния (или Центр управления) → Всплывающие уведомления → Mycel.</p>
+        <button onClick={() => notificationSettings("test")}>Проверить системное уведомление</button>
+        <button onClick={() => notificationSettings("floating")}>Плашка Mycel поверх приложений (необязательно)</button>
         <Show when={notificationHint()}><p class="muted" role="status">{notificationHint()}</p></Show>
       </Show>
       <Show when={!android}>
@@ -1727,7 +1726,6 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     // On a wide screen the chat stays beside the list, so Back leaves the archive.
     const onBack = () => (chatOpen() && !(wide() && arch()) ? setChatOpen(false) : (setSub(""), setArch(false)));
     addEventListener("popstate", onBack);
-    if (!(await isPermissionGranted())) requestPermission();
     const onWide = () => setWide(wideQuery.matches);
     const onFocus = () => setFocused(true);
     const onBlur = () => setFocused(false);

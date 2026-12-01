@@ -9,13 +9,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, State};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(windows, target_os = "android")))]
 use tauri_plugin_notification::NotificationExt;
 
 mod directory;
 mod spaces;
 mod update;
 mod vault;
+#[cfg(windows)]
+mod windows_notifications;
 
 type R<T> = Result<T, String>;
 
@@ -271,7 +273,14 @@ fn fresh_call(ev: &Event) -> bool {
 
 /// `space`, `chat`: Android groups a chat's messages and adds Reply / Read buttons (Push.kt).
 fn notify(app: &AppHandle, space: &str, chat: &str, ev: &Event, title: String, body: String) {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(windows)]
+    if app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_minimized().unwrap_or(false) || !w.is_visible().unwrap_or(true))
+    {
+        windows_notifications::show(app, space, chat, &hex(&ev.id), &title, &body);
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         let _ = (space, chat, ev);
         if app.state::<Visible>().0.load(Ordering::Relaxed) {
@@ -314,6 +323,36 @@ fn event_notification_id(ev: &Event) -> String {
     } else {
         hex(&ev.id)
     }
+}
+
+#[cfg(target_os = "android")]
+fn removed_notification(node: &Node, ev: &Event) -> Option<String> {
+    match &ev.body {
+        EventBody::Delete { target } if node.event_removed(target).unwrap_or(false) => {
+            Some(hex(target))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn remove_notification(space: &str, message: &str) {
+    let _ = vault::with_class("org.mycel.app.Push", |env, class, ctx| {
+        use jni::objects::{JObject, JValue};
+        let space = JObject::from(env.new_string(space)?);
+        let message = JObject::from(env.new_string(message)?);
+        env.call_static_method(
+            class,
+            "removeMessage",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(ctx),
+                JValue::Object(&space),
+                JValue::Object(&message),
+            ],
+        )?;
+        Ok(())
+    });
 }
 
 #[cfg(target_os = "android")]
@@ -377,7 +416,7 @@ extern "system" fn Java_org_mycel_app_Push_tokenChanged(
 
 /// A push came and no node lives in this process (Push.kt): opens the last space with its remembered
 /// password, pulls the mailbox (which sends the Delivered receipts) and closes. Returns space, chat,
-/// title, body of each new message for Push.kt to show; null → no remembered password or it failed.
+/// message id, title, body for Push.kt. Empty title and body remove that message's notification.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 extern "system" fn Java_org_mycel_app_Push_pull<'l>(
@@ -467,7 +506,13 @@ async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Ve
                     quiet.as_mut().reset(end.min(Instant::now() + Duration::from_secs(2)));
                 }
                 Some(ev) = rx.recv() => {
-                    let chat = node.event(&ev.id).map(|e| e.0).unwrap_or(None);
+                    if let Some(message) = removed_notification(&node, &ev) {
+                        notes.push([id.to_string(), String::new(), message, String::new(), String::new()]);
+                        continue;
+                    }
+                    let Ok((chat, _)) = node.event(&ev.id) else {
+                        continue;
+                    };
                     if is_call_offer(&ev) && (!fresh_call(&ev) || node.call_busy().await) {
                         continue;
                     }
@@ -1398,7 +1443,13 @@ async fn unlock(
             if !current && !is(st.call_node()) {
                 break;
             }
-            let chat = node.event(&ev.id).map(|e| e.0).unwrap_or(None);
+            #[cfg(target_os = "android")]
+            if let Some(message) = removed_notification(&node, &ev) {
+                remove_notification(&space, &message);
+            }
+            let Ok((chat, _)) = node.event(&ev.id) else {
+                continue;
+            };
             let own = matches!(ev.body, EventBody::Call { .. })
                 && node.account_of(&ev.author_device) == node.account();
             let offer = is_call_offer(&ev);
@@ -1409,14 +1460,12 @@ async fn unlock(
                 && !st.call_node().is_ok_and(|n| n.call_id().is_some())
                 && !node.call_busy().await
                 && !st.call_node().is_ok_and(|n| n.call_id().is_some());
-            if !offer || ring {
-                // A mention notifies even in a muted chat.
-                if let Some((who, text)) = note(&node, &ev, &chat)
-                    && (!spaces::List::arrived(&root, &space, &chat_id(&chat))
-                        || node.mentions_me(&ev))
-                {
-                    notify(&app, &space, &chat_id(&chat), &ev, who, text);
-                }
+            if (!offer || ring)
+                && let Some((who, text)) = note(&node, &ev, &chat)
+                && (!spaces::List::arrived(&root, &space, &chat_id(&chat))
+                    || (!cfg!(windows) && node.mentions_me(&ev)))
+            {
+                notify(&app, &space, &chat_id(&chat), &ev, who, text);
             }
             if !current
                 && !matches!(&ev.body, EventBody::Call { call_id, .. } if node.call_id() == Some(*call_id))

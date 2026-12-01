@@ -1,4 +1,4 @@
-use mycel_core::{Node, Opts, edits_and_pins, reactions};
+use mycel_core::{Node, Opts, edits_and_pins, mycel_proto::EventBody, reactions};
 use std::time::Duration;
 
 async fn until(cond: impl Fn() -> bool) {
@@ -15,7 +15,7 @@ async fn until(cond: impl Fn() -> bool) {
 async fn edit_delete_pin_between_two_nodes() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (a, _ra) = Node::open(da.path(), "pa", &Opts::default()).await.unwrap();
-    let (b, _rb) = Node::open(db.path(), "pb", &Opts::default()).await.unwrap();
+    let (b, mut rb) = Node::open(db.path(), "pb", &Opts::default()).await.unwrap();
     a.create_space().unwrap();
     b.join(&a.invite().await.unwrap()).await.unwrap();
     until(|| a.members().len() == 2).await;
@@ -49,8 +49,20 @@ async fn edit_delete_pin_between_two_nodes() {
     until(|| !has(&a, r.id)).await;
     let x = b.send_text(&None, "spam", None).unwrap();
     until(|| has(&a, x.id)).await;
+    assert!(!b.event_removed(&x.id).unwrap());
     a.delete(x.id, true).unwrap(); // admin
-    until(|| !has(&b, x.id)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = rb.recv().await {
+            if matches!(ev.body, EventBody::Delete { target } if target == x.id) {
+                assert!(b.event_removed(&x.id).unwrap());
+                return;
+            }
+        }
+        panic!("event stream closed");
+    })
+    .await
+    .expect("delete event was not delivered");
+    assert!(!has(&b, x.id));
 
     // Delete for me only stays local.
     a.delete(m.id, false).unwrap();
