@@ -293,7 +293,7 @@ input, textarea {
 .msg.big .text { display: block; line-height: 1.15; }
 .msg.big .text .emoji { width: 1em; height: 1em; vertical-align: top; }
 .large-emoji, .large-emoji-frame, .large-emoji-art { display: inline-block; }
-.large-emoji { vertical-align: top; border-radius: 12px; }
+.large-emoji { vertical-align: top; border-radius: 12px; user-select: none; -webkit-tap-highlight-color: transparent; }
 .large-emoji[role="button"] { cursor: pointer; }
 .large-emoji:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .large-emoji-frame { position: relative; }

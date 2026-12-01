@@ -9,10 +9,12 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -82,6 +84,8 @@ object Push {
   private const val MESSAGE_ID = 4
   private const val GROUP = "mycel-messages"
   private const val MESSAGE_TAG = "message/"
+  private const val MESSAGE_CHANNEL = "msg"
+  private const val ALERT_CHANNEL = "msg-alerts"
   private val syncLock = Any()
 
   @Volatile var visible = false
@@ -139,11 +143,28 @@ object Push {
     }.getOrDefault(false)
   }
 
+  private fun messageChannel(nm: NotificationManager): String {
+    if (Build.VERSION.SDK_INT < 26) return MESSAGE_CHANNEL
+    val legacy = nm.getNotificationChannel(MESSAGE_CHANNEL) ?: return ALERT_CHANNEL
+    // Android keeps the original defaults for a channel ID. Leave user-chosen settings alone.
+    if (Build.VERSION.SDK_INT < 30 || legacy.hasUserSetImportance() || legacy.hasUserSetSound()) {
+      return MESSAGE_CHANNEL
+    }
+    return if (legacy.importance < NotificationManager.IMPORTANCE_HIGH || legacy.sound == null) {
+      ALERT_CHANNEL
+    } else {
+      MESSAGE_CHANNEL
+    }
+  }
+
   private fun channels(c: Context): NotificationManager {
     val nm = c.getSystemService(NotificationManager::class.java)
     if (Build.VERSION.SDK_INT >= 26) {
       nm.createNotificationChannels(listOf(
-        NotificationChannel("msg", "Сообщения", NotificationManager.IMPORTANCE_HIGH),
+        NotificationChannel(messageChannel(nm), "Сообщения", NotificationManager.IMPORTANCE_HIGH).apply {
+          setSound(Settings.System.DEFAULT_NOTIFICATION_URI, AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION).build())
+        },
         NotificationChannel("msg-wake", "Входящие события", NotificationManager.IMPORTANCE_HIGH).apply {
           setShowBadge(false)
         },
@@ -195,10 +216,13 @@ object Push {
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("Mycel")
       .setContentText("Новое сообщение")
+      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setDefaults(NotificationCompat.DEFAULT_ALL)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setAutoCancel(true)
       .setOnlyAlertOnce(true)
+      // The content-free wake cannot tell whether this chat is muted.
       .setSilent(true)
       .setContentIntent(open(c))
       .build())
@@ -206,7 +230,7 @@ object Push {
 
   private data class Preview(val title: CharSequence, val text: CharSequence, val target: PendingIntent?)
 
-  private fun summary(c: Context, nm: NotificationManager, previews: List<Preview>, alert: Boolean = false) {
+  private fun summary(c: Context, nm: NotificationManager, previews: List<Preview>) {
     if (previews.isEmpty()) {
       nm.cancel(SUMMARY_ID)
       return
@@ -214,19 +238,17 @@ object Push {
     val latest = previews.last()
     val style = NotificationCompat.InboxStyle().setSummaryText("Новые сообщения: ${previews.size}")
     previews.takeLast(5).asReversed().forEach { style.addLine("${it.title}: ${it.text}") }
-    nm.notify(SUMMARY_ID, NotificationCompat.Builder(c, "msg")
+    nm.notify(SUMMARY_ID, NotificationCompat.Builder(c, messageChannel(nm))
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(latest.title)
       .setContentText(latest.text)
       .setStyle(style)
       .setGroup(GROUP)
       .setGroupSummary(true)
-      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-      .setDefaults(NotificationCompat.DEFAULT_ALL)
-      .setPriority(NotificationCompat.PRIORITY_HIGH)
-      .setOnlyAlertOnce(!alert)
+      .setOnlyAlertOnce(true)
       .setContentIntent(latest.target ?: open(c))
       .build())
   }
@@ -267,7 +289,7 @@ object Push {
     nm.cancel(NOTE_ID)
     val uri = route(space, chat, message)
     val target = open(c, uri)
-    val b = NotificationCompat.Builder(c, if (message.isEmpty()) "msg-wake" else "msg")
+    val b = NotificationCompat.Builder(c, if (message.isEmpty()) "msg-wake" else messageChannel(nm))
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
       .setContentText(text)
@@ -297,15 +319,14 @@ object Push {
       .setShowsUserInterface(false)
       .build()
     val children = children(nm)
-    val isNew = children.none { it.tag == key }
     nm.notify(key, MESSAGE_ID, b.setGroup(GROUP)
-      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setOnlyAlertOnce(true)
       .setDeleteIntent(action("dismiss", PendingIntent.FLAG_IMMUTABLE))
       .addAction(reply).addAction(read)
       .build())
-    summary(c, nm, previews(children.filterNot { it.tag == key }) + Preview(title, text, target), alert = isNew)
+    summary(c, nm, previews(children.filterNot { it.tag == key }) + Preview(title, text, target))
   }
 }
 

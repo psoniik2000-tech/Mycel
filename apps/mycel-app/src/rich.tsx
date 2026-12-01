@@ -60,6 +60,7 @@ export function LargeEmoji(p: { text: string; canReplay: () => boolean }) {
     <span ref={anchor} class="large-emoji" data-kind={kind()}
       role={motionEnabled() ? "button" : undefined} tabIndex={motionEnabled() ? 0 : undefined}
       aria-label={motionEnabled() ? `${p.text} · Повторить анимацию` : undefined}
+      onMouseDown={(e) => { if (e.button === 0 && motionEnabled() && p.canReplay()) e.preventDefault(); }}
       onClick={(e) => { if (!e.shiftKey && p.canReplay()) play(); }}
       onKeyDown={(e) => {
         if ((e.key !== "Enter" && e.key !== " ") || e.repeat || !motionEnabled() || !p.canReplay()) return;
