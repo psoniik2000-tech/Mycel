@@ -974,10 +974,10 @@ function AppSettings() {
   const [msg, setMsg] = createSignal("");
   const [notificationHint, setNotificationHint] = createSignal("");
   invoke<boolean>("autostart", { on: null }).then(setOn, () => {});
-  const notificationSettings = async (test: boolean) => {
+  const notificationSettings = async (action: "system" | "test" | "floating") => {
     try {
-      if (test && !(await isPermissionGranted())) await requestPermission();
-      setNotificationHint(await invoke<string>("android_notification_settings", { test }));
+      if (action === "test" && !(await isPermissionGranted())) await requestPermission();
+      setNotificationHint(await invoke<string>("android_notification_settings", { action }));
     } catch (e) {
       setNotificationHint(errText(e));
     }
@@ -998,8 +998,9 @@ function AppSettings() {
       </label>
       <Show when={android}>
         <h3>Всплывающие уведомления</h3>
-        <button onClick={() => notificationSettings(false)}>Открыть настройки Android</button>
-        <button onClick={() => notificationSettings(true)}>Проверить всплывающее уведомление</button>
+        <button onClick={() => notificationSettings("floating")}>Разрешить показ поверх приложений</button>
+        <button onClick={() => notificationSettings("system")}>Открыть настройки Android</button>
+        <button onClick={() => notificationSettings("test")}>Проверить всплывающее уведомление</button>
         <Show when={notificationHint()}><p class="muted" role="status">{notificationHint()}</p></Show>
       </Show>
       <Show when={!android}>

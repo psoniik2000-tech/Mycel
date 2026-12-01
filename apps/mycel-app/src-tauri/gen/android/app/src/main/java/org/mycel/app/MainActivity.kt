@@ -28,6 +28,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     Push.visible = true
+    FloatingMessage.dismiss()
     runCatching { Push.clearFallback(this) }
       .onFailure { Log.w("Mycel", "Could not clear old notifications", it) }
     if (!requestedNodeService) {

@@ -2319,13 +2319,18 @@ fn vibrate(ms: u32) {
 }
 
 #[tauri::command]
-fn android_notification_settings(test: bool) -> R<String> {
+fn android_notification_settings(action: String) -> R<String> {
     #[cfg(target_os = "android")]
     return vault::with_class("org.mycel.app.NotificationSettings", |env, class, ctx| {
         use jni::objects::{JString, JValue};
         let args = [JValue::Object(ctx)];
-        if !test {
-            env.call_static_method(class, "open", "(Landroid/content/Context;)V", &args)?;
+        if action != "test" {
+            let method = if action == "floating" {
+                "openFloating"
+            } else {
+                "open"
+            };
+            env.call_static_method(class, method, "(Landroid/content/Context;)V", &args)?;
             return Ok(String::new());
         }
         let message: JString = env
@@ -2341,7 +2346,7 @@ fn android_notification_settings(test: bool) -> R<String> {
     });
     #[cfg(not(target_os = "android"))]
     {
-        let _ = test;
+        let _ = action;
         Err("Настройки уведомлений доступны на Android".into())
     }
 }

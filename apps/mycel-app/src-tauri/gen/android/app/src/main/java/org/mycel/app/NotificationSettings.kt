@@ -17,6 +17,8 @@ object NotificationSettings {
   private val handler = Handler(Looper.getMainLooper())
   private val testToken = Any()
 
+  @JvmStatic fun openFloating(context: Context) = FloatingMessage.openSettings(context)
+
   @JvmStatic fun open(context: Context) {
     val packageName = context.packageName
     val intent = if (Build.VERSION.SDK_INT >= 26) {
@@ -45,8 +47,9 @@ object NotificationSettings {
     val channel = Push.messageAlertChannel(c)
     if (Build.VERSION.SDK_INT >= 26) {
       val importance = nm.getNotificationChannel(channel)?.importance
-      if (importance != null && importance < NotificationManager.IMPORTANCE_HIGH) {
-        return "Откройте настройки Android и включите всплывающие уведомления для сообщений Mycel."
+      if (importance != null && importance < NotificationManager.IMPORTANCE_HIGH &&
+        !Push.floatingEnabled(c, channel)) {
+        return "Включите всплывающие уведомления в настройках Android или разрешите показ плашек поверх приложений."
       }
     }
     val notice = NotificationCompat.Builder(c, channel)
@@ -61,7 +64,12 @@ object NotificationSettings {
       .build()
     handler.removeCallbacksAndMessages(testToken)
     handler.postAtTime({
-      runCatching { nm.notify("test-alert", 1, notice) }
+      runCatching {
+        nm.notify("test-alert", 1, notice)
+        if (Push.floatingEnabled(c, channel)) {
+          FloatingMessage.show(c, "Mycel", "Проверка всплывающего уведомления", null)
+        }
+      }
         .onFailure { Log.w("Mycel", "Could not show a test notification", it) }
     }, testToken, SystemClock.uptimeMillis() + 5_000)
     return "Откройте другое приложение или домашний экран. Уведомление придёт через 5 секунд."

@@ -140,7 +140,8 @@ object Push {
         show(c, messages[i], messages[i + 1], messages[i + 2], messages[i + 3], messages[i + 4])
       }
       true
-    }.getOrDefault(false)
+    }.onFailure { Log.w("Mycel", "Could not pull Android message notifications", it) }
+      .getOrDefault(false)
   }
 
   private fun messageChannel(nm: NotificationManager): String {
@@ -177,6 +178,14 @@ object Push {
   }
 
   fun messageAlertChannel(c: Context): String = messageChannel(channels(c))
+
+  fun floatingEnabled(c: Context, channel: String): Boolean {
+    if (!Settings.canDrawOverlays(c)) return false
+    val nm = c.getSystemService(NotificationManager::class.java)
+    return Build.VERSION.SDK_INT < 26 ||
+      (nm.getNotificationChannel(channel)?.importance ?: NotificationManager.IMPORTANCE_NONE) >=
+        NotificationManager.IMPORTANCE_DEFAULT
+  }
 
   private fun route(space: String, chat: String, message: String): Uri =
     Uri.Builder().scheme("mycel").authority("notification")
@@ -255,11 +264,16 @@ object Push {
       .build())
   }
 
-  private fun messages(nm: NotificationManager): List<StatusBarNotification> = nm.activeNotifications
-    .filter { it.id == MESSAGE_ID && it.tag?.startsWith(MESSAGE_TAG) == true }
-    .sortedBy { it.postTime }
+  // Count only children present in the shade, never the foreground-service notice or a wake hint.
+  private fun children(nm: NotificationManager): List<StatusBarNotification> = runCatching {
+    nm.activeNotifications
+      .filter { it.id == MESSAGE_ID && it.tag?.startsWith(MESSAGE_TAG) == true }
+      .sortedBy { it.postTime }
+  }.onFailure { Log.w("Mycel", "Could not read active message notifications", it) }
+    .getOrDefault(emptyList())
 
   private fun previews(notes: List<StatusBarNotification>): List<Preview> = notes.mapNotNull {
+    if (it.notification.group != GROUP) return@mapNotNull null
     val extras = it.notification.extras
     val title = extras.getCharSequence(Notification.EXTRA_TITLE) ?: return@mapNotNull null
     Preview(title, extras.getCharSequence(Notification.EXTRA_TEXT) ?: "", it.notification.contentIntent)
@@ -270,27 +284,27 @@ object Push {
   @JvmStatic @Synchronized fun clearChat(c: Context, space: String, chat: String) {
     val nm = c.getSystemService(NotificationManager::class.java)
     val prefix = tag(space, chat, "")
-    val notes = messages(nm)
-    notes.filter { it.tag.startsWith(prefix) }
+    val children = children(nm)
+    children.filter { it.tag.startsWith(prefix) }
       .forEach { nm.cancel(it.tag, MESSAGE_ID) }
-    summary(c, nm, previews(notes.filter { it.notification.group == GROUP && !it.tag.startsWith(prefix) }))
+    summary(c, nm, previews(children.filterNot { it.tag.startsWith(prefix) }))
   }
 
   @Synchronized fun remove(c: Context, space: String, chat: String, message: String) {
     val nm = c.getSystemService(NotificationManager::class.java)
     val key = tag(space, chat, message)
     nm.cancel(key, MESSAGE_ID)
-    summary(c, nm, previews(messages(nm).filter { it.notification.group == GROUP && it.tag != key }))
+    summary(c, nm, previews(children(nm).filterNot { it.tag == key }))
   }
 
-  /** One native notification per message lets Android expose a separate direct reply for each. */
+  /** One native child per message lets Android expose a separate direct reply for each. */
   @JvmStatic @Synchronized fun show(c: Context, space: String, chat: String, message: String, title: String, text: String) {
     if (foreground(c)) return
     val nm = channels(c)
-    nm.cancel(NOTE_ID)
     val uri = route(space, chat, message)
     val target = open(c, uri)
-    val b = NotificationCompat.Builder(c, if (message.isEmpty()) "msg-wake" else messageChannel(nm))
+    val channel = if (message.isEmpty()) "msg-wake" else messageChannel(nm)
+    val b = NotificationCompat.Builder(c, channel)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
       .setContentText(text)
@@ -302,14 +316,11 @@ object Push {
       .setContentIntent(target)
     if (message.isEmpty()) {
       nm.notify("call", NOTE_ID, b.setCategory(NotificationCompat.CATEGORY_CALL).build())
+      clearWake(c)
       return
     }
 
     val key = tag(space, chat, message)
-    val previous = messages(nm)
-    val existing = previous.firstOrNull { it.tag == key }
-    val grouped = existing?.notification?.group == GROUP
-    if (grouped) b.setGroup(GROUP).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
     fun action(action: String, flag: Int) = PendingIntent.getBroadcast(c, 0,
       Intent(c, ActionReceiver::class.java).setData(uri).setAction(action)
         .putExtra("space", space).putExtra("chat", chat).putExtra("message", message),
@@ -323,32 +334,22 @@ object Push {
       .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
       .setShowsUserInterface(false)
       .build()
-    // Alert while standalone so the system can show a heads-up above the current app.
-    nm.notify(key, MESSAGE_ID, b.setCategory(NotificationCompat.CATEGORY_MESSAGE)
+    val children = children(nm)
+    val fresh = children.none { it.tag == key }
+    nm.notify(key, MESSAGE_ID, b.setGroup(GROUP)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setOnlyAlertOnce(true)
       .setDeleteIntent(action("dismiss", PendingIntent.FLAG_IMMUTABLE))
       .addAction(reply).addAction(read)
       .build())
-    if (existing != null) {
-      if (grouped) {
-        val others = previous.filter { it.notification.group == GROUP && it.tag != key }
-        summary(c, nm, previews(others) + Preview(title, text, target))
-      }
-      return
-    }
-    // Move only past notifications into the shade group. Reuse their exact reply actions.
-    for (old in previous) {
-      if (old.notification.group == GROUP) continue
-      val updated = Notification.Builder.recoverBuilder(c, old.notification)
-        .setGroup(GROUP)
-        .setOnlyAlertOnce(true)
-        .apply {
-          if (Build.VERSION.SDK_INT >= 26) setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
-        }
-        .build()
-      nm.notify(old.tag, MESSAGE_ID, updated)
-    }
-    summary(c, nm, previews(previous))
+    clearWake(c)
+    runCatching {
+      summary(c, nm, previews(children.filterNot { it.tag == key }) + Preview(title, text, target))
+    }.onFailure { Log.w("Mycel", "Could not update the message notification group", it) }
+    if (fresh) runCatching {
+      if (floatingEnabled(c, channel)) FloatingMessage.show(c, title, text, uri)
+    }.onFailure { Log.w("Mycel", "Could not request a floating message", it) }
   }
 }
 
