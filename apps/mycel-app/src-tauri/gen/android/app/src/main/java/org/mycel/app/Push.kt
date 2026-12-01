@@ -176,6 +176,8 @@ object Push {
     return nm
   }
 
+  fun messageAlertChannel(c: Context): String = messageChannel(channels(c))
+
   private fun route(space: String, chat: String, message: String): Uri =
     Uri.Builder().scheme("mycel").authority("notification")
       .appendQueryParameter("space", space).appendQueryParameter("chat", chat)
@@ -253,8 +255,7 @@ object Push {
       .build())
   }
 
-  // Count only children present in the shade, never the foreground-service notice or a wake hint.
-  private fun children(nm: NotificationManager): List<StatusBarNotification> = nm.activeNotifications
+  private fun messages(nm: NotificationManager): List<StatusBarNotification> = nm.activeNotifications
     .filter { it.id == MESSAGE_ID && it.tag?.startsWith(MESSAGE_TAG) == true }
     .sortedBy { it.postTime }
 
@@ -269,20 +270,20 @@ object Push {
   @JvmStatic @Synchronized fun clearChat(c: Context, space: String, chat: String) {
     val nm = c.getSystemService(NotificationManager::class.java)
     val prefix = tag(space, chat, "")
-    val children = children(nm)
-    children.filter { it.tag.startsWith(prefix) }
+    val notes = messages(nm)
+    notes.filter { it.tag.startsWith(prefix) }
       .forEach { nm.cancel(it.tag, MESSAGE_ID) }
-    summary(c, nm, previews(children.filterNot { it.tag.startsWith(prefix) }))
+    summary(c, nm, previews(notes.filter { it.notification.group == GROUP && !it.tag.startsWith(prefix) }))
   }
 
   @Synchronized fun remove(c: Context, space: String, chat: String, message: String) {
     val nm = c.getSystemService(NotificationManager::class.java)
     val key = tag(space, chat, message)
     nm.cancel(key, MESSAGE_ID)
-    summary(c, nm, previews(children(nm).filterNot { it.tag == key }))
+    summary(c, nm, previews(messages(nm).filter { it.notification.group == GROUP && it.tag != key }))
   }
 
-  /** One native child per message lets Android expose a separate direct reply for each. */
+  /** One native notification per message lets Android expose a separate direct reply for each. */
   @JvmStatic @Synchronized fun show(c: Context, space: String, chat: String, message: String, title: String, text: String) {
     if (foreground(c)) return
     val nm = channels(c)
@@ -305,6 +306,10 @@ object Push {
     }
 
     val key = tag(space, chat, message)
+    val previous = messages(nm)
+    val existing = previous.firstOrNull { it.tag == key }
+    val grouped = existing?.notification?.group == GROUP
+    if (grouped) b.setGroup(GROUP).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
     fun action(action: String, flag: Int) = PendingIntent.getBroadcast(c, 0,
       Intent(c, ActionReceiver::class.java).setData(uri).setAction(action)
         .putExtra("space", space).putExtra("chat", chat).putExtra("message", message),
@@ -318,15 +323,32 @@ object Push {
       .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
       .setShowsUserInterface(false)
       .build()
-    val children = children(nm)
-    nm.notify(key, MESSAGE_ID, b.setGroup(GROUP)
-      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
-      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+    // Alert while standalone so the system can show a heads-up above the current app.
+    nm.notify(key, MESSAGE_ID, b.setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setOnlyAlertOnce(true)
       .setDeleteIntent(action("dismiss", PendingIntent.FLAG_IMMUTABLE))
       .addAction(reply).addAction(read)
       .build())
-    summary(c, nm, previews(children.filterNot { it.tag == key }) + Preview(title, text, target))
+    if (existing != null) {
+      if (grouped) {
+        val others = previous.filter { it.notification.group == GROUP && it.tag != key }
+        summary(c, nm, previews(others) + Preview(title, text, target))
+      }
+      return
+    }
+    // Move only past notifications into the shade group. Reuse their exact reply actions.
+    for (old in previous) {
+      if (old.notification.group == GROUP) continue
+      val updated = Notification.Builder.recoverBuilder(c, old.notification)
+        .setGroup(GROUP)
+        .setOnlyAlertOnce(true)
+        .apply {
+          if (Build.VERSION.SDK_INT >= 26) setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+        }
+        .build()
+      nm.notify(old.tag, MESSAGE_ID, updated)
+    }
+    summary(c, nm, previews(previous))
   }
 }
 

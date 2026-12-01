@@ -972,7 +972,16 @@ const installUpdate = async (r: Release) => {
 function AppSettings() {
   const [on, setOn] = createSignal(false);
   const [msg, setMsg] = createSignal("");
+  const [notificationHint, setNotificationHint] = createSignal("");
   invoke<boolean>("autostart", { on: null }).then(setOn, () => {});
+  const notificationSettings = async (test: boolean) => {
+    try {
+      if (test && !(await isPermissionGranted())) await requestPermission();
+      setNotificationHint(await invoke<string>("android_notification_settings", { test }));
+    } catch (e) {
+      setNotificationHint(errText(e));
+    }
+  };
   const check = () => {
     setMsg("Проверяю…");
     checkUpdate().then((r) => {
@@ -987,6 +996,12 @@ function AppSettings() {
         <input type="checkbox" checked={messageSound()} onChange={(e) => setMessageSound(e.currentTarget.checked)} />
         Звук отправки сообщений
       </label>
+      <Show when={android}>
+        <h3>Всплывающие уведомления</h3>
+        <button onClick={() => notificationSettings(false)}>Открыть настройки Android</button>
+        <button onClick={() => notificationSettings(true)}>Проверить всплывающее уведомление</button>
+        <Show when={notificationHint()}><p class="muted" role="status">{notificationHint()}</p></Show>
+      </Show>
       <Show when={!android}>
         <label class="check">
           <input type="checkbox" checked={on()} onChange={(e) => invoke<boolean>("autostart", { on: e.currentTarget.checked }).then(setOn, (err) => alert(errText(err)))} />

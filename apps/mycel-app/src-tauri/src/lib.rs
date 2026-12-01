@@ -2318,6 +2318,34 @@ fn vibrate(ms: u32) {
     let _ = ms;
 }
 
+#[tauri::command]
+fn android_notification_settings(test: bool) -> R<String> {
+    #[cfg(target_os = "android")]
+    return vault::with_class("org.mycel.app.NotificationSettings", |env, class, ctx| {
+        use jni::objects::{JString, JValue};
+        let args = [JValue::Object(ctx)];
+        if !test {
+            env.call_static_method(class, "open", "(Landroid/content/Context;)V", &args)?;
+            return Ok(String::new());
+        }
+        let message: JString = env
+            .call_static_method(
+                class,
+                "test",
+                "(Landroid/content/Context;)Ljava/lang/String;",
+                &args,
+            )?
+            .l()?
+            .into();
+        Ok(env.get_string(&message)?.into())
+    });
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = test;
+        Err("Настройки уведомлений доступны на Android".into())
+    }
+}
+
 /// Voice note by the system recorder (Voice.kt), Android only: starts at once; returns the mime type.
 #[tauri::command]
 fn voice_start() -> R<String> {
@@ -3130,6 +3158,7 @@ pub fn run() {
             ptt_key,
             save_download,
             vibrate,
+            android_notification_settings,
             status,
             unlock,
             backup,
