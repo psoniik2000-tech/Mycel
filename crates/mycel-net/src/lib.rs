@@ -6,7 +6,7 @@ use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, TransportAddr, Watcher};
 use mycel_proto::SyncMsg;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -53,6 +53,8 @@ pub struct Net {
     fallback_on: Arc<AtomicBool>,
     /// Gets the peer of every cached sync connection that closed (`on_lost`).
     lost: Arc<Mutex<Option<mpsc::UnboundedSender<EndpointId>>>>,
+    /// Bytes of sync messages written (`bytes_sent`).
+    sent: Arc<AtomicU64>,
 }
 
 impl Net {
@@ -99,6 +101,7 @@ impl Net {
             })),
             fallback_on: Arc::new(AtomicBool::new(n0)),
             lost: Default::default(),
+            sent: Default::default(),
         };
         let n = net.clone();
         tokio::spawn(async move {
@@ -252,6 +255,11 @@ impl Net {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.ep.online()).await;
     }
 
+    /// Bytes of sync messages sent so far (retries counted again).
+    pub fn bytes_sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
     /// One uni stream per message; the stream end is the frame boundary.
     pub async fn send(&self, to: EndpointAddr, msg: &SyncMsg) -> Result<()> {
         let bytes = postcard::to_allocvec(msg)?;
@@ -259,6 +267,7 @@ impl Net {
             bytes.len() <= MAX_MSG,
             "sync message exceeds the stream limit"
         );
+        self.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let cached = self.conns.lock().unwrap().get(&to.id).cloned();
         if let Some(conn) = cached {
             // A cached connection can be half-dead (phone switched network, VPN): the write

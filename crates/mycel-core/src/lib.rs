@@ -524,6 +524,8 @@ pub struct Node {
     /// The app is on screen (`set_active`).
     active: std::sync::atomic::AtomicBool,
     sync_wake: Arc<tokio::sync::Notify>,
+    /// Peers that sent us a `Digest`: they get only that, a full `Have` once digests differ.
+    digest_peers: Mutex<HashSet<[u8; 32]>>,
     recover_wake: Arc<tokio::sync::Notify>,
 }
 
@@ -661,6 +663,7 @@ impl Node {
             typing_sent: Default::default(),
             active: Default::default(),
             sync_wake: Default::default(),
+            digest_peers: Default::default(),
             recover_wake: Default::default(),
         });
         let (tx, rx) = mpsc::channel(256);
@@ -746,7 +749,6 @@ impl Node {
         }
         // Again once a relay is up (so peers learn our relay address), then every minute:
         // a sync that failed at start (peer offline, relay not up yet) must not wait for a restart.
-        // shortcut: full Have list each time; Negentropy or "since" ids when histories grow.
         let weak = Arc::downgrade(&node);
         let wake = node.sync_wake.clone();
         let wait_relay = opts.n0 || !relays.is_empty();
@@ -852,6 +854,11 @@ impl Node {
     /// The relay peers in other networks reach us through right now, if any.
     pub fn home_relay(&self) -> Option<String> {
         self.net.addr().relay_urls().next().map(|u| u.to_string())
+    }
+
+    /// Bytes of sync messages this node has sent (tests watch sync traffic with it).
+    pub fn bytes_sent(&self) -> u64 {
+        self.net.bytes_sent()
     }
 
     pub fn device_id(&self) -> [u8; 32] {
@@ -2628,20 +2635,18 @@ impl Node {
             if only.is_some_and(|o| *o.as_bytes() != id) {
                 continue;
             }
-            let ids = envs
-                .iter()
-                .filter(|(_, g, version)| {
-                    sees(g, &id)
-                        && (*version != dir::offline::SNAPSHOT_VERSION || mine.contains(&id))
-                })
-                .map(|(i, _, _)| *i)
-                .collect();
+            let ids = have_ids(&envs, &sees, &id, mine.contains(&id));
             let to = vec![p];
             self.broadcast(to.clone(), SyncMsg::Peers(self.peer_list(&st, &id)?));
             if let Some(m) = st.presence_msg(&id, me, online)? {
                 self.broadcast(to.clone(), m);
             }
-            self.broadcast(to, SyncMsg::Have { ids, reply: true });
+            // Older apps skip the Digest, so they keep getting the full list.
+            let digest = SyncMsg::Digest(digest(&ids));
+            if !self.digest_peers.lock().unwrap().contains(&id) {
+                self.broadcast(to.clone(), SyncMsg::Have { ids, reply: true });
+            }
+            self.broadcast(to, digest);
         }
         Ok(())
     }
@@ -3088,15 +3093,23 @@ impl Node {
                     if let Some(m) = st.presence_msg(&who, me, online)? {
                         self.broadcast(to.clone(), m);
                     }
-                    let ids = st
-                        .env_groups()?
-                        .into_iter()
-                        .filter(|(_, g, version)| {
-                            sees(g, &who) && (*version != dir::offline::SNAPSHOT_VERSION || own)
-                        })
-                        .map(|(i, _, _)| i)
-                        .collect();
+                    let ids = have_ids(&st.env_groups()?, &sees, &who, own);
                     self.broadcast(to, SyncMsg::Have { ids, reply: false });
+                }
+            }
+            SyncMsg::Digest(theirs) => {
+                self.digest_peers.lock().unwrap().insert(who);
+                let own = st.mine(me)?.contains(&who);
+                let ids = have_ids(&st.env_groups()?, &st.audience()?, &who, own);
+                // As a `Have { reply: true }` would: addresses and presence back, history on a mismatch.
+                let to = vec![st.store.peer(from.as_bytes())?];
+                self.broadcast(to.clone(), SyncMsg::Peers(self.peer_list(&st, &who)?));
+                let online = self.active.load(Ordering::Relaxed);
+                if let Some(m) = st.presence_msg(&who, me, online)? {
+                    self.broadcast(to.clone(), m);
+                }
+                if digest(&ids) != theirs {
+                    self.broadcast(to, SyncMsg::Have { ids, reply: true });
                 }
             }
             SyncMsg::Peers(list) => self.add_peers(&st, &list)?,
@@ -3369,6 +3382,30 @@ fn is_incoming(b: &EventBody) -> bool {
                 ..
             }
         )
+}
+
+/// Ids of our envelopes `peer` may get: its chats' ones, snapshots only for our own devices.
+fn have_ids(
+    envs: &[EnvelopeIndex],
+    sees: &impl Fn(&[u8; 32], &[u8; 32]) -> bool,
+    peer: &[u8; 32],
+    own: bool,
+) -> Vec<[u8; 32]> {
+    envs.iter()
+        .filter(|(_, g, v)| sees(g, peer) && (*v != dir::offline::SNAPSHOT_VERSION || own))
+        .map(|(i, _, _)| *i)
+        .collect()
+}
+
+/// Order-independent summary of an id set (`SyncMsg::Digest`).
+fn digest(ids: &[[u8; 32]]) -> [u8; 32] {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    let mut h = blake3::Hasher::new();
+    for id in &sorted {
+        h.update(id);
+    }
+    *h.finalize().as_bytes()
 }
 
 /// Keep backfill streams short enough to acknowledge on a slow mobile link, in MLS epoch order.
