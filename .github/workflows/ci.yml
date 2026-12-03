@@ -3,12 +3,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Windows tests are the slowest job: only for release commits ("Mycel X.Y.Z: ...") or a manual run.
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Mycel ')) && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

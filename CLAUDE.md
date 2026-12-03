@@ -13,3 +13,4 @@
 - Cargo workspace, крейты в `crates/`, приложение в `apps/mycel-app` (структура — §13).
 - Перед коммитом: `cargo fmt`, `cargo clippy`, `cargo test` для затронутых крейтов.
 - Мусор сборки держит под 15 ГБ (debug-кэш с OpenSSL переживает очистку) задача Windows `MycelClean` (`scripts\clean.ps1`, каждые 15 мин; поставить заново: `scripts\install-clean-task.ps1`). Сессия в worktree после push в main удаляет свой worktree (`git worktree remove --force`).
+- CI: тесты на Windows (самая долгая задача) идут только для релизного коммита (сообщение начинается с `Mycel X.Y.Z:`) или ручного запуска (`gh workflow run CI`). Обычные коммиты так не называть.
