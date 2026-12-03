@@ -218,8 +218,7 @@ impl Access {
     }
 }
 
-fn auth_msg(method: &str, path: &str, ts: u64, body: &[u8]) -> Vec<u8> {
-    let h = Hash::new(body);
+fn auth_msg(method: &str, path: &str, ts: u64, h: Hash) -> Vec<u8> {
     postcard::to_allocvec(&(b"mycel-http", method, path, ts, h.as_bytes())).expect("serializes")
 }
 
@@ -231,8 +230,17 @@ pub(crate) fn sign(
     path: &str,
     body: &[u8],
 ) -> Vec<(&'static str, String)> {
+    sign_hash(key, method, path, Hash::new(body))
+}
+
+pub(crate) fn sign_hash(
+    key: &SecretKey,
+    method: &str,
+    path: &str,
+    hash: Hash,
+) -> Vec<(&'static str, String)> {
     let ts = crate::now_ms().unwrap_or(0);
-    let sig = sign_bytes(key, &auth_msg(method, path, ts, body));
+    let sig = sign_bytes(key, &auth_msg(method, path, ts, hash));
     vec![
         ("x-mycel-key", HEXLOWER.encode(key.public().as_bytes())),
         ("x-mycel-ts", ts.to_string()),
@@ -263,7 +271,7 @@ fn signer(h: &http::HeaderMap, method: &str, path: &str, body: &[u8]) -> Result<
         .decode(get("x-mycel-sig").unwrap_or("").as_bytes())
         .context("bad signature")?;
     ensure!(
-        verify_bytes(&key, &auth_msg(method, path, ts, body), &sig),
+        verify_bytes(&key, &auth_msg(method, path, ts, Hash::new(body)), &sig),
         "bad signature"
     );
     Ok(Some(key))

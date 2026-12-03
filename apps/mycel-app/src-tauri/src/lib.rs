@@ -197,7 +197,10 @@ struct Visible(AtomicBool);
 fn shown(app: &AppHandle, v: bool) {
     app.state::<Visible>().0.store(v, Ordering::Relaxed);
     if let Ok(n) = app.state::<App>().node() {
-        tauri::async_runtime::spawn(async move { n.set_active(v) });
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            n.set_active(app.state::<Visible>().0.load(Ordering::Relaxed));
+        });
     }
 }
 
@@ -379,6 +382,18 @@ fn clear_chat_notifications(space: &str, chat: &str) {
 #[cfg(target_os = "android")]
 static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_mycel_app_Push_activityVisibilityChanged(
+    _env: jni::JNIEnv<'_>,
+    _cls: jni::objects::JClass<'_>,
+    visible: jni::sys::jboolean,
+) {
+    if let Some(app) = APP.get() {
+        shown(app, visible != 0);
+    }
+}
+
 /// A push came (Push.kt). A space open in this process pulls now: it shows the message itself and
 /// confirms delivery. 0 → no node here, 1 → sync finished, 2 → retry after timeout.
 #[cfg(target_os = "android")]
@@ -422,31 +437,50 @@ extern "system" fn Java_org_mycel_app_Push_tokenChanged(
 extern "system" fn Java_org_mycel_app_Push_pull<'l>(
     mut env: jni::JNIEnv<'l>,
     _cls: jni::objects::JClass<'l>,
+    ctx: jni::objects::JObject<'l>,
     root: jni::objects::JString<'l>,
     cache: jni::objects::JString<'l>,
-) -> jni::sys::jobjectArray {
+) -> jni::sys::jboolean {
     let res = (|| {
+        use jni::objects::JValue;
         let root = PathBuf::from(String::from(env.get_string(&root).ok()?));
         let cache = String::from(env.get_string(&cache).ok()?);
         tmpdir(cache);
         let list = spaces::List::load(&root).ok()?;
         let id = list.last.clone()?;
         let pw = vault::load_in(&mut env, &root, &id)?;
-        let notes = tauri::async_runtime::block_on(pull(&root, &id, &pw, &list))?;
-        let s = env.find_class("java/lang/String").ok()?;
-        let arr = env
-            .new_object_array(5 * notes.len() as i32, s, jni::objects::JObject::null())
-            .ok()?;
-        for (i, t) in notes.into_iter().flatten().enumerate() {
-            let t = env.new_string(t).ok()?;
-            env.set_object_array_element(&arr, i as i32, t).ok()?;
-        }
-        Some(arr.into_raw())
+        Some(tauri::async_runtime::block_on(pull(
+            &root,
+            &id,
+            &pw,
+            &list,
+            |chat, message, title, text| {
+                let result = env.with_local_frame(8, |env| {
+                let space = env.new_string(&id)?;
+                let chat = env.new_string(chat)?;
+                let message = env.new_string(message)?;
+                let title = env.new_string(title)?;
+                let text = env.new_string(text)?;
+                env.call_static_method(
+                    "org/mycel/app/Push",
+                    "reportPulled",
+                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                    &[JValue::Object(&ctx), JValue::Object(&space), JValue::Object(&chat),
+                      JValue::Object(&message), JValue::Object(&title), JValue::Object(&text)],
+                )?;
+                Ok::<_, jni::errors::Error>(())
+            });
+                if result.is_err() {
+                    let _ = env.exception_clear();
+                }
+                result.is_ok()
+            },
+        )))
     })();
     if res.is_none() {
         let _ = env.exception_clear();
     }
-    res.unwrap_or(std::ptr::null_mut())
+    u8::from(res.unwrap_or(false))
 }
 
 #[cfg(target_os = "android")]
@@ -482,14 +516,21 @@ async fn open_bg(
     Some((node, rx))
 }
 
-/// A bounded mailbox pull for Android's background worker.
-/// None if the mailbox could not be checked and no messages arrived.
+/// A bounded mailbox pull for Android's background worker. Report events as they arrive.
 #[cfg(target_os = "android")]
-async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Vec<[String; 5]>> {
+async fn pull(
+    root: &Path,
+    id: &str,
+    pw: &str,
+    list: &spaces::List,
+    mut report: impl FnMut(&str, &str, &str, &str) -> bool,
+) -> bool {
     use tokio::time::{Duration, Instant, sleep_until};
     let end = Instant::now() + Duration::from_secs(8);
-    let (node, mut rx) = open_bg(root, id, pw, list, end).await?;
-    let mut notes = vec![];
+    let Some((node, mut rx)) = open_bg(root, id, pw, list, end).await else {
+        return false;
+    };
+    let mut notified = false;
     // Something of a muted chat came: no content-free notice for it either.
     let mut muted = false;
     let done = {
@@ -507,7 +548,7 @@ async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Ve
                 }
                 Some(ev) = rx.recv() => {
                     if let Some(message) = removed_notification(&node, &ev) {
-                        notes.push([id.to_string(), String::new(), message, String::new(), String::new()]);
+                        notified |= report("", &message, "", "");
                         continue;
                     }
                     let Ok((chat, _)) = node.event(&ev.id) else {
@@ -521,7 +562,7 @@ async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Ve
                         {
                             muted = true;
                         } else {
-                            notes.push([id.to_string(), chat_id(&chat), event_notification_id(&ev), title, body]);
+                            notified |= report(&chat_id(&chat), &event_notification_id(&ev), &title, &body);
                         }
                     }
                 }
@@ -531,7 +572,7 @@ async fn pull(root: &Path, id: &str, pw: &str, list: &spaces::List) -> Option<Ve
         polled.unwrap_or(false)
     };
     node.close().await;
-    (done || muted || !notes.is_empty()).then_some(notes)
+    done || muted || notified
 }
 
 /// A notification's Reply (`text`) or Read (`text` null) button (Push.kt): through the node open in
@@ -1393,6 +1434,9 @@ async fn unlock(
     if let Ok(t) = std::fs::read_to_string(root.join("push_token")) {
         node.set_push_token(t.trim().to_string());
     }
+    #[cfg(target_os = "android")]
+    node.set_active(can_auto_read(&app));
+    #[cfg(not(target_os = "android"))]
     node.set_active(app.state::<Visible>().0.load(Ordering::Relaxed));
     let in_space = node.admin().is_ok();
     let archive = archive_only(&root, &id, &node)?;
@@ -1829,9 +1873,45 @@ async fn history(st: State<'_, App>, chat: String) -> R<Vec<Msg>> {
     chat_msgs(n, &chat, &profiles)
 }
 
-/// The chat is open and the window visible: Read receipt up to its newest message (§7.4).
+fn can_auto_read(app: &AppHandle) -> bool {
+    #[cfg(desktop)]
+    return app.get_webview_window("main").is_some_and(|w| {
+        w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(true)
+            && w.is_focused().unwrap_or(false)
+    });
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        let mut foreground = false;
+        let _ = vault::with_class("org.mycel.app.Push", |env, class, ctx| {
+            foreground = env
+                .call_static_method(
+                    class,
+                    "isForeground",
+                    "(Landroid/content/Context;)Z",
+                    &[jni::objects::JValue::Object(ctx)],
+                )?
+                .z()?;
+            Ok(())
+        });
+        foreground
+    }
+    #[cfg(all(not(desktop), not(target_os = "android")))]
+    return app.state::<Visible>().0.load(Ordering::Relaxed);
+}
+
+/// A visible chat or an explicit action sends a Read receipt (§7.4).
 #[tauri::command]
-async fn mark_read(st: State<'_, App>, chat: String) -> R<()> {
+async fn mark_read(
+    app: AppHandle,
+    st: State<'_, App>,
+    chat: String,
+    automatic: Option<bool>,
+) -> R<()> {
+    if automatic.unwrap_or(false) && !can_auto_read(&app) {
+        return Ok(());
+    }
     let (n, space) = st.open()?;
     n.mark_read(&chat_of(&n, &chat)?).map_err(err)?;
     #[cfg(target_os = "android")]
@@ -2373,7 +2453,7 @@ fn android_notification_settings(action: String) -> R<String> {
     return vault::with_class("org.mycel.app.NotificationSettings", |env, class, ctx| {
         use jni::objects::{JString, JValue};
         let args = [JValue::Object(ctx)];
-        if action != "test" {
+        if !matches!(action.as_str(), "test" | "backgroundStatus") {
             let method = if action == "floating" {
                 "openFloating"
             } else {
@@ -2385,7 +2465,7 @@ fn android_notification_settings(action: String) -> R<String> {
         let message: JString = env
             .call_static_method(
                 class,
-                "test",
+                &action,
                 "(Landroid/content/Context;)Ljava/lang/String;",
                 &args,
             )?
@@ -2397,6 +2477,29 @@ fn android_notification_settings(action: String) -> R<String> {
     {
         let _ = action;
         Err("Настройки уведомлений доступны на Android".into())
+    }
+}
+
+#[tauri::command]
+fn android_background_mode(enabled: Option<bool>) -> R<bool> {
+    #[cfg(target_os = "android")]
+    return vault::with_class("org.mycel.app.NotificationSettings", |env, class, ctx| {
+        use jni::objects::JValue;
+        env.call_static_method(
+            class,
+            "backgroundMode",
+            "(Landroid/content/Context;I)Z",
+            &[
+                JValue::Object(ctx),
+                JValue::Int(enabled.map(i32::from).unwrap_or(-1)),
+            ],
+        )?
+        .z()
+    });
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = enabled;
+        Ok(false)
     }
 }
 
@@ -3213,6 +3316,7 @@ pub fn run() {
             save_download,
             vibrate,
             android_notification_settings,
+            android_background_mode,
             status,
             unlock,
             backup,

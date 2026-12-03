@@ -20,19 +20,26 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import androidx.work.Configuration
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ForegroundInfo
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailabilityLight
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /** Initializes Firebase in every process start (also when a push starts the app). */
@@ -57,6 +64,7 @@ object Push {
   // Firebase project "mycel" (client config, not a secret); set here instead of the google-services plugin.
   fun init(c: Context) {
     if (FirebaseApp.getApps(c).isNotEmpty()) return
+    if (!hasGooglePlayServices(c)) return
     FirebaseApp.initializeApp(c, FirebaseOptions.Builder()
       .setProjectId("mycel-30a91")
       .setApplicationId("1:483862917880:android:81cc347ef21fd3b7e6810d")
@@ -65,9 +73,37 @@ object Push {
       .build())
   }
 
+  fun hasGooglePlayServices(c: Context): Boolean =
+    GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(c) == ConnectionResult.SUCCESS
+
   fun fetchToken(c: Context) {
-    // No Google Play services: no pushes, the app still pulls when open.
-    runCatching { FirebaseMessaging.getInstance().token.addOnSuccessListener { save(c, it) } }
+    if (!hasGooglePlayServices(c)) return
+    runCatching {
+      init(c)
+      FirebaseMessaging.getInstance().token.addOnSuccessListener { save(c, it) }
+    }
+  }
+
+  fun needsBackgroundPull(c: Context): Boolean =
+    !hasGooglePlayServices(c) || !File(c.dataDir, "push_token").exists()
+
+  fun canPollInBackground(c: Context): Boolean =
+    needsBackgroundPull(c) && c.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+
+  fun configureBackgroundPull(c: Context) {
+    runCatching {
+      val work = WorkManager.getInstance(c)
+      if (!canPollInBackground(c)) {
+        work.cancelUniqueWork("mycel-background-pull")
+        return
+      }
+      val request = PeriodicWorkRequestBuilder<PullWorker>(15, TimeUnit.MINUTES)
+        .setInitialDelay(15, TimeUnit.MINUTES)
+        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+        .setInputData(workDataOf("periodic" to true))
+        .build()
+      work.enqueueUniquePeriodicWork("mycel-background-pull", ExistingPeriodicWorkPolicy.KEEP, request)
+    }.onFailure { Log.w("Mycel", "Could not schedule background checks", it) }
   }
 
   @Synchronized fun save(c: Context, token: String) {
@@ -77,6 +113,7 @@ object Push {
     pending.writeText(token)
     if (!pending.renameTo(file)) return
     runCatching { tokenChanged(token) }
+    configureBackgroundPull(c)
   }
 
   private const val NOTE_ID = 2
@@ -90,16 +127,24 @@ object Push {
   private val syncLock = Any()
 
   @Volatile var visible = false
+    private set
 
-  private fun foreground(c: Context) =
+  fun setActivityVisible(on: Boolean) {
+    visible = on
+    runCatching { activityVisibilityChanged(on) }
+      .onFailure { Log.w("Mycel", "Could not report activity visibility", it) }
+  }
+
+  @JvmStatic fun isForeground(c: Context): Boolean =
     visible && c.getSystemService(PowerManager::class.java).isInteractive &&
       !c.getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
   @JvmStatic private external fun tokenChanged(token: String)
+  @JvmStatic private external fun activityVisibilityChanged(visible: Boolean)
 
   /** An open space syncs now. 0 = no live node, 1 = success, 2 = timed out. */
   @JvmStatic private external fun wake(): Int
-  @JvmStatic private external fun pull(root: String, cache: String): Array<String>?
+  @JvmStatic private external fun pull(c: Context, root: String, cache: String): Boolean
   @JvmStatic external fun act(root: String, cache: String, space: String, chat: String, message: String, text: String?): Boolean
 
   private var pendingWake = 0L
@@ -136,15 +181,14 @@ object Push {
         1 -> return true
         2 -> return false
       }
-      val messages = pull(c.dataDir.path, c.cacheDir.path) ?: return false
-      for (i in messages.indices step 5) {
-        val (space, chat, message, title, text) = messages.asList().subList(i, i + 5)
-        if (title.isEmpty() && text.isEmpty()) removeMessage(c, space, message)
-        else show(c, space, chat, message, title, text)
-      }
-      true
+      pull(c, c.dataDir.path, c.cacheDir.path)
     }.onFailure { Log.w("Mycel", "Could not pull Android message notifications", it) }
       .getOrDefault(false)
+  }
+
+  @JvmStatic private fun reportPulled(c: Context, space: String, chat: String, message: String, title: String, text: String) {
+    if (title.isEmpty() && text.isEmpty()) removeMessage(c, space, message)
+    else show(c, space, chat, message, title, text)
   }
 
   private fun messageChannel(nm: NotificationManager): String {
@@ -234,7 +278,7 @@ object Push {
   }
 
   private fun notifyNew(c: Context) {
-    if (foreground(c)) return
+    if (isForeground(c)) return
     channels(c).notify(NOTE_ID, NotificationCompat.Builder(c, "msg-wake")
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("Mycel")
@@ -322,7 +366,7 @@ object Push {
 
   /** One native child per message lets Android expose a separate direct reply for each. */
   @JvmStatic @Synchronized fun show(c: Context, space: String, chat: String, message: String, title: String, text: String) {
-    if (foreground(c)) return
+    if (isForeground(c)) return
     val nm = channels(c)
     val uri = route(space, chat, message)
     val target = open(c, uri)
@@ -372,13 +416,13 @@ object Push {
       .setDeleteIntent(action("dismiss", PendingIntent.FLAG_IMMUTABLE))
       .addAction(reply).addAction(read)
       .build())
+    if (fresh && floating != null) runCatching {
+      FloatingMessage.show(c, title, text, uri)
+    }.onFailure { Log.w("Mycel", "Could not request a floating message", it) }
     clearWake(c)
     runCatching {
       summary(c, nm, previews(children.filterNot { it.tag == key }) + Preview(title, text, target))
     }.onFailure { Log.w("Mycel", "Could not update the message notification group", it) }
-    if (fresh && floating != null) runCatching {
-      FloatingMessage.show(c, title, text, uri)
-    }.onFailure { Log.w("Mycel", "Could not request a floating message", it) }
   }
 }
 
@@ -386,6 +430,10 @@ class PullWorker(c: Context, p: WorkerParameters) : Worker(c, p) {
   override fun getForegroundInfo(): ForegroundInfo = Push.foregroundInfo(applicationContext)
 
   override fun doWork(): Result {
+    if (inputData.getBoolean("periodic", false)) {
+      if (!Push.isForeground(applicationContext) && Push.canPollInBackground(applicationContext)) Push.sync(applicationContext)
+      return Result.success()
+    }
     val success = Push.sync(applicationContext)
     if (!success && runAttemptCount == 0) return Result.retry()
     Push.finishWake(applicationContext, inputData.getLong("wake", 0), success)

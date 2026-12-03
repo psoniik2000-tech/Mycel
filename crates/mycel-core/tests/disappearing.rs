@@ -26,7 +26,14 @@ async fn disappearing_and_forwarded() {
     let old = b.send_text(&None, "old", None).unwrap();
     until(|| has(&a, old.id) && a.profiles().unwrap().contains_key(&b.device_id())).await;
     a.forward(&[old.id], &None).unwrap();
-    let fwd = a.history(&None).unwrap().pop().unwrap();
+    let latest_forward = || {
+        a.history(&None)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.author_device == a.device_id() && e.body.forwarded().is_some())
+            .unwrap()
+    };
+    let fwd = latest_forward();
     let f = fwd.body.forwarded().unwrap();
     assert_eq!((f.name.as_str(), f.device), ("Боб", b.device_id()));
     assert_eq!(fwd.body.ttl_secs(), 0);
@@ -38,7 +45,7 @@ async fn disappearing_and_forwarded() {
     assert_eq!(a.event(&s.id).unwrap().1.body.sticker(), Some("f3d/1f431"));
     assert!(b.edit(s.id, "text").is_err());
     a.forward(&[s.id], &None).unwrap();
-    let copy = a.history(&None).unwrap().pop().unwrap();
+    let copy = latest_forward();
     assert_eq!(copy.body.sticker(), Some("f3d/1f431"));
 
     // The timer reaches both sides; messages sent then carry it, on either side.

@@ -206,6 +206,9 @@ impl Node {
         if self.active.swap(active, Ordering::Relaxed) == active {
             return;
         }
+        if cfg!(target_os = "android") {
+            self.sync_wake.notify_one();
+        }
         if let Err(e) = self.st.lock().unwrap().touch_active() {
             eprintln!("mycel: presence failed: {e}");
         }

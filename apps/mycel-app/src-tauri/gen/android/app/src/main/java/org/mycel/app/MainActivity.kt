@@ -14,8 +14,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
-  private var requestedNodeService = false
-  private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+  private var requestedNodeService: Boolean? = null
+  private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+    Push.configureBackgroundPull(this)
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
@@ -32,27 +34,53 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
-    Push.visible = true
+    Push.setActivityVisible(true)
     FloatingMessage.dismiss()
     runCatching { Push.clearFallback(this) }
       .onFailure { Log.w("Mycel", "Could not clear old notifications", it) }
-    if (!requestedNodeService) {
-      requestedNodeService = runCatching {
-        ContextCompat.startForegroundService(this, Intent(this, NodeService::class.java))
-      }.onFailure { Log.w("Mycel", "Could not start the background service", it) }.isSuccess
+    updateNodeService(continuousBackground())
+    requestNotifications()
+    Push.configureBackgroundPull(this)
+  }
+
+  fun continuousBackground(enabled: Boolean? = null): Boolean {
+    val prefs = getPreferences(MODE_PRIVATE)
+    if (enabled == null) return prefs.getBoolean("continuous_background", false)
+    prefs.edit().putBoolean("continuous_background", enabled).apply()
+    runOnUiThread {
+      if (enabled) requestNotifications(interactive = true)
+      updateNodeService(enabled)
     }
-    if (Build.VERSION.SDK_INT >= 33 &&
-      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-      val prefs = getPreferences(MODE_PRIVATE)
-      if (!prefs.getBoolean("asked_notification_permission", false)) {
-        prefs.edit().putBoolean("asked_notification_permission", true).apply()
-        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-      }
+    return enabled
+  }
+
+  private fun updateNodeService(enabled: Boolean) {
+    if (requestedNodeService == enabled) return
+    val intent = Intent(this, NodeService::class.java)
+    if (!enabled) {
+      // A process started by a sticky service can outlive the Activity that requested it.
+      stopService(intent)
+      requestedNodeService = false
+    } else {
+      requestedNodeService = runCatching {
+        ContextCompat.startForegroundService(this, intent)
+      }.onFailure { Log.w("Mycel", "Could not start the background service", it) }.isSuccess
     }
   }
 
+  fun requestNotifications(interactive: Boolean = false): Boolean {
+    if (Build.VERSION.SDK_INT < 33 ||
+      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return false
+    val prefs = getPreferences(MODE_PRIVATE)
+    val asked = prefs.getBoolean("asked_notification_permission", false)
+    if (asked && !(interactive && shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))) return false
+    prefs.edit().putBoolean("asked_notification_permission", true).apply()
+    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    return true
+  }
+
   override fun onPause() {
-    Push.visible = false
+    Push.setActivityVisible(false)
     super.onPause()
   }
 }

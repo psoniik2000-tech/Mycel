@@ -1,6 +1,6 @@
 //! iroh transport (DESIGN.md §6.1 T1–T2, §14.3): Envelopes over ALPN `mycel/sync/1`.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, TransportAddr, Watcher};
 use mycel_proto::SyncMsg;
@@ -23,8 +23,7 @@ pub const CALL_ALPN: &[u8] = b"mycel/call/1";
 pub const CALL_STATUS_ALPN: &[u8] = b"mycel/call-status/1";
 /// Username directory on a main server (DESIGN.md §4.6).
 pub const DIR_ALPN: &[u8] = b"mycel/dir/1";
-// shortcut: one message per stream, capped at 16 MiB (a full-history Envs batch); chunk when histories grow.
-const MAX_MSG: usize = 16 << 20;
+pub const MAX_MSG: usize = 16 << 20;
 /// How long a cached connection gets to acknowledge a message before it is replaced.
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// No home relay this long (our relays down: anchor PC off, server gone) → the fallback relays come back.
@@ -256,6 +255,10 @@ impl Net {
     /// One uni stream per message; the stream end is the frame boundary.
     pub async fn send(&self, to: EndpointAddr, msg: &SyncMsg) -> Result<()> {
         let bytes = postcard::to_allocvec(msg)?;
+        ensure!(
+            bytes.len() <= MAX_MSG,
+            "sync message exceeds the stream limit"
+        );
         let cached = self.conns.lock().unwrap().get(&to.id).cloned();
         if let Some(conn) = cached {
             // A cached connection can be half-dead (phone switched network, VPN): the write
@@ -370,7 +373,7 @@ async fn write(conn: &Connection, bytes: &[u8]) -> Result<()> {
     s.write_all(bytes).await?;
     s.finish()?;
     // Delivered only once the peer acknowledged all of it.
-    s.stopped().await?;
+    ensure!(s.stopped().await?.is_none(), "peer stopped the sync stream");
     Ok(())
 }
 

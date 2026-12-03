@@ -972,7 +972,13 @@ function AppSettings() {
   const [on, setOn] = createSignal(false);
   const [msg, setMsg] = createSignal("");
   const [notificationHint, setNotificationHint] = createSignal("");
+  const [backgroundStatus, setBackgroundStatus] = createSignal("");
+  const [continuousBackground, setContinuousBackground] = createSignal(false);
   invoke<boolean>("autostart", { on: null }).then(setOn, () => {});
+  if (android) invoke<string>("android_notification_settings", { action: "backgroundStatus" }).then(setBackgroundStatus, () => {});
+  const backgroundMode = (enabled: boolean | null) =>
+    invoke<boolean>("android_background_mode", { enabled }).then(setContinuousBackground, (e) => setNotificationHint(errText(e)));
+  if (android) backgroundMode(null);
   const notificationSettings = async (action: "system" | "test" | "floating") => {
     try {
       setNotificationHint(await invoke<string>("android_notification_settings", { action }));
@@ -998,6 +1004,13 @@ function AppSettings() {
         <h3>Уведомления Android</h3>
         <button onClick={() => notificationSettings("system")}>Настройки уведомлений и баннеров</button>
         <p class="muted">На Xiaomi: Настройки → Уведомления и строка состояния (или Центр управления) → Всплывающие уведомления → Mycel.</p>
+        <Show when={backgroundStatus()}><p class="muted">{backgroundStatus()}</p></Show>
+        <label class="check">
+          <input type="checkbox" checked={continuousBackground()} onChange={(e) => backgroundMode(e.currentTarget.checked)} />
+          Постоянная связь в фоне
+        </label>
+        <p class="muted">Поддерживает прямую связь, пока система держит службу запущенной. Повышает расход батареи и трафика.</p>
+        <p class="muted">После принудительной остановки Mycel в настройках Android снова откройте приложение, чтобы получать уведомления.</p>
         <button onClick={() => notificationSettings("test")}>Проверить системное уведомление</button>
         <button onClick={() => notificationSettings("floating")}>Плашка Mycel поверх приложений (необязательно)</button>
         <Show when={notificationHint()}><p class="muted" role="status">{notificationHint()}</p></Show>
@@ -1454,9 +1467,10 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
   const [rows, setRows] = createSignal<ChatRow[]>([]);
   const [callList, setCallList] = createSignal<CallView[]>([]);
   const [focused, setFocused] = createSignal(document.hasFocus());
+  const [visible, setVisible] = createSignal(!document.hidden);
   const wideQuery = matchMedia("(min-width: 900px)");
   const [wide, setWide] = createSignal(wideQuery.matches);
-  const chatVisible = () => (wide() || chatOpen()) && focused();
+  const chatVisible = () => (wide() || chatOpen()) && focused() && visible();
   createRenderEffect(() => setOpenName(p.space.name));
   const owner = getOwner();
   // The personal space has no common chat ("").
@@ -1465,7 +1479,9 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
   createEffect(on(simple, () => reopen(p.space.id).then(loadChats, (e) => alert(errText(e))), { defer: true }));
   // Unread counts follow our Read receipts: reload them once the receipt is stored.
   const markRead = () => {
-    if (!archiveOnly() && !rows().find((r) => r.id === chat())?.readOnly) return invoke("mark_read", { chat: chat() }).catch(() => {}).then(loadChats);
+    if (!document.hidden && document.hasFocus() && !archiveOnly() && !rows().find((r) => r.id === chat())?.readOnly) {
+      return invoke("mark_read", { chat: chat(), automatic: true }).catch(() => {}).then(loadChats);
+    }
   };
   const toggleMute = (on: boolean) =>
     invoke("set_muted", { chat: chat(), on }).then(loadChats, (e) => setCallErr("Не удалось изменить уведомления: " + errText(e)));
@@ -1712,7 +1728,8 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     });
     await reload();
     const onVis = () => {
-      invoke("set_visible", { v: !document.hidden });
+      setVisible(!document.hidden);
+      if (!android) invoke("set_visible", { v: !document.hidden });
       if (!document.hidden && !archiveOnly()) {
         const id = p.space.id;
         invoke("sync_now").then(async () => {

@@ -19,7 +19,22 @@ object NotificationSettings {
 
   @JvmStatic fun openFloating(context: Context) = FloatingMessage.openSettings(context)
 
+  @JvmStatic fun backgroundStatus(context: Context): String =
+    if (!Push.needsBackgroundPull(context)) ""
+    else "Пока push через Google Play недоступен, Android проверяет сообщения в фоне примерно каждые 15 минут или реже. Если Mycel выгружен, проверке нужен пароль, запомненный на устройстве."
+
+  @JvmStatic fun backgroundMode(context: Context, state: Int): Boolean =
+    (context as? MainActivity)?.continuousBackground(if (state < 0) null else state == 1) ?: false
+
   @JvmStatic fun open(context: Context) {
+    handler.post {
+      if ((context as? MainActivity)?.requestNotifications(interactive = true) != true) {
+        openSystem(context)
+      }
+    }
+  }
+
+  private fun openSystem(context: Context) {
     val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
     if (Build.VERSION.SDK_INT >= 26) {
       val app = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
@@ -49,7 +64,10 @@ object NotificationSettings {
   @JvmStatic fun test(context: Context): String {
     val c = context.applicationContext
     val nm = c.getSystemService(NotificationManager::class.java)
-    if (!nm.areNotificationsEnabled()) return "Разрешите уведомления Mycel в настройках Android."
+    if (!nm.areNotificationsEnabled()) {
+      open(context)
+      return "Разрешите уведомления Mycel и запустите проверку снова."
+    }
     val channel = Push.messageAlertChannel(c)
     if (Build.VERSION.SDK_INT >= 26 &&
       nm.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) {

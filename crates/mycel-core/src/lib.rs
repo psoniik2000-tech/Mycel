@@ -54,6 +54,7 @@ const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 const INVITE_RETRY: u64 = 24 * 3_600_000;
 /// Periodic address exchange and catch-up with every known peer.
 const RESYNC: std::time::Duration = std::time::Duration::from_secs(60);
+const BACKGROUND_RESYNC: std::time::Duration = std::time::Duration::from_secs(300);
 /// The mailbox is pulled this often while an own message awaits its first receipt (receipts
 /// come without a push), for at most `FAST_FOR` after the send.
 const FAST_POLL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -522,6 +523,7 @@ pub struct Node {
     typing_sent: Mutex<HashMap<Chat, (Instant, bool)>>,
     /// The app is on screen (`set_active`).
     active: std::sync::atomic::AtomicBool,
+    sync_wake: Arc<tokio::sync::Notify>,
     recover_wake: Arc<tokio::sync::Notify>,
 }
 
@@ -549,6 +551,7 @@ struct Mailbox {
 
 /// Envelopes per mailbox page (the worker returns at most this many).
 const BOX_PAGE: usize = 200;
+const BLOB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// HTTPS client with the bundled web roots (no system store on Android); `timeout` for the whole call.
 fn tls_client(timeout: std::time::Duration) -> Result<reqwest::Client> {
@@ -657,6 +660,7 @@ impl Node {
             typing_tx: Default::default(),
             typing_sent: Default::default(),
             active: Default::default(),
+            sync_wake: Default::default(),
             recover_wake: Default::default(),
         });
         let (tx, rx) = mpsc::channel(256);
@@ -744,6 +748,7 @@ impl Node {
         // a sync that failed at start (peer offline, relay not up yet) must not wait for a restart.
         // shortcut: full Have list each time; Negentropy or "since" ids when histories grow.
         let weak = Arc::downgrade(&node);
+        let wake = node.sync_wake.clone();
         let wait_relay = opts.n0 || !relays.is_empty();
         tokio::spawn(async move {
             if let Some(n) = weak.upgrade() {
@@ -756,7 +761,19 @@ impl Node {
             let mut synced = Instant::now();
             let mut home = weak.upgrade().and_then(|n| n.relay_now());
             loop {
-                tokio::time::sleep(FAST_POLL).await;
+                let Some(n) = weak.upgrade() else { break };
+                let delay = if !cfg!(target_os = "android") || n.fast_receipts() {
+                    FAST_POLL
+                } else {
+                    n.resync_interval()
+                        .saturating_sub(synced.elapsed())
+                        .max(FAST_POLL)
+                };
+                drop(n);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = wake.notified() => {}
+                }
                 let Some(n) = weak.upgrade() else { break };
                 if n.net.is_closed() {
                     break;
@@ -766,7 +783,7 @@ impl Node {
                 let now = n.relay_now();
                 let back = now.is_some() && now != home;
                 home = now;
-                let due = back || synced.elapsed() >= RESYNC;
+                let due = back || synced.elapsed() >= n.resync_interval();
                 if due {
                     synced = Instant::now();
                     if let Err(e) = n.sync() {
@@ -776,7 +793,7 @@ impl Node {
                         eprintln!("mycel: expire failed: {e}");
                     }
                 }
-                if due || n.awaiting_receipt() {
+                if due || n.fast_receipts() {
                     n.poll_box().await;
                 }
             }
@@ -2059,25 +2076,20 @@ impl Node {
         let size = self.check_size(src)?;
         let tmp = self.temp()?;
         let (s, t) = (src.to_owned(), tmp.clone());
-        let key = tokio::task::spawn_blocking(move || mycel_media::encrypt(&s, &t)).await??;
-        let added = self.blobs.add_path(&tmp).temp_tag().await;
-        // Mailboxes that keep blobs serve it while we are offline (§4.6).
-        let up = match std::fs::metadata(&tmp) {
-            Ok(m) if !self.mailbox.is_empty() && m.len() <= serverbox::MAX_BLOB as u64 => {
-                std::fs::read(&tmp).ok()
-            }
-            _ => None,
-        };
-        let _ = std::fs::remove_file(&tmp);
-        let hash = added?.hash();
-        if let Some(body) = up {
-            let path = format!("/blob/{}", hash.to_hex());
-            let h = serverbox::sign(self.net.secret_key(), "POST", &path, &body);
-            for b in &self.mailbox {
-                Self::post_bg(b, path.clone(), h.clone(), body.clone(), None);
-            }
+        let encrypted = async {
+            let key = tokio::task::spawn_blocking(move || mycel_media::encrypt(&s, &t)).await??;
+            let bytes = std::fs::metadata(&tmp)?.len();
+            let added = self.blobs.add_path(&tmp).temp_tag().await?;
+            let hash = added.hash();
+            self.blobs.tags().set(hex(hash.as_bytes()), hash).await?;
+            Ok::<_, anyhow::Error>((key, hash, bytes))
         }
-        self.blobs.tags().set(hex(hash.as_bytes()), hash).await?;
+        .await;
+        let _ = std::fs::remove_file(&tmp);
+        let (key, hash, bytes) = encrypted?;
+        if !self.mailbox.is_empty() && bytes <= serverbox::MAX_BLOB as u64 {
+            self.upload_blob(hash, bytes);
+        }
         meta.hash = *hash.as_bytes();
         meta.size = size;
         meta.key = key;
@@ -2173,22 +2185,75 @@ impl Node {
         Err(last)
     }
 
+    /// Streams the encrypted blob directly from the store.
+    fn upload_blob(&self, hash: Hash, size: u64) {
+        let boxes: Vec<_> = self
+            .mailbox
+            .iter()
+            .map(|b| (b.http.clone(), b.url.clone()))
+            .collect();
+        let key = self.net.secret_key().clone();
+        let blobs = self.blobs.clone();
+        tokio::spawn(async move {
+            let path = format!("/blob/{}", hash.to_hex());
+            for (http, base) in boxes {
+                let input = blobs.reader(hash);
+                let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(input));
+                let mut req = http
+                    .post(format!("{base}{path}"))
+                    .timeout(BLOB_TIMEOUT)
+                    .header(reqwest::header::CONTENT_LENGTH, size)
+                    .body(body);
+                for (k, v) in serverbox::sign_hash(&key, "POST", &path, hash) {
+                    req = req.header(k, v);
+                }
+                match req.send().await.and_then(|r| r.error_for_status()) {
+                    Ok(_) if cfg!(target_os = "android") => break,
+                    Ok(_) => {}
+                    Err(e) => eprintln!("mycel: mailbox blob upload failed: {e}"),
+                }
+            }
+        });
+    }
+
     /// Downloads a blob a mailbox keeps (the author was offline); the hash checks it.
-    // shortcut: the whole blob in memory (at most MAX_BLOB), no resume; stream it if phones choke.
     async fn fetch_box(&self, b: &Mailbox, hash: Hash) -> Result<u64> {
-        let r = self.box_get(b, &format!("/blob/{}", hash.to_hex())).await?;
+        use tokio::io::AsyncWriteExt;
+
+        let mut r = self
+            .box_request(b, &format!("/blob/{}", hash.to_hex()))
+            .timeout(BLOB_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?;
         ensure!(
             r.content_length().unwrap_or(0) <= serverbox::MAX_BLOB as u64,
             "blob too big"
         );
-        let body = r.bytes().await?;
-        ensure!(Hash::new(&body) == hash, "mailbox gave a wrong blob");
         let tmp = self.temp()?;
-        std::fs::write(&tmp, &body)?;
-        let added = self.blobs.add_path(&tmp).temp_tag().await;
+        let result = async {
+            let mut file = tokio::fs::File::create(&tmp).await?;
+            let mut size = 0;
+            let mut hasher = blake3::Hasher::new();
+            while let Some(chunk) = r.chunk().await? {
+                size += chunk.len() as u64;
+                ensure!(size <= serverbox::MAX_BLOB as u64, "blob too big");
+                hasher.update(&chunk);
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            drop(file);
+            ensure!(
+                hasher.finalize().as_bytes() == hash.as_bytes(),
+                "mailbox gave a wrong blob"
+            );
+            let added = self.blobs.add_path(&tmp).temp_tag().await?;
+            ensure!(added.hash() == hash, "mailbox gave a wrong blob");
+            Ok(size)
+        }
+        .await;
         let _ = std::fs::remove_file(&tmp);
-        ensure!(added?.hash() == hash, "mailbox gave a wrong blob");
-        Ok(body.len() as u64)
+        result
     }
 
     async fn fetch_from(
@@ -2373,6 +2438,9 @@ impl Node {
                 .lock()
                 .unwrap()
                 .insert(*chat, (ev.lamport, Instant::now()));
+            if cfg!(target_os = "android") && self.fast_receipts() {
+                self.sync_wake.notify_one();
+            }
         }
         self.post_box_ev(&env, push, *chat, Some(ev.id));
         self.broadcast(peers, SyncMsg::Envs(vec![env]));
@@ -2426,6 +2494,18 @@ impl Node {
             .unwrap()
             .values()
             .any(|(_, at)| at.elapsed() < FAST_FOR)
+    }
+
+    fn resync_interval(&self) -> std::time::Duration {
+        if cfg!(target_os = "android") && !self.active.load(Ordering::Relaxed) {
+            BACKGROUND_RESYNC
+        } else {
+            RESYNC
+        }
+    }
+
+    fn fast_receipts(&self) -> bool {
+        self.resync_interval() == RESYNC && self.awaiting_receipt()
     }
 
     /// Our account's devices (us at least).
@@ -2680,13 +2760,17 @@ impl Node {
         });
     }
 
-    /// A signed GET to a mailbox (`path` with its query).
-    async fn box_get(&self, b: &Mailbox, path: &str) -> Result<reqwest::Response> {
+    fn box_request(&self, b: &Mailbox, path: &str) -> reqwest::RequestBuilder {
         let mut req = b.http.get(format!("{}{path}", b.url));
         for (k, v) in serverbox::sign(self.net.secret_key(), "GET", path, &[]) {
             req = req.header(k, v);
         }
-        Ok(req.send().await?.error_for_status()?)
+        req
+    }
+
+    /// A signed GET to a mailbox (`path` with its query).
+    async fn box_get(&self, b: &Mailbox, path: &str) -> Result<reqwest::Response> {
+        Ok(self.box_request(b, path).send().await?.error_for_status()?)
     }
 
     /// Pulls the envelopes posted to the mailbox since the last pull into the inbox loop.
@@ -2921,9 +3005,12 @@ impl Node {
         rx
     }
 
-    /// Send to each peer in the background, retrying a few times: sync runs only at start,
-    /// so a message dropped by a flaky link (VPN, relay, network switch) would stay lost.
+    /// Send to each peer in the background, retrying a few times on a flaky link.
     fn broadcast(&self, peers: Vec<Vec<u8>>, msg: SyncMsg) {
+        let messages = Arc::new(match msg {
+            SyncMsg::Envs(envs) => envelope_batches(envs),
+            other => vec![other],
+        });
         for p in peers {
             let Some(addr) = peer_addr(&p) else {
                 continue;
@@ -2931,15 +3018,20 @@ impl Node {
             if addr.id == self.net.id() {
                 continue;
             }
-            let (net, msg) = (self.net.clone(), msg.clone());
+            let (net, messages) = (self.net.clone(), messages.clone());
             tokio::spawn(async move {
-                for wait in [1, 3, 9, 0] {
-                    match net.send(addr.clone(), &msg).await {
-                        Ok(()) => break,
-                        Err(e) if wait == 0 => {
-                            eprintln!("mycel: send to {} failed: {e}", addr.id.fmt_short())
+                for msg in messages.iter() {
+                    for wait in [1, 3, 9, 0] {
+                        match net.send(addr.clone(), msg).await {
+                            Ok(()) => break,
+                            Err(e) if wait == 0 => {
+                                eprintln!("mycel: send to {} failed: {e}", addr.id.fmt_short());
+                                return;
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_secs(wait)).await
+                            }
                         }
-                        Err(_) => tokio::time::sleep(std::time::Duration::from_secs(wait)).await,
                     }
                 }
             });
@@ -3277,6 +3369,54 @@ fn is_incoming(b: &EventBody) -> bool {
                 ..
             }
         )
+}
+
+/// Keep backfill streams short enough to acknowledge on a slow mobile link, in MLS epoch order.
+fn envelope_batches(mut envs: Vec<Envelope>) -> Vec<SyncMsg> {
+    const BATCH: usize = 512 << 10;
+    const FRAME_OVERHEAD: usize = 16;
+    envs.sort_by_key(|e| e.epoch);
+    let mut out = vec![];
+    let mut batch = vec![];
+    let mut bytes = FRAME_OVERHEAD;
+    for env in envs {
+        let size =
+            postcard::experimental::serialized_size(&env).expect("envelopes always serialize");
+        if size > mycel_net::MAX_MSG - FRAME_OVERHEAD {
+            eprintln!("mycel: envelope exceeds the sync stream limit");
+            continue;
+        }
+        if bytes + size > BATCH && !batch.is_empty() {
+            out.push(SyncMsg::Envs(std::mem::take(&mut batch)));
+            bytes = FRAME_OVERHEAD;
+        }
+        bytes += size;
+        batch.push(env);
+    }
+    if !batch.is_empty() {
+        out.push(SyncMsg::Envs(batch));
+    }
+    out
+}
+
+#[test]
+fn the_history_backfill_is_sent_in_small_epoch_ordered_streams() {
+    let input = [2, 0, 1].map(|epoch| Envelope {
+        version: 1,
+        space_id: [0; 16],
+        group_id: [0; 32],
+        epoch,
+        ciphertext: vec![0; 300 << 10],
+    });
+    let batches = envelope_batches(input.into());
+    assert_eq!(batches.len(), 3);
+    for (epoch, batch) in batches.iter().enumerate() {
+        assert!(postcard::experimental::serialized_size(batch).unwrap() <= 512 << 10);
+        let SyncMsg::Envs(envs) = batch else {
+            unreachable!()
+        };
+        assert_eq!(envs[0].epoch, epoch as u64);
+    }
 }
 
 /// A fresh album id for `BlobRef::set_album`.
