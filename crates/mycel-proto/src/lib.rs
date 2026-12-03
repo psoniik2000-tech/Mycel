@@ -24,7 +24,7 @@ pub struct Envelope {
 pub enum SyncMsg {
     Envs(Vec<Envelope>),
     /// BLAKE3 ids of the sender's envelopes; the peer answers with the ones missing here.
-    // shortcut: full ID list, Negentropy when there's >10k events.
+    /// Sent only when `Digest`s differ or the peer is an older app.
     Have {
         ids: Vec<Blake3Hash>,
         reply: bool,
@@ -42,6 +42,9 @@ pub enum SyncMsg {
         online: bool,
         ago: Option<u32>,
     },
+    /// BLAKE3 over the sorted ids a `Have` to the receiver would list; a peer whose own set
+    /// differs answers with a `Have` (full exchange). A new variant: older apps skip it.
+    Digest(Blake3Hash),
 }
 
 /// A node's address (EndpointTicket string), signed by the node key over (ticket, relay, ts_ms).
