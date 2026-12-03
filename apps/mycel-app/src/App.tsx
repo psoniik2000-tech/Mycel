@@ -22,7 +22,7 @@ import { CallMedia, camError, Peer, ring } from "./call";
 import { Signal, VoiceSettings } from "./voice";
 import { groupTitle, mode, ModeChoice, ModeSettings, setMode, simple, SIMPLE_NAME } from "./simple";
 import { Appearance, msgSize } from "./look";
-import { motionEnabled } from "./motion";
+import { motionEnabled, lingering } from "./motion";
 import { messageSound, playSendSound, prepareSendSound, setMessageSound } from "./message-sound";
 import { Accounts, clearUsernames, DirSearch, JoinGroup, joinLink, keepRegistered, NewGroup, QuickStart, refreshRegistration, server, SpaceRows, Username, UsernameBanner, UsernameSettings, withBox, withServer } from "./directory";
 import { lastSeen, PrivacySettings } from "./privacy";
@@ -51,6 +51,12 @@ type Tab = "chats" | "people" | "groups" | "calls" | "settings";
 type How = "create" | "join" | "password";
 
 const time = (ts: number) => new Date(ts).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
+/** A context menu at the pointer, kept on screen; it grows out of that point. */
+const at = (p: { x: number; y: number }, w: number, h: number) => {
+  const left = Math.min(p.x, innerWidth - w), top = Math.min(p.y, innerHeight - h);
+  return { left: `${left}px`, top: `${top}px`, "transform-origin": `${p.x - left}px ${p.y - top}px` };
+};
+
 /** Chat list time, as in Telegram: today the time, this week the weekday, older the date. */
 const when = (ts: number) => {
   const d = new Date(ts), now = new Date();
@@ -1474,7 +1480,8 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
   createRenderEffect(() => setOpenName(p.space.name));
   const owner = getOwner();
   // The personal space has no common chat ("").
-  const loadChats = () => invoke<ChatRow[]>("chats").then((r) => setRows(personal() ? r.filter((x) => x.id) : r));
+  const [loaded, setLoaded] = createSignal(false); // the chat list came at least once: no skeleton after that
+  const loadChats = () => invoke<ChatRow[]>("chats").then((r) => (setRows(personal() ? r.filter((x) => x.id) : r), setLoaded(true)));
   // The anchor runs in spaces mode only: switching the mode applies that at once.
   createEffect(on(simple, () => reopen(p.space.id).then(loadChats, (e) => alert(errText(e))), { defer: true }));
   // Unread counts follow our Read receipts: reload them once the receipt is stored.
@@ -1493,6 +1500,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     invoke(cmd, { chat: id, on }).then(loadChats, (e) => alert("Не удалось изменить чат: " + errText(e)));
   // Chat row gestures, like on messages: right click or holding opens the menu, sliding left archives.
   const [rowMenu, setRowMenu] = createSignal<{ id: string; x: number; y: number }>();
+  const [rowShown, rowLeaving] = lingering(rowMenu);
   const [rowSwipe, setRowSwipe] = createSignal<{ id: string; dx: number }>();
   let rowTimer = 0, rowHeld = false, rowTouch: { x: number; y: number } | undefined;
   const rowPress = (e: PointerEvent, id: string) => {
@@ -1855,7 +1863,9 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
               <Show when={!arch() && !find()?.trim()}>
                 <SpaceRows current={p.space.id} personal={SIMPLE_NAME} last={spaceLast} onEnter={enterSpace} />
               </Show>
-              <For each={sortedRows()}>
+              <For each={sortedRows()} fallback={<Show when={!loaded()}>
+                <For each={[1, 0.8, 0.6, 0.4]}>{(o) => <div class="row chat-row skeleton" style={{ opacity: o }}><i class="avatar" /><div class="grow"><i /><i /></div></div>}</For>
+              </Show>}>
                 {(r) => {
                   const l = () => r.last;
                   const draft = () => getDraft(draftKey(r.id));
@@ -1900,13 +1910,13 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
               <Show when={arch() && !find()?.trim() && !archived().length}><p class="muted small pad">Архив пуст</p></Show>
             </div>
             <Show when={!archiveOnly() && !arch()}><button class="fab" onClick={() => setTab("people")} title="Новый чат"><Pencil size={22} /></button></Show>
-            <Show when={rows().find((r) => r.id === rowMenu()?.id)}>
+            <Show when={rows().find((r) => r.id === rowShown()?.id)}>
               {(r) => {
                 const full = () => rows().filter((x) => x.pin !== null).length >= 5;
                 return (
                   // Android may send its own long-press contextmenu after ours has opened the menu.
-                  <div class="overlay" onClick={() => setRowMenu(undefined)} onContextMenu={(e) => (e.preventDefault(), rowHeld || setRowMenu(undefined))}>
-                    <div class="menu" style={{ left: `${Math.min(rowMenu()!.x, innerWidth - 240)}px`, top: `${Math.min(rowMenu()!.y, innerHeight - 200)}px` }}>
+                  <div class="overlay" classList={{ leaving: rowLeaving() }} onClick={() => setRowMenu(undefined)} onContextMenu={(e) => (e.preventDefault(), rowHeld || setRowMenu(undefined))}>
+                    <div class="menu" style={at(rowShown()!, 240, 200)}>
                       <Show when={!r().archived}>
                         <button disabled={r().pin === null && full()} onClick={() => setFlag("set_pinned", r().id, r().pin === null)}>
                           {r().pin === null ? <Pin size={16} /> : <PinOff size={16} />} {r().pin !== null ? "Открепить" : full() ? "Закреплено уже 5" : "Закрепить"}
@@ -2328,6 +2338,7 @@ function Chat(p: {
   const [editing, setEditing] = createSignal<Msg>();
   const [menu, setMenu] = createSignal<{ m: Msg; x: number; y: number }>();
   const [more, setMore] = createSignal(false); // the chat header's ⋮ menu
+  const [menuShown, menuLeaving] = lingering(menu), [moreShown, moreLeaving] = lingering(more);
   const [ttl, setTtl] = createSignal(0), [ttlPick, setTtlPick] = createSignal(false); // «Автоудаление»
   // Disappearing messages go from the feed the moment they expire.
   const [clock, setClock] = createSignal(Date.now());
@@ -2335,6 +2346,7 @@ function Chat(p: {
   onCleanup(() => clearInterval(clockT));
   const [sel, setSel] = createSignal<string[]>([]);
   const [dlg, setDlg] = createSignal<Dialog>();
+  const [dlgShown, dlgLeaving] = lingering(dlg);
   const [atBottom, setAtBottom] = createSignal(true);
   const [fresh, setFresh] = createSignal(0);
   const [pinIx, setPinIx] = createSignal(0);
@@ -2346,6 +2358,11 @@ function Chat(p: {
   };
   // Bubbles: an album is one, shown at its first message.
   const grouped = createMemo(() => albums(shown()));
+  // Only bubbles that arrive while the chat is open pop in: not the history on open, nor one re-rendered for a new status.
+  const known = new Set<string>();
+  let settled = false;
+  createEffect(() => shown().length && requestAnimationFrame(() => (settled = true)));
+  setTimeout(() => (settled = true), 1500); // an empty chat
   const itemsOf = (m: Msg) => grouped().items.get(m.id) ?? [m];
   // An album speaks (reply, copy, edit) through the message carrying its caption.
   const headOf = (m: Msg) => itemsOf(m).find((x) => x.text) ?? m;
@@ -2375,6 +2392,7 @@ function Chat(p: {
       chain = job.catch(() => {});
       const real = await job;
       playSendSound();
+      known.add(real);
       setPending((ps) => ps.map((x) => (x.id === id ? { ...x, real } : x)));
       setErr("");
       await p.reload();
@@ -2508,6 +2526,7 @@ function Chat(p: {
   const [hint, setHint] = createSignal(""); // shown after a press too short to record
   const [arming, setArming] = createSignal(false);
   const [emo, setEmo] = createSignal<number>(); // open emoji panel: tab index, -1 = recent
+  const [emoShown, emoLeaving] = lingering(emo);
   let composer!: HTMLDivElement;
   const keepInputFocus = (e: PointerEvent) => {
     if (e.button === 0 && document.activeElement === input) e.preventDefault();
@@ -2849,8 +2868,8 @@ function Chat(p: {
         </Show>
         <button class="icon" onClick={() => (setTtlPick(false), setMore(true), invoke<number>("timer", { chat: p.chat }).then(setTtl, () => {}))}
           title="Ещё"><EllipsisVertical size={20} /></button>
-        <Show when={more()}>
-          <div class="overlay" onClick={() => setMore(false)}>
+        <Show when={moreShown()}>
+          <div class="overlay" classList={{ leaving: moreLeaving() }} onClick={() => setMore(false)}>
             <div class="menu more">
               <Show when={!ttlPick()} fallback={
                 <For each={TTLS}>
@@ -2915,6 +2934,8 @@ function Chat(p: {
             {(m, i) => {
               const prev = () => grouped().list[i() - 1], next = () => grouped().list[i() + 1];
               const items = () => itemsOf(m), head = () => headOf(m);
+              const born = settled && !known.has(m.id);
+              known.add(m.id);
               const status = () => Math.min(...items().map((x) => x.status));
               // 1–3 emoji and nothing else: large, without a bubble.
               const big = () => (items().length === 1 && !m.media && !m.reply && !m.fwd ? emojiOnly(head().text ?? "") : 0);
@@ -2929,7 +2950,7 @@ function Chat(p: {
                     </div>
                   ) : (
                     <div class="msg" data-id={items().map((x) => x.id).join(" ")}
-                      classList={{ mine: m.mine, cont: same(prev(), m), tail: !same(m, next()), sel: sel().includes(m.id), found: items().some((x) => x.id === hit()),
+                      classList={{ born, mine: m.mine, cont: same(prev(), m), tail: !same(m, next()), sel: sel().includes(m.id), found: items().some((x) => x.id === hit()),
                         // Photo/video alone: edge to edge with the time over it; a video note has no bubble at all.
                         bare: items().length === 1 && !!m.media && (m.media.kind === "photo" || m.media.kind === "video") && !m.text && !m.reply && !m.fwd && !m.reactions.length,
                         note: m.media?.kind === "videonote" && !m.text && !m.reply, big: !!big() || !!m.sticker, sticker: !!m.sticker }}
@@ -3017,13 +3038,13 @@ function Chat(p: {
           </button>
         </Show>
       </div>
-      <Show when={menu()}>
+      <Show when={menuShown()}>
         {(mn) => {
           const head = () => headOf(mn().m), ids = () => itemsOf(mn().m).map((x) => x.id);
           const pinnedOne = () => itemsOf(mn().m).find((x) => x.pinned);
           return (
-          <div class="overlay" onClick={() => setMenu(undefined)} onContextMenu={(e) => (e.preventDefault(), setMenu(undefined))}>
-            <div class="menu" style={{ left: `${Math.min(mn().x, innerWidth - 210)}px`, top: `${Math.min(mn().y, innerHeight - 350)}px` }}>
+          <div class="overlay" classList={{ leaving: menuLeaving() }} onClick={() => setMenu(undefined)} onContextMenu={(e) => (e.preventDefault(), setMenu(undefined))}>
+            <div class="menu" style={at(mn(), 210, 350)}>
               <Show when={!p.readOnly}>
               <div class="emojis">
                 <For each={["👍", "❤️", "😂", "😮", "😢", "🔥"]}>
@@ -3045,9 +3066,9 @@ function Chat(p: {
           );
         }}
       </Show>
-      <Show when={dlg()}>
+      <Show when={dlgShown()}>
         {(d) => (
-          <div class="modal" onClick={() => setDlg(undefined)}>
+          <div class="modal" classList={{ leaving: dlgLeaving() }} onClick={() => setDlg(undefined)}>
             <div class="card dialog" onClick={(e) => e.stopPropagation()}>
               <Show when={d().kind === "delete"} fallback={
                 <>
@@ -3170,19 +3191,19 @@ function Chat(p: {
           }} />
         </div>
         {mention.view()}
-        <Show when={emo() !== undefined}>
-          <div class="emoji-panel card" onPointerDown={(e) => {
+        <Show when={emoShown() !== undefined}>
+          <div class="emoji-panel card" classList={{ leaving: emoLeaving() }} onPointerDown={(e) => {
             if (e.target instanceof Element && e.target.closest("button")) keepInputFocus(e);
           }}>
             <Picker send={sendSticker}>
               <div class="emoji-tabs">
                 <Show when={recentEmoji().length}>
-                  <button classList={{ active: emo() === -1 }} onClick={() => setEmo(-1)} title="Недавние"><Clock size={18} /></button>
+                  <button classList={{ active: emoShown() === -1 }} onClick={() => setEmo(-1)} title="Недавние"><Clock size={18} /></button>
                 </Show>
-                <For each={EMOJI}>{([icon], i) => <button classList={{ active: emo() === i() }} onClick={() => setEmo(i())}><Emoji e={icon} /></button>}</For>
+                <For each={EMOJI}>{([icon], i) => <button classList={{ active: emoShown() === i() }} onClick={() => setEmo(i())}><Emoji e={icon} /></button>}</For>
               </div>
               <div class="emoji-grid">
-                <For each={emo() === -1 ? recentEmoji() : EMOJI[emo()!][1].split(" ")}>
+                <For each={emoShown() === -1 ? recentEmoji() : EMOJI[emoShown()!][1].split(" ")}>
                   {(e) => <button onClick={() => insertEmoji(e)}><Emoji e={e} /></button>}
                 </For>
               </div>
