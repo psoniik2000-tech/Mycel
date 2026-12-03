@@ -123,7 +123,7 @@ struct State {
 
 impl State {
     fn save_mls(&self) -> Result<()> {
-        self.store.set_meta("mls", &self.mls.state())
+        self.mls.persist(|put, del| self.store.mls_write(put, del))
     }
 
     fn in_space(&self) -> Result<bool> {
@@ -610,12 +610,16 @@ impl Node {
         };
         let st = State {
             history_changed: false,
-            mls: Mls::new(&key, None, &[])?,
+            mls: Mls::new(&key, vec![], &[])?,
             store,
         };
         let mut gids: Vec<Vec<u8>> = st.store.meta("group")?.into_iter().collect();
         gids.extend(st.dms()?.iter().map(|(g, _)| g.to_vec()));
-        let mls = Mls::new(&key, st.store.meta("mls")?.as_deref(), &gids)?;
+        let mls = Mls::new(
+            &key,
+            st.store.mls_rows(mycel_crypto::mls::legacy_rows)?,
+            &gids,
+        )?;
         let st = State { mls, ..st };
         let mut relays = st.relays()?;
         relays.extend(opts.own_relay.clone());
