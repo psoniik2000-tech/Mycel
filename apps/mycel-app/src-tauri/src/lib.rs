@@ -2937,13 +2937,72 @@ fn change_password(app: AppHandle, st: State<App>, old: String, new: String) -> 
     Ok(())
 }
 
-/// A file the user saves: the picked path, else (Android: the save dialog gives no path) Downloads.
-// shortcut: a direct path into Download works on Android 11+ only; MediaStore if 10 matters.
+/// A file the user saves: the picked path, else (Android: the save dialog gives no path) a temp file
+/// that `finish` moves into Download.
 fn out_path(to: Option<String>, name: &str) -> PathBuf {
     to.map_or_else(
-        || PathBuf::from("/storage/emulated/0/Download").join(name),
+        || {
+            if cfg!(target_os = "android") {
+                std::env::temp_dir().join(name)
+            } else {
+                PathBuf::from("/storage/emulated/0/Download").join(name)
+            }
+        },
         PathBuf::from,
     )
+}
+
+/// Android without a picked path: copies the temp `out` (and the files of `dir`, if any) into
+/// Download/Mycel through MediaStore (Save.kt; a plain path into Download works from Android 11 only),
+/// removes the temps and returns the shown path. Anywhere else `out` is already final.
+fn finish(out: &Path, dir: Option<&Path>, given: bool) -> R<String> {
+    #[cfg(target_os = "android")]
+    if !given {
+        let put = |f: &Path, sub: &str| {
+            vault::with_class("org.mycel.app.Save", |env, class, ctx| {
+                use jni::objects::{JObject, JString, JValue};
+                let name = f.file_name().unwrap_or_default().to_string_lossy();
+                let s = [f.to_string_lossy().as_ref(), sub, name.as_ref()]
+                    .map(|t| env.new_string(t).map(JObject::from))
+                    .into_iter()
+                    .collect::<jni::errors::Result<Vec<_>>>()?;
+                let r = env
+                    .call_static_method(
+                        class,
+                        "toDownloads",
+                        "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                        &[
+                            JValue::Object(ctx),
+                            JValue::Object(&s[0]),
+                            JValue::Object(&s[1]),
+                            JValue::Object(&s[2]),
+                        ],
+                    )?
+                    .l()?;
+                Ok(String::from(env.get_string(&JString::from(r))?))
+            })
+            .map_err(|_| "Не удалось сохранить файл".to_string())
+        };
+        if let Some(d) = dir.filter(|d| d.exists()) {
+            let sub = d
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            for f in std::fs::read_dir(d).map_err(|e| e.to_string())? {
+                put(&f.map_err(|e| e.to_string())?.path(), &sub)?;
+            }
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let folder = put(out, "")?;
+        let _ = std::fs::remove_file(out);
+        return Ok(format!(
+            "{folder}/{}",
+            out.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    let _ = (dir, given);
+    Ok(out.display().to_string())
 }
 
 /// Settings → Резервная копия: every space whose password is known (open or remembered) into one
@@ -2986,6 +3045,7 @@ async fn backup(
     if with.is_empty() {
         return Err("Откройте аккаунт или пространство перед созданием копии".into());
     }
+    let given = to.is_some();
     let out = out_path(to, &format!("mycel-{}.mycelbak", spaces::new_id()));
     let o = out.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -2998,7 +3058,7 @@ async fn backup(
     .await
     .map_err(|e| e.to_string())?
     .map_err(err)?;
-    Ok((out.display().to_string(), without))
+    Ok((finish(&out, None, given)?, without))
 }
 
 /// Vault entry of the recovery phrase (never a space id).
@@ -3197,6 +3257,7 @@ async fn export_chat(st: State<'_, App>, chat: String, to: Option<String>) -> R<
         None => "Общий чат".to_string(),
         Some(d) => name_of(n, d),
     };
+    let given = to.is_some();
     let out = out_path(to, &format!("mycel-chat-{}.html", spaces::new_id()));
     let stem = out
         .file_stem()
@@ -3232,7 +3293,11 @@ async fn export_chat(st: State<'_, App>, chat: String, to: Option<String>) -> R<
                         percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC)
                             .to_string()
                     };
-                    let href = format!("{}/{}", enc(&stem), enc(&file.to_string_lossy()));
+                    let href = format!(
+                        "{}/{}",
+                        enc(&format!("{stem}_files")),
+                        enc(&file.to_string_lossy())
+                    );
                     html += &match md.kind {
                         "photo" => format!("<img src=\"{href}\"><br>"),
                         "video" | "videonote" => {
@@ -3250,7 +3315,7 @@ async fn export_chat(st: State<'_, App>, chat: String, to: Option<String>) -> R<
     }
     html += "<script>for(const e of document.querySelectorAll('[data-ts]'))e.textContent=new Date(+e.dataset.ts).toLocaleString()</script>";
     std::fs::write(&out, html).map_err(|e| e.to_string())?;
-    Ok(out.display().to_string())
+    finish(&out, Some(&files), given)
 }
 
 /// Brings the window back from the tray.

@@ -33,15 +33,31 @@ object Save {
       mime.startsWith("video/") -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_MOVIES
       else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_DOWNLOADS
     }
+    return insert(context, from, name, mime, collection, dir, "$dir/Mycel")
+  }
+
+  /**
+   * Backup and chat export (no mime-based folder): copies `from` into Download/Mycel[/sub] through MediaStore.Downloads,
+   * which is the only way into Download on Android 10 (a plain path works from 11). Returns the folder.
+   */
+  @JvmStatic
+  fun toDownloads(context: Context, from: String, sub: String, name: String): String {
+    val ext = name.substringAfterLast('.', "").lowercase()
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    val rel = if (sub.isEmpty()) "Mycel" else "Mycel/$sub"
+    return insert(context, from, name, mime, MediaStore.Downloads.EXTERNAL_CONTENT_URI, Environment.DIRECTORY_DOWNLOADS, "${Environment.DIRECTORY_DOWNLOADS}/$rel")
+  }
+
+  private fun insert(context: Context, from: String, name: String, mime: String, collection: Uri, dir: String, rel: String): String {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-      val folder = File(Environment.getExternalStoragePublicDirectory(dir), "Mycel").apply { mkdirs() }
+      val folder = File(Environment.getExternalStoragePublicDirectory(dir), rel.removePrefix("$dir/")).apply { mkdirs() }
       File(from).copyTo(File(folder, name), overwrite = true)
-      return "$dir/Mycel"
+      return rel
     }
     val values = ContentValues().apply {
       put(MediaStore.MediaColumns.DISPLAY_NAME, name)
       put(MediaStore.MediaColumns.MIME_TYPE, mime)
-      put(MediaStore.MediaColumns.RELATIVE_PATH, "$dir/Mycel")
+      put(MediaStore.MediaColumns.RELATIVE_PATH, rel)
       put(MediaStore.MediaColumns.IS_PENDING, 1)
     }
     val resolver = context.contentResolver
@@ -53,7 +69,7 @@ object Save {
       throw e
     }
     resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
-    return "$dir/Mycel"
+    return rel
   }
 
   /** "Открыть": shows a received file in an app for its type, through the FileProvider (res/xml/file_paths.xml). */
