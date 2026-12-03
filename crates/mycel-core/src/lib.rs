@@ -265,6 +265,23 @@ impl State {
     }
 
     /// (id, group, version) of every stored envelope.
+    /// Ids of dropped envelopes `peer` may see: a `Have` lists them (not the digest) so peers
+    /// that still keep them don't send them back.
+    fn dropped(
+        &self,
+        sees: &impl Fn(&[u8; 32], &[u8; 32]) -> bool,
+        peer: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>> {
+        Ok(self
+            .store
+            .dropped()?
+            .into_iter()
+            .filter_map(|(id, g)| Some((id.try_into().ok()?, g.try_into().ok()?)))
+            .filter(|(_, g)| sees(g, peer))
+            .map(|(id, _)| id)
+            .collect())
+    }
+
     fn env_groups(&self) -> Result<Vec<EnvelopeIndex>> {
         let mut out = vec![];
         for (id, data) in self.store.envelopes()? {
@@ -335,6 +352,52 @@ impl State {
     fn store_env(&self, env: &Envelope) -> Result<()> {
         self.store
             .insert_envelope(&envelope_id(env), &postcard::to_allocvec(env)?)
+    }
+
+    /// Keeps one receipt per author and kind in a chat, the one up to the newest event; the
+    /// others go with their envelope, whose id stays in `dropped` so 0.2.x peers don't resend it.
+    /// One to an event not here (before our join, deleted) goes once the author sent a later one.
+    fn compact_receipts(&self, chat: &[u8]) -> Result<()> {
+        let evs = self.store.events(chat)?;
+        let evs: Vec<Event> = evs
+            .iter()
+            .map(|b| postcard::from_bytes(b))
+            .collect::<Result<_, _>>()?;
+        let lamport: HashMap<_, _> = evs.iter().map(|e| (e.id, e.lamport)).collect();
+        let receipts: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Receipt { up_to, kind } => {
+                    Some((e, (e.author_device, *kind), lamport.get(up_to).copied()))
+                }
+                _ => None,
+            })
+            .collect();
+        let (mut best, mut last) = (HashMap::new(), HashMap::<_, u64>::new());
+        for (e, who, to) in &receipts {
+            let l = last.entry(*who).or_default();
+            *l = (*l).max(e.lamport);
+            if let Some(to) = to {
+                let b = best.entry(*who).or_insert((*to, e.lamport, e.id));
+                if (*to, e.lamport) > (b.0, b.1) {
+                    *b = (*to, e.lamport, e.id);
+                }
+            }
+        }
+        for (e, who, to) in receipts {
+            let drop = match to {
+                Some(_) => best[&who].2 != e.id,
+                None => e.lamport < last[&who],
+            };
+            if drop {
+                if let Some((env_id, data)) = self.store.event_env(&e.id)? {
+                    let env: Envelope = postcard::from_bytes(&data)?;
+                    self.store.drop_envelope(&env_id, &env.group_id)?;
+                }
+                self.store.take_event(&e.id)?;
+            }
+        }
+        Ok(())
     }
 
     fn store_event(&self, ev: &Event, chat: &Chat) -> Result<bool> {
@@ -411,6 +474,9 @@ impl State {
         };
         self.save_mls()?;
         self.store_env(env)?;
+        for (c, _) in out.iter().filter(|(_, e)| is_receipt(&e.body)) {
+            self.compact_receipts(chat_key(c))?;
+        }
         Ok(out)
     }
 
@@ -431,7 +497,11 @@ impl State {
                     let ev: Event = postcard::from_bytes(&data)?;
                     ensure!(verify_event(&ev), "bad signature");
                     ensure!(ev.author_device == sender, "author is not the MLS sender");
-                    self.store_event(&ev, &chat)?.then_some((chat, ev))
+                    let new = self.store_event(&ev, &chat)?;
+                    if new && is_receipt(&ev.body) {
+                        self.store.set_event_env(&ev.id, &envelope_id(env))?;
+                    }
+                    new.then_some((chat, ev))
                 }
                 Ok(Incoming::Commit) => None,
                 // Before our join (or past retention): unreadable for us, kept so we can forward it.
@@ -623,6 +693,13 @@ impl Node {
             &gids,
         )?;
         let st = State { mls, ..st };
+        // Databases from before compact receipts: drop the superseded ones once.
+        if st.store.meta("receipts-compact")?.is_none() {
+            for c in st.store.chats()? {
+                st.compact_receipts(&c)?;
+            }
+            st.store.set_meta("receipts-compact", &[1])?;
+        }
         let mut relays = st.relays()?;
         relays.extend(opts.own_relay.clone());
         relays.extend(opts.extra_relays.iter().cloned());
@@ -2442,6 +2519,10 @@ impl Node {
             let env = st.envelope(gid, ct, epoch)?;
             st.store_event(&ev, chat)?;
             st.store_env(&env)?;
+            if is_receipt(&ev.body) {
+                st.store.set_event_env(&ev.id, &envelope_id(&env))?;
+                st.compact_receipts(chat_key(chat))?;
+            }
             (ev, env, st.peers_of(&gid)?)
         };
         if is_msg(&ev.body) {
@@ -2459,7 +2540,6 @@ impl Node {
     }
 
     /// One Delivered receipt per chat in a received batch, up to its newest text from someone else (§7.4).
-    // shortcut: receipts are stored events (~members per message); prune or aggregate if history grows too big.
     fn send_receipt(&self, evs: &[(Chat, Event)]) {
         let mine = self.mine();
         let mut last: HashMap<Chat, &Event> = HashMap::new();
@@ -2648,6 +2728,7 @@ impl Node {
             // Older apps skip the Digest, so they keep getting the full list.
             let digest = SyncMsg::Digest(digest(&ids));
             if !self.digest_peers.lock().unwrap().contains(&id) {
+                let ids = [ids, st.dropped(&sees, &id)?].concat();
                 self.broadcast(to.clone(), SyncMsg::Have { ids, reply: true });
             }
             self.broadcast(to, digest);
@@ -3098,13 +3179,15 @@ impl Node {
                         self.broadcast(to.clone(), m);
                     }
                     let ids = have_ids(&st.env_groups()?, &sees, &who, own);
+                    let ids = [ids, st.dropped(&sees, &who)?].concat();
                     self.broadcast(to, SyncMsg::Have { ids, reply: false });
                 }
             }
             SyncMsg::Digest(theirs) => {
                 self.digest_peers.lock().unwrap().insert(who);
                 let own = st.mine(me)?.contains(&who);
-                let ids = have_ids(&st.env_groups()?, &st.audience()?, &who, own);
+                let sees = st.audience()?;
+                let ids = have_ids(&st.env_groups()?, &sees, &who, own);
                 // As a `Have { reply: true }` would: addresses and presence back, history on a mismatch.
                 let to = vec![st.store.peer(from.as_bytes())?];
                 self.broadcast(to.clone(), SyncMsg::Peers(self.peer_list(&st, &who)?));
@@ -3113,6 +3196,7 @@ impl Node {
                     self.broadcast(to.clone(), m);
                 }
                 if digest(&ids) != theirs {
+                    let ids = [ids, st.dropped(&sees, &who)?].concat();
                     self.broadcast(to, SyncMsg::Have { ids, reply: true });
                 }
             }
@@ -3377,6 +3461,10 @@ fn is_msg(b: &EventBody) -> bool {
 }
 
 /// What counts as unread from someone else: a message or a call.
+fn is_receipt(b: &EventBody) -> bool {
+    matches!(b, EventBody::Receipt { .. })
+}
+
 fn is_incoming(b: &EventBody) -> bool {
     is_msg(b)
         || matches!(
