@@ -49,9 +49,14 @@ pub struct DirRecord {
 }
 
 /// What an account root signs to let a linked device update the account's username.
-// shortcut: an unlinked device keeps a valid cert; add a revocation list if that matters.
+/// The cert stays valid by itself: a directory server refuses a device the account revoked ([`revoke_msg`]).
 pub(crate) fn device_cert_msg(dev: &[u8; 32]) -> Vec<u8> {
     postcard::to_allocvec(&(b"mycel-device", dev)).expect("cert serializes")
+}
+
+/// What an account root signs to tell directory servers that `dev` is no longer its device.
+pub(crate) fn revoke_msg(dev: &[u8; 32]) -> Vec<u8> {
+    postcard::to_allocvec(&(b"mycel-revoke", dev)).expect("revocation serializes")
 }
 
 /// Separate from the public directory certificate, which never grants MLS access.
@@ -145,6 +150,13 @@ enum DirReq {
         size: u32,
     },
     GetHistory([u8; 32]),
+    /// The account stops vouching for `dev`: `sig` is the account's over [`revoke_msg`].
+    /// Last, so an older server only fails to decode it and the client ignores that.
+    Revoke {
+        account: [u8; 32],
+        dev: [u8; 32],
+        sig: Vec<u8>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -163,6 +175,7 @@ enum DirResp {
 pub const DIR_TAKEN: &str = "username taken";
 pub const DIR_RELEASED: &str = "username released by server administrator";
 pub(crate) const RELEASED_NAMES: &str = "directory-released.json";
+pub(crate) const REVOKED_DEVICES: &str = "directory-revoked.json";
 
 /// The names and their records, kept in a JSON file; one mutex makes check-and-set atomic.
 struct Db {
@@ -171,6 +184,8 @@ struct Db {
     /// Account → its username.
     by_acct: HashMap<[u8; 32], String>,
     released: BTreeMap<String, BTreeSet<[u8; 32]>>,
+    /// (account, device) pairs the account revoked.
+    revoked: BTreeSet<([u8; 32], [u8; 32])>,
 }
 
 impl Db {
@@ -186,6 +201,11 @@ impl Db {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
                 Err(e) => return Err(e.into()),
             };
+        let revoked = match std::fs::read(file.with_file_name(REVOKED_DEVICES)) {
+            Ok(b) => serde_json::from_slice(&b)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(e) => return Err(e.into()),
+        };
         names.retain(|name, record| {
             !released
                 .get(name)
@@ -197,6 +217,7 @@ impl Db {
             names,
             by_acct,
             released,
+            revoked,
         })
     }
 
@@ -257,6 +278,10 @@ impl Db {
                     .or_else(|| self.names.values().find(|r| r.key == k))
                     .cloned(),
             ),
+            DirReq::Revoke { account, dev, sig } => match self.revoke(account, dev, &sig) {
+                Ok(()) => DirResp::Ok,
+                Err(e) => DirResp::Err(e.to_string()),
+            },
             DirReq::EnrollPassword(..)
             | DirReq::LoginPassword(..)
             | DirReq::PutHistory { .. }
@@ -264,11 +289,29 @@ impl Db {
         }
     }
 
+    fn revoke(&mut self, account: [u8; 32], dev: [u8; 32], sig: &[u8]) -> Result<()> {
+        ensure!(
+            verify_bytes(&account, &revoke_msg(&dev), sig),
+            "bad signature"
+        );
+        if self.revoked.insert((account, dev)) {
+            let file = self.file.with_file_name(REVOKED_DEVICES);
+            let tmp = file.with_extension("tmp");
+            std::fs::write(&tmp, serde_json::to_vec(&self.revoked)?)?;
+            std::fs::rename(tmp, file)?;
+        }
+        Ok(())
+    }
+
     /// First come first served; any device of the owner account may update its record or move
     /// it to a free name.
     fn register(&mut self, r: DirRecord) -> Result<()> {
         r.check()?;
         let acct = r.owner();
+        ensure!(
+            !self.revoked.contains(&(acct, r.key)),
+            "device was unlinked from the account"
+        );
         ensure!(
             !self
                 .released
@@ -596,6 +639,25 @@ impl Node {
         Ok(self.dir_call(server, &DirReq::Register(rec)).await?.0)
     }
 
+    /// Tells the main servers we use that `dev` is no longer our device (it can no longer change
+    /// our username there). Best effort: a server that is down or old keeps accepting it.
+    // shortcut: no retry and no sync between cluster servers; re-unlink or rotate if a server missed it.
+    pub async fn dir_revoke(&self, dev: [u8; 32]) {
+        let (me, urls) = (self.device_id(), self.mailbox_urls());
+        let sig = sign_bytes(self.net.secret_key(), &revoke_msg(&dev));
+        if self.account() != me {
+            return;
+        }
+        let req = DirReq::Revoke {
+            account: me,
+            dev,
+            sig,
+        };
+        for url in urls {
+            let _ = self.dir_call_one(&url, &req).await;
+        }
+    }
+
     pub async fn dir_lookup(&self, server: &str, name: &str) -> Result<Option<DirRecord>> {
         match self.dir_call(server, &DirReq::Lookup(name.into())).await?.1 {
             DirResp::Found(r) => Ok(r),
@@ -708,6 +770,30 @@ mod tests {
             cert: vec![],
         }
         .sign(key)
+    }
+
+    #[test]
+    fn revoked_device_cannot_update() {
+        let d = tempfile::tempdir().unwrap();
+        let mut db = Db::load(d.path().join("d.json")).unwrap();
+        let (root, dev) = (SecretKey::generate(), SecretKey::generate());
+        let mut r = rec(&dev, "alice", 1);
+        r.account = *root.public().as_bytes();
+        r.cert = sign_bytes(&root, &device_cert_msg(dev.public().as_bytes()));
+        let linked = |ts| {
+            let mut r = DirRecord { ts, ..r.clone() };
+            r.sig = sign_bytes(&dev, &r.msg());
+            r
+        };
+        db.register(linked(1)).unwrap();
+        let (acct, d_id) = (*root.public().as_bytes(), *dev.public().as_bytes());
+        let sig = sign_bytes(&root, &revoke_msg(&d_id));
+        assert!(db.revoke(acct, d_id, &sig[1..]).is_err(), "bad signature");
+        assert!(db.revoke(d_id, d_id, &sig).is_err(), "not the account's");
+        db.revoke(acct, d_id, &sig).unwrap();
+        assert!(db.register(linked(2)).is_err(), "revoked");
+        let db = Db::load(d.path().join("d.json")).unwrap();
+        assert!(db.revoked.contains(&(acct, d_id)), "kept on disk");
     }
 
     #[test]

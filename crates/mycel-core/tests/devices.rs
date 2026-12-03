@@ -101,6 +101,12 @@ async fn two_devices_one_contact() {
     until("14", || c.account_of(&b.device_id()) == b.device_id()).await;
     assert_eq!(a.devices(), [a.device_id()]);
 
+    // Its messages no longer reach anyone as the owner's.
+    let _ = b.send_text(&kc, "после отвязки", None);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!texts(c, &ka).contains(&"после отвязки".to_string()));
+    assert!(!texts(a, &kc).contains(&"после отвязки".to_string()));
+
     for n in &nodes {
         n.close().await;
     }

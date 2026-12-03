@@ -1839,7 +1839,10 @@ async fn devices(st: State<'_, App>) -> R<Vec<Device>> {
 
 #[tauri::command]
 async fn unlink_device(st: State<'_, App>, id: String) -> R<()> {
-    st.node()?.unlink_device(unhex(&id)?).map_err(err)
+    let (node, dev) = (st.node()?, unhex(&id)?);
+    node.unlink_device(dev).map_err(err)?;
+    node.dir_revoke(dev).await;
+    Ok(())
 }
 
 fn qr(link: String) -> R<Invite> {
