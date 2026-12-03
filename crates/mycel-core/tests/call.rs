@@ -1,5 +1,5 @@
 use mycel_core::mycel_proto::{CallAction, Event, EventBody};
-use mycel_core::{AUDIO, Frame, Node, Opts, VIDEO_KEY};
+use mycel_core::{AUDIO, Frame, KEY_REQUEST, Node, Opts, VIDEO_DELTA, VIDEO_KEY};
 use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
@@ -375,4 +375,47 @@ async fn call_session_stays_open_for_rejoin() {
     for n in [a, b, c] {
         n.close().await;
     }
+}
+
+/// A lost video frame (full queue) or a peer's request makes our encoder emit a key frame, at most every ~400 ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_frame_requested_after_loss() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, _rx_a) = Node::open(dirs[0].path(), "pa", &Opts::default())
+        .await
+        .unwrap();
+    let (b, mut rx_b) = Node::open(dirs[1].path(), "pb", &Opts::default())
+        .await
+        .unwrap();
+    a.create_space().unwrap();
+    b.join(&a.invite().await.unwrap()).await.unwrap();
+    let (mut fa, mut fb) = (a.call_frames(), b.call_frames());
+    let (id, _) = a.call_offer(&None, true).unwrap();
+    recv_call(&mut rx_b).await;
+    b.call_accept(id).unwrap();
+    exchange(&a, &mut fb, AUDIO, b"up").await;
+    while fa.try_recv().is_ok() {}
+
+    // Peer's request reaches our UI once; a second one within the gap does not.
+    let req = exchange(&b, &mut fa, KEY_REQUEST, b"").await;
+    assert_eq!((req.kind, req.from), (KEY_REQUEST, b.device_id()));
+    b.call_send(KEY_REQUEST, b"").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), fa.recv())
+            .await
+            .is_err()
+    );
+
+    // Overflowing the video queue (nobody reads on b) tells our own encoder.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while fa.try_recv().is_ok() {}
+    let big = vec![7u8; 20_000];
+    for _ in 0..3000 {
+        a.call_send(VIDEO_DELTA, &big).unwrap();
+    }
+    let f = tokio::time::timeout(Duration::from_secs(2), fa.recv())
+        .await
+        .expect("no key frame request after drop")
+        .unwrap();
+    assert_eq!((f.kind, f.from), (KEY_REQUEST, a.device_id()));
 }
