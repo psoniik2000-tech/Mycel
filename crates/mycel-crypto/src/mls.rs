@@ -1,4 +1,4 @@
-//! MLS groups (DESIGN.md §5): the space group plus 1:1 chat groups, state kept in a byte blob the caller persists.
+//! MLS groups (DESIGN.md §5): the space group plus 1:1 chat groups, state kept as key-value rows the caller persists.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use openmls::prelude::tls_codec::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::types::SignatureScheme;
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 /// Old-epoch app messages stay decryptable for a while (late delivery via sync).
@@ -45,26 +46,30 @@ pub enum Incoming {
 /// (added device ids, commit, welcome).
 pub type Added = (Vec<[u8; 32]>, Vec<u8>, Vec<u8>);
 
+/// The MLS store as key-value rows.
+pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Rows of a whole-store dump written by versions before row-level saving.
+pub fn legacy_rows(dump: &[u8]) -> Result<Rows> {
+    Ok(postcard::from_bytes(dump)?)
+}
+
 pub struct Mls {
     provider: Provider,
     signer: SignatureKeyPair,
     cred: CredentialWithKey,
     groups: HashMap<Vec<u8>, MlsGroup>,
+    /// The rows as last written by `persist`.
+    saved: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
 }
 
 impl Mls {
     /// The MLS identity and signature key are the device key, so MLS sender == NodeId.
-    /// `state` is a previous `state()` dump; the groups `group_ids` are loaded from it.
-    pub fn new(
-        key: &crate::SecretKey,
-        state: Option<&[u8]>,
-        group_ids: &[Vec<u8>],
-    ) -> Result<Self> {
+    /// `rows` are the saved store; the groups `group_ids` are loaded from it.
+    pub fn new(key: &crate::SecretKey, rows: Rows, group_ids: &[Vec<u8>]) -> Result<Self> {
         let provider = Provider::default();
-        if let Some(s) = state {
-            let kv: Vec<(Vec<u8>, Vec<u8>)> = postcard::from_bytes(s)?;
-            *provider.storage.values.write().unwrap() = kv.into_iter().collect();
-        }
+        let saved: HashMap<_, _> = rows.into_iter().collect();
+        *provider.storage.values.write().unwrap() = saved.clone();
         let pk = key.public().as_bytes().to_vec();
         let signer = SignatureKeyPair::from_raw(
             SignatureScheme::ED25519,
@@ -86,14 +91,38 @@ impl Mls {
             signer,
             cred,
             groups,
+            saved: Mutex::new(saved),
         })
     }
 
-    // shortcut: whole MLS store dumped after every operation; row-level StorageProvider on SQLCipher if it gets slow.
-    pub fn state(&self) -> Vec<u8> {
+    /// Hands `write(put, delete)` only the rows changed since the last successful write.
+    pub fn persist(
+        &self,
+        write: impl FnOnce(&[(&[u8], &[u8])], &[&[u8]]) -> Result<()>,
+    ) -> Result<()> {
         let values = self.provider.storage.values.read().unwrap();
-        let kv: Vec<(&Vec<u8>, &Vec<u8>)> = values.iter().collect();
-        postcard::to_allocvec(&kv).expect("state serializes")
+        let mut saved = self.saved.lock().unwrap();
+        let put: Vec<(&[u8], &[u8])> = values
+            .iter()
+            .filter(|(k, v)| saved.get(*k) != Some(v))
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let gone: Vec<Vec<u8>> = saved
+            .keys()
+            .filter(|k| !values.contains_key(*k))
+            .cloned()
+            .collect();
+        if put.is_empty() && gone.is_empty() {
+            return Ok(());
+        }
+        write(&put, &gone.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+        for (k, v) in put {
+            saved.insert(k.to_vec(), v.to_vec());
+        }
+        for k in &gone {
+            saved.remove(k);
+        }
+        Ok(())
     }
 
     pub fn create_group(&mut self, group_id: &[u8]) -> Result<()> {
@@ -235,7 +264,7 @@ impl Mls {
         recipients: &[([u8; 32], Vec<u8>)],
         snapshot: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut mls = Self::new(key, None, &[])?;
+        let mut mls = Self::new(key, vec![], &[])?;
         mls.create_group(gid)?;
         let kps: Vec<_> = recipients.iter().map(|(_, kp)| kp.clone()).collect();
         let (ids, _, welcome) = mls.add_members(gid, &kps)?;
@@ -338,8 +367,8 @@ mod tests {
             SecretKey::generate(),
             SecretKey::generate(),
         );
-        let b_state = Mls::new(&b, None, &[])?;
-        let c_state = Mls::new(&c, None, &[])?;
+        let b_state = Mls::new(&b, vec![], &[])?;
+        let c_state = Mls::new(&c, vec![], &[])?;
         let kp = b_state.key_package(true)?;
         let (welcome, data) =
             Mls::seal_snapshot(&a, &[3; 32], &[(*b.public().as_bytes(), kp)], b"history")?;
@@ -360,9 +389,9 @@ mod tests {
         let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
         let admin = *ka.public().as_bytes();
         let g = &[7; 32];
-        let mut a = Mls::new(&ka, None, &[]).unwrap();
+        let mut a = Mls::new(&ka, vec![], &[]).unwrap();
         a.create_group(g).unwrap();
-        let mut b = Mls::new(&kb, None, &[]).unwrap();
+        let mut b = Mls::new(&kb, vec![], &[]).unwrap();
         let (id, _commit, welcome) = a.add_members(g, &[b.key_package(false).unwrap()]).unwrap();
         assert_eq!(id, vec![*kb.public().as_bytes()]);
         assert_eq!(b.join(&welcome).unwrap(), g.to_vec());
@@ -375,8 +404,22 @@ mod tests {
         };
         assert_eq!((sender, data.as_slice()), (admin, &b"secret"[..]));
 
-        // Restart B from its dumped state.
-        let mut b = Mls::new(&kb, Some(&b.state()), &[g.to_vec()]).unwrap();
+        // Restart B from its saved rows: the first write has everything, a second nothing new.
+        let mut rows = HashMap::new();
+        let mut save = |b: &Mls| {
+            let mut n = 0;
+            b.persist(|put, del| {
+                n = put.len() + del.len();
+                rows.extend(put.iter().map(|(k, v)| (k.to_vec(), v.to_vec())));
+                del.iter().for_each(|k| drop(rows.remove(*k)));
+                Ok(())
+            })
+            .unwrap();
+            n
+        };
+        assert!(save(&b) > 0);
+        assert_eq!(save(&b), 0);
+        let mut b = Mls::new(&kb, rows.into_iter().collect(), &[g.to_vec()]).unwrap();
         let ct = b.encrypt(g, b"back").unwrap();
         let Incoming::App { data, .. } = a.process(g, &ct, Some(&admin)).unwrap() else {
             panic!("not app")

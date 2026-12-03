@@ -21,7 +21,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS events (
                  id BLOB PRIMARY KEY, lamport INTEGER NOT NULL, ts INTEGER NOT NULL, data BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS envelopes (id BLOB PRIMARY KEY, data BLOB NOT NULL);
-             CREATE TABLE IF NOT EXISTS peers (id BLOB PRIMARY KEY, addr BLOB NOT NULL);",
+             CREATE TABLE IF NOT EXISTS peers (id BLOB PRIMARY KEY, addr BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS mls (k BLOB PRIMARY KEY, v BLOB NOT NULL);",
         )
         .context("wrong password or corrupt database")?;
         // Receive time for retention (§7.3); fails harmlessly once the column exists.
@@ -67,6 +68,47 @@ impl Store {
     /// Deletes the key; true if it existed (one-time tokens).
     pub fn take_meta(&self, k: &str) -> Result<bool> {
         Ok(self.db.execute("DELETE FROM meta WHERE k = ?1", [k])? == 1)
+    }
+
+    /// The MLS store rows. A whole-store dump of older versions (meta `mls`, read by `legacy`)
+    /// moves into the table once, in the same transaction that drops it.
+    pub fn mls_rows(
+        &self,
+        legacy: impl FnOnce(&[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let tx = self.db.unchecked_transaction()?;
+        if let Some(dump) = self.meta("mls")? {
+            let empty: bool =
+                tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM mls)", [], |r| r.get(0))?;
+            if empty {
+                for (k, v) in legacy(&dump)? {
+                    tx.execute("INSERT INTO mls (k, v) VALUES (?1, ?2)", params![k, v])?;
+                }
+            }
+            tx.execute("DELETE FROM meta WHERE k = 'mls'", [])?;
+        }
+        let rows = tx
+            .prepare("SELECT k, v FROM mls")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Writes changed MLS rows and drops deleted ones, all or nothing.
+    pub fn mls_write(&self, put: &[(&[u8], &[u8])], del: &[&[u8]]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for (k, v) in put {
+            tx.execute(
+                "INSERT OR REPLACE INTO mls (k, v) VALUES (?1, ?2)",
+                params![k, v],
+            )?;
+        }
+        for k in del {
+            tx.execute("DELETE FROM mls WHERE k = ?1", [k])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn insert_envelope(&self, id: &[u8], data: &[u8]) -> Result<()> {
@@ -272,6 +314,39 @@ mod tests {
         assert!(Store::open(&dir, "pw").is_err());
         let s = Store::open(&dir, "new").unwrap();
         assert_eq!(s.meta("k").unwrap(), Some(b"v".to_vec()));
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mls_rows_and_legacy_dump() {
+        let dir = std::env::temp_dir().join(format!("mycel-mls-{}", now_ms()));
+        let s = Store::open(&dir, "pw").unwrap();
+        // An older version's dump moves into rows once; its decoder runs only then.
+        s.set_meta("mls", b"ab").unwrap();
+        let legacy = |d: &[u8]| Ok(vec![(d[..1].to_vec(), d[1..].to_vec())]);
+        assert_eq!(
+            s.mls_rows(legacy).unwrap(),
+            vec![(b"a".to_vec(), b"b".to_vec())]
+        );
+        assert!(s.meta("mls").unwrap().is_none());
+        let rows = s.mls_rows(|_| unreachable!()).unwrap();
+        assert_eq!(rows, vec![(b"a".to_vec(), b"b".to_vec())]);
+        // A broken dump fails without losing it.
+        s.mls_write(&[], &[b"a"]).unwrap();
+        s.set_meta("mls", b"x").unwrap();
+        assert!(s.mls_rows(|_| anyhow::bail!("bad")).is_err());
+        assert!(s.meta("mls").unwrap().is_some());
+        s.take_meta("mls").unwrap();
+        // Rows change one by one.
+        s.mls_write(&[(b"a", b"c"), (b"d", b"e")], &[]).unwrap();
+        s.mls_write(&[], &[b"d"]).unwrap();
+        drop(s);
+        let s = Store::open(&dir, "pw").unwrap();
+        assert_eq!(
+            s.mls_rows(|_| unreachable!()).unwrap(),
+            vec![(b"a".to_vec(), b"c".to_vec())]
+        );
         drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
