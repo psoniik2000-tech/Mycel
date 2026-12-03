@@ -35,7 +35,7 @@ pub mod dir;
 mod fcm;
 mod privacy;
 mod serverbox;
-pub use call::{AUDIO, Frame, LinkStats, VIDEO_DELTA, VIDEO_KEY};
+pub use call::{AUDIO, Frame, KEY_REQUEST, LinkStats, VIDEO_DELTA, VIDEO_KEY};
 pub use mycel_crypto::safety_code;
 pub use mycel_net::RelayUrl;
 pub use mycel_proto;

@@ -17,6 +17,11 @@ use tokio::time::{Instant, sleep, timeout};
 pub const AUDIO: u8 = 0;
 pub const VIDEO_KEY: u8 = 1;
 pub const VIDEO_DELTA: u8 = 2;
+/// "Send a key frame now" (like PLI): empty datagram to a sender, or our own signal to the UI after a drop.
+/// A 0.2.x peer takes it for a broken video frame and waits for the next key frame, which this very request brings.
+pub const KEY_REQUEST: u8 = 3;
+/// Key frame requests (and the key frames they cause) are spaced at least this far apart.
+const KEY_GAP: Duration = Duration::from_millis(400);
 const MAX_FRAME: usize = 4 << 20;
 const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const SOLO_LIMIT: Duration = Duration::from_secs(180);
@@ -39,6 +44,9 @@ pub(crate) struct Call {
     key: [u8; 32],
     video: bool,
     seq: u64,
+    /// When we last sent a key frame request / last let one reach the encoder.
+    asked_at: Option<Instant>,
+    key_at: Option<Instant>,
     conns: HashMap<EndpointId, CallConn>,
     joined_at: Instant,
     solo_since: Option<Instant>,
@@ -49,6 +57,16 @@ enum JoinState {
     Starting,
     Announced,
     Superseded,
+}
+
+/// True (and restarts the gap) if `KEY_GAP` has passed since `at`.
+fn gap_over(at: &mut Option<Instant>) -> bool {
+    let now = Instant::now();
+    if at.is_some_and(|t| now.duration_since(t) < KEY_GAP) {
+        return false;
+    }
+    *at = Some(now);
+    true
 }
 
 impl Call {
@@ -261,16 +279,32 @@ impl Node {
 
     /// Encrypts a frame and sends it to every connected participant.
     pub fn call_send(&self, kind: u8, data: &[u8]) -> Result<()> {
+        let me = self.device_id();
         let mut g = self.call.lock().unwrap();
         let c = g.as_mut().context("not in a call")?;
+        if kind == KEY_REQUEST && !gap_over(&mut c.asked_at) {
+            return Ok(());
+        }
         c.seq += 1;
         let pkt = mycel_media::seal_frame(&c.key, kind, c.seq, data);
+        let mut dropped = false;
         for (conn, video, _) in c.conns.values() {
-            if kind == AUDIO {
+            if kind == AUDIO || kind == KEY_REQUEST {
                 let _ = conn.send_datagram(pkt.clone().into());
             } else {
-                // shortcut: a full queue drops the frame (artifacts until the next key frame, ≤2 s); ask for a key frame if that shows.
-                let _ = video.try_send(pkt.clone());
+                dropped |= video.try_send(pkt.clone()).is_err();
+            }
+        }
+        // A full queue dropped the frame: the next one must be a key frame, so tell our encoder.
+        if dropped && gap_over(&mut c.key_at) {
+            let tx = self.frames.lock().unwrap().clone();
+            if let Some(tx) = tx {
+                let _ = tx.try_send(Frame {
+                    from: me,
+                    kind: KEY_REQUEST,
+                    seq: 0,
+                    data: vec![],
+                });
             }
         }
         Ok(())
@@ -484,6 +518,8 @@ impl Node {
             key: frame_key(&secret, &me),
             video,
             seq: u64::from_be_bytes(seq) >> 2,
+            asked_at: None,
+            key_at: None,
             conns: HashMap::new(),
             joined_at,
             solo_since: Some(joined_at),
@@ -607,6 +643,12 @@ impl Node {
             eprintln!("mycel: undecryptable call frame from {}", hex(&from[..4]));
             return;
         };
+        if kind == KEY_REQUEST {
+            let mut g = self.call.lock().unwrap();
+            if !g.as_mut().is_some_and(|c| gap_over(&mut c.key_at)) {
+                return;
+            }
+        }
         let tx = self.frames.lock().unwrap().clone();
         if let Some(tx) = tx {
             let _ = tx

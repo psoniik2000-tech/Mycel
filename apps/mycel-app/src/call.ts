@@ -5,7 +5,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { Accessor, createSignal, Setter } from "solid-js";
 
-const AUDIO = 0, VIDEO_KEY = 1, VIDEO_DELTA = 2;
+const AUDIO = 0, VIDEO_KEY = 1, VIDEO_DELTA = 2, KEY_REQUEST = 3;
 const KEY_EVERY = 48; // frames (~2 s): late joiners and dropped frames recover by the next key frame
 const FRAME_US = 20_000; // one Opus frame
 const HANGOVER = 400; // ms the voice gate stays open after the level drops
@@ -446,6 +446,7 @@ export class CallMedia {
     const kind = v.getUint8(0);
     const id = [...new Uint8Array(buf, 1, 4)].map((b) => b.toString(16).padStart(2, "0")).join("");
     const data = new Uint8Array(buf, 13);
+    if (kind === KEY_REQUEST) return void (this.forceKey = true); // a peer lost a frame, or our queue dropped one
     const p = this.peer(id);
     p.rxBytes += buf.byteLength;
     if (kind === AUDIO) return this.receiveAudio(p, data);
@@ -463,7 +464,7 @@ export class CallMedia {
           p.videoAt = Date.now();
         },
         // Broken stream: start over from the next key frame.
-        error: () => (p.key = false),
+        error: () => ((p.key = false), send(KEY_REQUEST, new Uint8Array())),
       });
       p.vdec.configure({ codec: "vp8" });
     }
