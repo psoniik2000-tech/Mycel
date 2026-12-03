@@ -21,7 +21,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS events (
                  id BLOB PRIMARY KEY, lamport INTEGER NOT NULL, ts INTEGER NOT NULL, data BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS envelopes (id BLOB PRIMARY KEY, data BLOB NOT NULL);
-             CREATE TABLE IF NOT EXISTS peers (id BLOB PRIMARY KEY, addr BLOB NOT NULL);",
+             CREATE TABLE IF NOT EXISTS peers (id BLOB PRIMARY KEY, addr BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS dropped (
+                 id BLOB PRIMARY KEY, grp BLOB NOT NULL, ts INTEGER NOT NULL);",
         )
         .context("wrong password or corrupt database")?;
         // Receive time for retention (§7.3); fails harmlessly once the column exists.
@@ -39,6 +41,8 @@ impl Store {
             "ALTER TABLE events ADD COLUMN chat BLOB NOT NULL DEFAULT x''",
             [],
         );
+        // Envelope an event came in (receipts only), so a superseded receipt can drop it too.
+        let _ = db.execute("ALTER TABLE events ADD COLUMN env BLOB", []);
         Ok(Self { db })
     }
 
@@ -77,10 +81,15 @@ impl Store {
         Ok(())
     }
 
+    /// Stored or dropped (`drop_envelope`): either way not to be taken again.
     pub fn has_envelope(&self, id: &[u8]) -> Result<bool> {
         Ok(self
             .db
-            .query_row("SELECT 1 FROM envelopes WHERE id = ?1", [id], |_| Ok(()))
+            .query_row(
+                "SELECT 1 FROM envelopes WHERE id = ?1 UNION ALL SELECT 1 FROM dropped WHERE id = ?1",
+                [id],
+                |_| Ok(()),
+            )
             .optional()?
             .is_some())
     }
@@ -90,6 +99,45 @@ impl Store {
         let mut st = self.db.prepare("SELECT id, data FROM envelopes")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Deletes an envelope but remembers its id and group (`dropped`).
+    pub fn drop_envelope(&self, id: &[u8], group: &[u8]) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO dropped (id, grp, ts) SELECT id, ?2, ts FROM envelopes WHERE id = ?1",
+            params![id, group],
+        )?;
+        self.db
+            .execute("DELETE FROM envelopes WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// (id, group) of every dropped envelope.
+    pub fn dropped(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut st = self.db.prepare("SELECT id, grp FROM dropped")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Records the envelope an event came in.
+    pub fn set_event_env(&self, event: &[u8], env: &[u8]) -> Result<()> {
+        self.db.execute(
+            "UPDATE events SET env = ?2 WHERE id = ?1",
+            params![event, env],
+        )?;
+        Ok(())
+    }
+
+    /// (id, data) of the envelope an event came in, if known and still stored.
+    pub fn event_env(&self, event: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT n.id, n.data FROM events e JOIN envelopes n ON n.id = e.env WHERE e.id = ?1",
+                [event],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Returns false if the event was already stored.
@@ -180,6 +228,9 @@ impl Store {
         Ok(self
             .db
             .execute("DELETE FROM envelopes WHERE ts < ?1", [before_ms])?
+            + self
+                .db
+                .execute("DELETE FROM dropped WHERE ts < ?1", [before_ms])?
             + self
                 .db
                 .execute("DELETE FROM events WHERE ts < ?1", [before_ms])?)
