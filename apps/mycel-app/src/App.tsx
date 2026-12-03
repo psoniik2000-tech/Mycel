@@ -2346,6 +2346,11 @@ function Chat(p: {
   };
   // Bubbles: an album is one, shown at its first message.
   const grouped = createMemo(() => albums(shown()));
+  // Only bubbles that arrive while the chat is open pop in: not the history on open, nor one re-rendered for a new status.
+  const known = new Set<string>();
+  let settled = false;
+  createEffect(() => shown().length && requestAnimationFrame(() => (settled = true)));
+  setTimeout(() => (settled = true), 1500); // an empty chat
   const itemsOf = (m: Msg) => grouped().items.get(m.id) ?? [m];
   // An album speaks (reply, copy, edit) through the message carrying its caption.
   const headOf = (m: Msg) => itemsOf(m).find((x) => x.text) ?? m;
@@ -2375,6 +2380,7 @@ function Chat(p: {
       chain = job.catch(() => {});
       const real = await job;
       playSendSound();
+      known.add(real);
       setPending((ps) => ps.map((x) => (x.id === id ? { ...x, real } : x)));
       setErr("");
       await p.reload();
@@ -2915,6 +2921,8 @@ function Chat(p: {
             {(m, i) => {
               const prev = () => grouped().list[i() - 1], next = () => grouped().list[i() + 1];
               const items = () => itemsOf(m), head = () => headOf(m);
+              const born = settled && !known.has(m.id);
+              known.add(m.id);
               const status = () => Math.min(...items().map((x) => x.status));
               // 1–3 emoji and nothing else: large, without a bubble.
               const big = () => (items().length === 1 && !m.media && !m.reply && !m.fwd ? emojiOnly(head().text ?? "") : 0);
@@ -2929,7 +2937,7 @@ function Chat(p: {
                     </div>
                   ) : (
                     <div class="msg" data-id={items().map((x) => x.id).join(" ")}
-                      classList={{ mine: m.mine, cont: same(prev(), m), tail: !same(m, next()), sel: sel().includes(m.id), found: items().some((x) => x.id === hit()),
+                      classList={{ born, mine: m.mine, cont: same(prev(), m), tail: !same(m, next()), sel: sel().includes(m.id), found: items().some((x) => x.id === hit()),
                         // Photo/video alone: edge to edge with the time over it; a video note has no bubble at all.
                         bare: items().length === 1 && !!m.media && (m.media.kind === "photo" || m.media.kind === "video") && !m.text && !m.reply && !m.fwd && !m.reactions.length,
                         note: m.media?.kind === "videonote" && !m.text && !m.reply, big: !!big() || !!m.sticker, sticker: !!m.sticker }}
