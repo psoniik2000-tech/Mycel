@@ -143,7 +143,7 @@ input, textarea {
   display: flex; align-items: center; gap: 10px; min-height: 56px; padding: 6px 8px 6px 16px;
   border-bottom: 1px solid var(--line); background: var(--panel);
 }
-.bar h2 { flex: 1; font-size: 20px; }
+.bar h2 { flex: 1; font-size: 20px; letter-spacing: -.01em; }
 .bar > button.icon:first-child { margin-left: -8px; }
 .scroll { overflow-y: auto; flex: 1; }
 
@@ -153,7 +153,7 @@ input, textarea {
 
 .row {
   display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 16px;
-  border: 0; border-radius: 0; background: none; text-align: left;
+  border: 0; border-radius: 0; background: none; text-align: left; transition: background .15s;
 }
 .row.link { cursor: pointer; }
 @media (hover: hover) { .row.link:hover { background: var(--hover); } }
@@ -167,7 +167,7 @@ input, textarea {
 .row-bottom .pin-mark { flex: none; margin-left: auto; }
 .pin-mark + .badge { margin-left: -2px; }
 .row-top, .row-bottom { display: flex; align-items: center; gap: 4px; }
-.row-top b { font-size: 16px; font-weight: 600; }
+.row-top b { font-size: 16px; font-weight: 500; letter-spacing: -.005em; }
 .row-top > svg { flex: none; }
 .row .grow > b.ellipsis { display: block; }
 .when { margin-left: auto; padding-left: 6px; display: inline-flex; align-items: center; gap: 3px; flex: none; font-size: 13px; color: var(--muted); }
@@ -258,12 +258,11 @@ input, textarea {
 .msg.born .bubble { animation: bubble-in .22s cubic-bezier(.2,.8,.2,1); transform-origin: 0 100%; }
 .msg.born.mine .bubble { transform-origin: 100% 100%; }
 @keyframes bubble-in { from { opacity: 0; transform: translateY(10px) scale(.96); } }
-.msg.flash .bubble { animation: flash 1.6s ease-out; }
-:root[data-motion="off"] .msg.flash .bubble { outline: 2px solid var(--accent); }
-@media (prefers-reduced-motion: reduce) {
-  .msg.flash .bubble { outline: 2px solid var(--accent); }
-}
-@keyframes flash { 0%, 50% { box-shadow: 0 0 0 3px var(--accent); } }
+.msg.flash .bubble { outline: 2px solid var(--accent); }
+/* Jump to a message: the whole row lights up and fades, as in Telegram (static without motion). */
+.msg.flash::before { content: ""; position: absolute; inset: -3px 0; pointer-events: none; background: color-mix(in srgb, var(--accent) 24%, transparent); animation: flash 1.6s ease-out forwards; }
+:root[data-motion="on"] .msg.flash .bubble { outline: 0; }
+@keyframes flash { 0%, 45% { opacity: 1; } to { opacity: 0; } }
 .author { font-size: calc(var(--msg-size) - 2px); font-weight: 600; margin-bottom: 2px; }
 .fwd { font-size: calc(var(--msg-size) - 2px); color: var(--accent); margin-bottom: 2px; }
 .quote {
@@ -416,7 +415,41 @@ button.del { color: var(--danger); }
 .dialog .chat-row:hover { background: var(--hover); }
 @keyframes pop { from { opacity: 0; transform: translateY(4px); } }
 
-:where(.modal > .card, .emoji-panel, .menu) { animation: panel-in .18s cubic-bezier(.2,.75,.25,1) both; }
+/* Menus grow out of the pointer (`at()` sets the origin), the emoji panel out of its button, dialogs from the centre. */
+:where(.emoji-panel, .menu) { animation: menu-in .2s cubic-bezier(.2,.9,.3,1) both; }
+:where(.modal > .card) { animation: card-in .22s cubic-bezier(.2,.9,.3,1) both; }
+.menu { transform-origin: 0 0; }
+.menu.more { transform-origin: 100% 0; }
+.emoji-panel { transform-origin: 24px 100%; }
+/* Closing (lingering() keeps them for the length of this). */
+.leaving { pointer-events: none; }
+:is(.overlay.leaving .menu, .modal.leaving > .card, .emoji-panel.leaving) { animation: leave .14s ease-in forwards; }
+.modal.leaving { animation: fade-out .14s ease-in forwards; }
+@keyframes menu-in { from { opacity: 0; transform: scale(.85); } }
+@keyframes card-in { from { opacity: 0; transform: scale(.94); } }
+@keyframes leave { to { opacity: 0; transform: scale(.92); } }
+@keyframes fade-out { to { opacity: 0; } }
+/* Banners slide down from under the header; errors fade in. */
+.update-banner { animation: banner-in .24s cubic-bezier(.2,.8,.2,1) both; }
+@keyframes banner-in { from { opacity: 0; transform: translateY(-100%); } }
+.error { animation: fade-in .2s ease-out; }
+/* Tab bar: the active pill grows in. */
+.nav.active svg { animation: nav-pill .28s cubic-bezier(.2,.9,.3,1.2); }
+@keyframes nav-pill { from { transform: scale(.75); } }
+/* Chat list placeholder until the first load. */
+.skeleton { pointer-events: none; }
+.skeleton i { display: block; background: var(--hover); border-radius: 6px; animation: skeleton .9s ease-in-out infinite alternate; }
+.skeleton .grow i { height: 14px; width: 45%; }
+.skeleton .grow i + i { height: 12px; width: 75%; margin-top: 10px; }
+.chat-row.skeleton i.avatar { border-radius: 50%; }
+@keyframes skeleton { to { opacity: .45; } }
+/* Desktop: hover answers before the click. */
+@media (hover: hover) {
+  button.icon:hover:not(:disabled) { color: var(--text); }
+  .nav:not(.active):hover svg { background: var(--hover); }
+  .reacts button:hover { background: var(--hover); }
+}
+.when, .badge, .meta { font-variant-numeric: tabular-nums; }
 :where(.replybar, .searchbar, .callbar, .incoming > .call-buttons) { animation: pop .16s ease-out both; }
 .reacts button.on .emoji { animation: reaction-pop .22s ease-out; }
 :where(.call-buttons .round, .composer .send, .emoji-panel button) { transition: scale .14s ease, background .15s; }
@@ -437,7 +470,6 @@ button, .row, .msg { -webkit-tap-highlight-color: transparent; }
 }
 :root[data-motion="on"] :where(.fab, button.primary):active:not(:disabled) { scale: .97; }
 :where(.fab, button.primary) { transition: background .15s, opacity .15s, scale .14s ease; }
-@keyframes panel-in { from { opacity: 0; transform: translateY(6px) scale(.98); } }
 @keyframes reaction-pop { 45% { scale: 1.23; } }
 
 .composer {
