@@ -135,6 +135,12 @@ impl List {
         }
     }
 
+    pub fn set_all_muted(&mut self, space: &str, chats: Vec<String>) {
+        if let Some(s) = self.spaces.iter_mut().find(|s| s.id == space) {
+            s.muted = chats;
+        }
+    }
+
     /// False: `MAX_PINNED` chats are pinned already.
     pub fn set_pinned(&mut self, space: &str, chat: &str, on: bool) -> bool {
         let Some(s) = self.spaces.iter_mut().find(|s| s.id == space) else {

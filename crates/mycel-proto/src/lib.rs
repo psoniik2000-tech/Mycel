@@ -45,6 +45,9 @@ pub enum SyncMsg {
     /// BLAKE3 over the sorted ids a `Have` to the receiver would list; a peer whose own set
     /// differs answers with a `Have` (full exchange). A new variant: older apps skip it.
     Digest(Blake3Hash),
+    /// Settings synced between the devices of one account, only ever sent to them:
+    /// (key, change time in ms, value); the later change wins. A new variant: older apps skip it.
+    Settings(Vec<(String, u64, Vec<u8>)>),
 }
 
 /// A node's address (EndpointTicket string), signed by the node key over (ticket, relay, ts_ms).
