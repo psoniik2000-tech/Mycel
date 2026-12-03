@@ -1,8 +1,24 @@
 //! A space's password kept by the OS (Credential Manager / Android Keystore), so the app opens
 //! without asking for it.
 
+/// A read that failed for a transient reason (store busy or not ready yet) is retried; only a
+/// definite "no entry" (`Ok(None)`) means there is no password. Otherwise a hiccup at startup
+/// looked like a missing password and showed the sign-in screen.
+fn retry<T>(mut f: impl FnMut() -> Result<Option<T>, ()>) -> Option<T> {
+    for i in 0..5 {
+        if let Ok(v) = f() {
+            return v;
+        }
+        if i < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(150 << i));
+        }
+    }
+    None
+}
+
 #[cfg(not(target_os = "android"))]
 mod imp {
+    use super::retry;
     use std::path::Path;
 
     // shortcut: on Linux keyring has no backend enabled here (mock store), so "remember" lasts until exit.
@@ -18,7 +34,11 @@ mod imp {
     }
 
     pub fn load(root: &Path, id: &str) -> Option<String> {
-        entry(root, id).ok()?.get_password().ok()
+        retry(|| match entry(root, id).and_then(|e| e.get_password()) {
+            Ok(p) => Ok(Some(p)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(()),
+        })
     }
 
     pub fn forget(root: &Path, id: &str) {
@@ -32,6 +52,7 @@ mod imp {
 /// the ciphertext in `<root>/keys/<id>` (DESIGN §10).
 #[cfg(target_os = "android")]
 mod imp {
+    use super::retry;
     use jni::JNIEnv;
     use jni::objects::{JByteArray, JClass, JObject, JValue};
     use std::path::{Path, PathBuf};
@@ -105,7 +126,10 @@ mod imp {
 
     pub fn load(root: &Path, id: &str) -> Option<String> {
         let sealed = std::fs::read(file(root, id)).ok()?;
-        String::from_utf8(vault("open", &sealed).ok()?).ok()
+        retry(|| {
+            let p = vault("open", &sealed).map_err(|_| ())?;
+            Ok(String::from_utf8(p).ok())
+        })
     }
 
     pub fn forget(root: &Path, id: &str) {
@@ -128,3 +152,27 @@ mod imp {
 pub use imp::{forget, load, save};
 #[cfg(target_os = "android")]
 pub use imp::{load_in, with_class};
+
+#[cfg(test)]
+mod tests {
+    use super::retry;
+
+    #[test]
+    fn transient_errors_are_retried_but_missing_is_final() {
+        let mut n = 0;
+        let got = retry(|| {
+            n += 1;
+            if n < 3 { Err(()) } else { Ok(Some("pw")) }
+        });
+        assert_eq!((got, n), (Some("pw"), 3));
+        let mut n = 0;
+        assert_eq!(
+            retry::<u8>(|| {
+                n += 1;
+                Ok(None)
+            }),
+            None
+        );
+        assert_eq!(n, 1);
+    }
+}
