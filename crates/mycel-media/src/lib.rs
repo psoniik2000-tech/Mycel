@@ -4,9 +4,7 @@ use anyhow::{Result, anyhow};
 use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, XChaCha20Poly1305};
-use image::{
-    DynamicImage, ImageDecoder, ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType,
-};
+use image::{DynamicImage, ImageDecoder, ImageReader, imageops::FilterType};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -70,14 +68,13 @@ pub fn decrypt(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// A photo re-encoded for sending: no EXIF (re-encoding drops it), upright, at most 2048 px.
+/// A photo re-encoded as lossy WebP for sending: no EXIF (re-encoding drops it), upright, at most 2048 px.
 pub struct Photo {
-    pub jpeg: Vec<u8>,
+    pub webp: Vec<u8>,
     pub dims: (u32, u32),
     pub blurhash: String,
 }
 
-// shortcut: JPEG q82 instead of WebP — the image crate writes WebP lossless only; add libwebp if size matters.
 pub fn photo(src: &Path) -> Result<Photo> {
     let mut dec = ImageReader::open(src)?
         .with_guessed_format()?
@@ -88,16 +85,28 @@ pub fn photo(src: &Path) -> Result<Photo> {
     if img.width().max(img.height()) > 2048 {
         img = img.resize(2048, 2048, FilterType::Lanczos3);
     }
-    let mut jpeg = vec![];
-    JpegEncoder::new_with_quality(&mut jpeg, 82).encode_image(&img.to_rgb8())?;
-    let small = img.thumbnail(32, 32).to_rgba8();
-    let blurhash = blurhash::encode(4, 3, small.width(), small.height(), small.as_raw())
-        .map_err(|e| anyhow!("blurhash: {e:?}"))?;
+    // Lossy WebP q80 (libwebp): ~25-30% smaller than JPEG q82 at similar quality.
+    let rgba = img.to_rgba8();
+    let webp = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
+        .encode(80.0)
+        .to_vec();
+    let blurhash = blurhash_of(&img)?;
     Ok(Photo {
-        jpeg,
+        webp,
         dims: (img.width(), img.height()),
         blurhash,
     })
+}
+
+fn blurhash_of(img: &DynamicImage) -> Result<String> {
+    let small = img.thumbnail(32, 32).to_rgba8();
+    blurhash::encode(4, 3, small.width(), small.height(), small.as_raw())
+        .map_err(|e| anyhow!("blurhash: {e:?}"))
+}
+
+/// Blurhash of an image file (a video's poster frame).
+pub fn blurhash_file(src: &Path) -> Result<String> {
+    blurhash_of(&ImageReader::open(src)?.with_guessed_format()?.decode()?)
 }
 
 /// Call frame (§9): `kind`, big-endian `seq`, then ChaCha20-Poly1305 of `data` with the header as AAD.
@@ -179,7 +188,8 @@ mod tests {
             .unwrap();
         let ph = photo(&src).unwrap();
         assert_eq!(ph.dims, (2048, 683));
-        assert_eq!(&ph.jpeg[..2], [0xFF, 0xD8]);
+        assert_eq!(&ph.webp[..4], b"RIFF");
+        assert_eq!(&ph.webp[8..12], b"WEBP");
         assert!(!ph.blurhash.is_empty());
     }
 }

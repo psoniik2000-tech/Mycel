@@ -2152,9 +2152,9 @@ async fn prepare(n: &Node, path: String, original: bool) -> R<Prepared> {
             .await
             .map_err(|e| e.to_string())?
             .map_err(err)?;
-        let tmp = tmp_file("jpg");
-        std::fs::write(&tmp, &ph.jpeg).map_err(|e| e.to_string())?;
-        let mut meta = blob_meta("image/jpeg", name.map(|n| format!("{n}.jpg")));
+        let tmp = tmp_file("webp");
+        std::fs::write(&tmp, &ph.webp).map_err(|e| e.to_string())?;
+        let mut meta = blob_meta("image/webp", name.map(|n| format!("{n}.webp")));
         meta.preview = Some(Preview::Blurhash(ph.blurhash));
         meta.dims = Some(ph.dims);
         return Ok(Prepared {
@@ -2164,17 +2164,73 @@ async fn prepare(n: &Node, path: String, original: bool) -> R<Prepared> {
             tmp: true,
         });
     }
-    // shortcut: video goes as is, no re-encode or preview frame; ffmpeg when people complain about size.
     let kind = if mime.starts_with("video/") {
         MediaKind::Video
     } else {
         MediaKind::File
     };
-    Ok(Prepared {
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+    let mut p = Prepared {
         kind,
         src,
         meta: blob_meta(mime, name),
         tmp: false,
+    };
+    // shortcut: only Android re-encodes video (Media3); Windows sends it as is, without a poster, until Media Foundation is worth the installer size.
+    #[cfg(target_os = "android")]
+    if !original && kind == MediaKind::Video {
+        let (out, poster) = (tmp_file("mp4"), tmp_file("jpg"));
+        let (from, o, po) = (p.src.clone(), out.clone(), poster.clone());
+        let r = tauri::async_runtime::spawn_blocking(move || video_prepare(&from, &o, &po))
+            .await
+            .map_err(|e| e.to_string())?;
+        // Failing to prepare a video must not block sending it.
+        if let Ok(r) = r {
+            let mut it = r.split(',');
+            let compressed = it.next() == Some("c");
+            let dims = (|| Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)))();
+            p.meta.dims = dims;
+            p.meta.preview = mycel_media::blurhash_file(&poster)
+                .ok()
+                .map(Preview::Blurhash);
+            if compressed {
+                p.meta.mime = "video/mp4".into();
+                p.meta.name = p.meta.name.map(|n| format!("{n}.mp4"));
+                p.src = out.clone();
+                p.tmp = true;
+            }
+        }
+        let _ = std::fs::remove_file(&poster);
+        if !p.tmp {
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+    Ok(p)
+}
+
+/// Android: poster + re-encode through Video.kt; "c,W,H" / "o,W,H" (see there).
+#[cfg(target_os = "android")]
+fn video_prepare(from: &Path, to: &Path, poster: &Path) -> Result<String, String> {
+    vault::with_class("org.mycel.app.Video", |env, class, ctx| {
+        use jni::objects::{JObject, JString, JValue};
+        let s = [from, to, poster]
+            .map(|p| env.new_string(p.to_string_lossy()).map(JObject::from))
+            .into_iter()
+            .collect::<jni::errors::Result<Vec<_>>>()?;
+        let r = env
+            .call_static_method(
+                class,
+                "prepare",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(ctx),
+                    JValue::Object(&s[0]),
+                    JValue::Object(&s[1]),
+                    JValue::Object(&s[2]),
+                ],
+            )?
+            .l()?;
+        Ok(String::from(env.get_string(&JString::from(r))?))
     })
 }
 
