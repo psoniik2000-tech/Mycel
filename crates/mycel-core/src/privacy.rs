@@ -2,8 +2,8 @@
 //! Both live in the local database; peers only learn our presence, sent per peer as the
 //! settings allow.
 
-// shortcut: settings are per device and per space (not synced to our other devices); send them
-// as an event to our own devices if that surprises.
+// Settings (privacy, muted chats) reach our other devices as `SyncMsg::Settings`, sent only to
+// them with every sync; the later change of a key wins. Not an event: a group's members would see it.
 
 use crate::{Chat, Node, State, chat_key, hex, is_msg, now_ms, peer_addr};
 use anyhow::Result;
@@ -66,10 +66,56 @@ type Reports = Vec<([u8; 32], Report)>;
 
 impl State {
     fn privacy(&self) -> Result<Privacy> {
-        let p = self.store.meta("privacy")?;
+        let p = match self.setting("privacy")? {
+            Some(v) => Some(v),
+            None => self.store.meta("privacy")?, // before settings were synced
+        };
         Ok(p.map(|b| postcard::from_bytes(&b))
             .transpose()?
             .unwrap_or_default())
+    }
+
+    fn synced(&self) -> Result<Vec<(String, u64, Vec<u8>)>> {
+        let r = self.store.meta("synced")?;
+        Ok(r.map(|b| postcard::from_bytes(&b))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn setting(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .synced()?
+            .into_iter()
+            .find(|(k, ..)| k == key)
+            .map(|(.., v)| v))
+    }
+
+    /// Keeps `value` if `at` is later than what we have (the larger value on a tie, so every
+    /// device settles on the same one).
+    fn put_setting(&self, key: &str, at: u64, value: Vec<u8>) -> Result<()> {
+        let mut all = self.synced()?;
+        match all.iter_mut().find(|(k, ..)| k == key) {
+            Some(old) if (old.1, &old.2) >= (at, &value) => return Ok(()),
+            Some(old) => *old = (key.into(), at, value),
+            None => all.push((key.into(), at, value)),
+        }
+        self.store.set_meta("synced", &postcard::to_allocvec(&all)?)
+    }
+
+    /// Settings from one of our devices.
+    pub(crate) fn take_settings(
+        &self,
+        from: [u8; 32],
+        me: [u8; 32],
+        list: Vec<(String, u64, Vec<u8>)>,
+    ) -> Result<()> {
+        anyhow::ensure!(self.mine(me)?.contains(&from), "not our device");
+        for (k, at, v) in list.into_iter().take(16) {
+            if k.len() <= 32 && v.len() <= 64 << 10 {
+                self.put_setting(&k, at, v)?;
+            }
+        }
+        Ok(())
     }
 
     fn reports(&self) -> Result<Reports> {
@@ -142,7 +188,8 @@ impl State {
         online: bool,
     ) -> Result<Option<SyncMsg>> {
         if self.mine(me)?.contains(to) {
-            return Ok(None);
+            let all = self.synced()?;
+            return Ok((!all.is_empty()).then_some(SyncMsg::Settings(all)));
         }
         if !self.allows(self.privacy()?.last_seen, &self.account_of(to)?, me)? {
             return Ok(Some(SyncMsg::Presence {
@@ -189,16 +236,21 @@ impl Node {
         self.st.lock().unwrap().privacy().unwrap_or_default()
     }
 
-    /// Saves the settings and tells the peers at once. A changed `findable` needs a new
-    /// `dir_register`.
+    /// Saves the settings and tells the peers and our other devices at once. A changed `findable`
+    /// needs a new `dir_register`.
     pub fn set_privacy(&self, p: Privacy) -> Result<()> {
-        self.st
-            .lock()
-            .unwrap()
-            .store
-            .set_meta("privacy", &postcard::to_allocvec(&p)?)?;
+        self.set_setting("privacy", postcard::to_allocvec(&p)?)
+    }
+
+    /// A setting our other devices share (the app's own keys, e.g. "muted"); the later change wins.
+    pub fn set_setting(&self, key: &str, value: Vec<u8>) -> Result<()> {
+        self.st.lock().unwrap().put_setting(key, now_ms()?, value)?;
         self.send_presence();
         Ok(())
+    }
+
+    pub fn setting(&self, key: &str) -> Option<Vec<u8>> {
+        self.st.lock().unwrap().setting(key).ok().flatten()
     }
 
     /// The app is on screen (`true`) or went away: peers learn it now and with every sync.

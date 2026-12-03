@@ -1926,7 +1926,16 @@ async fn mark_read(
 async fn chats(app: AppHandle, st: State<'_, App>) -> R<Vec<ChatRow>> {
     let (n, space) = &st.open()?;
     let profiles = n.profiles().map_err(err)?;
-    let spaces = spaces::List::load(&data_dir(&app)?).map_err(|e| e.to_string())?;
+    let mut spaces = spaces::List::load(&data_dir(&app)?).map_err(|e| e.to_string())?;
+    // Mute set on our other device (the later change wins in the node).
+    if let Some(m) = n.setting("muted").and_then(|m| String::from_utf8(m).ok()) {
+        let m: Vec<String> = m.lines().map(String::from).collect();
+        if spaces.space(space).is_some_and(|s| s.muted != m) {
+            spaces::List::edit(&data_dir(&app)?, |l| l.set_all_muted(space, m))
+                .map_err(|e| e.to_string())?;
+            spaces = spaces::List::load(&data_dir(&app)?).map_err(|e| e.to_string())?;
+        }
+    }
     let flags = spaces.space(space);
     let archive_only = flags.is_some_and(|s| s.archive_only);
     let members = n.members();
@@ -1970,12 +1979,22 @@ async fn chats(app: AppHandle, st: State<'_, App>) -> R<Vec<ChatRow>> {
         .collect()
 }
 
-/// "Без звука": no system notifications for this chat, on this device only.
+/// "Без звука": no system notifications for this chat; our other devices follow.
 #[tauri::command]
 fn set_muted(app: AppHandle, st: State<App>, chat: String, on: bool) -> R<()> {
-    let (_, space) = st.open()?;
-    spaces::List::edit(&data_dir(&app)?, |l| l.set_muted(&space, &chat, on))
-        .map_err(|e| e.to_string())
+    let (n, space) = st.open()?;
+    let muted = spaces::List::edit(&data_dir(&app)?, |l| {
+        l.set_muted(&space, &chat, on);
+        l.space(&space).map(|s| {
+            s.muted.join(
+                "
+",
+            )
+        })
+    })
+    .map_err(|e| e.to_string())?;
+    n.set_setting("muted", muted.unwrap_or_default().into_bytes())
+        .map_err(err)
 }
 
 /// Pinned and archived chats of the list, on this device only, like `set_muted`.

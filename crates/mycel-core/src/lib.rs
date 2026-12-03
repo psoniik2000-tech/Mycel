@@ -3101,6 +3101,7 @@ impl Node {
             }
             SyncMsg::Peers(list) => self.add_peers(&st, &list)?,
             SyncMsg::Presence { online, ago } => st.take_presence(who, online, ago)?,
+            SyncMsg::Settings(list) => st.take_settings(who, me, list)?,
             SyncMsg::Typing { group_id, voice } => {
                 ensure!(st.audience()?(&group_id, &who), "not in this chat");
                 let chat = st.chat_of(&group_id)?.context("unknown chat")?;
