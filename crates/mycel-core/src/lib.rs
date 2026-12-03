@@ -1013,6 +1013,11 @@ impl Node {
         Ok(format!("{DEVICE_LINK}{}", BASE32_NOPAD.encode(&bytes)))
     }
 
+    /// URLs of the mailboxes / main servers we use.
+    pub(crate) fn mailbox_urls(&self) -> Vec<String> {
+        self.mailbox.iter().map(|m| m.url.clone()).collect()
+    }
+
     /// Removes a linked device from our account and from every group (root only).
     pub fn unlink_device(&self, dev: [u8; 32]) -> Result<()> {
         let me = self.device_id();
