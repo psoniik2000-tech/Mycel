@@ -499,7 +499,8 @@ impl State {
                     ensure!(verify_event(&ev), "bad signature");
                     ensure!(ev.author_device == sender, "author is not the MLS sender");
                     let new = self.store_event(&ev, &chat)?;
-                    if new && is_receipt(&ev.body) {
+                    // Receipts: compaction drops it; any event: a delete for all drops it (anchors).
+                    if new {
                         self.store.set_event_env(&ev.id, &envelope_id(env))?;
                     }
                     new.then_some((chat, ev))
@@ -1989,6 +1990,12 @@ impl Node {
         {
             let st = self.st.lock().unwrap();
             for id in ids {
+                // Its envelope goes too, so nobody (an anchor, a mailbox) passes it on; the id stays
+                // in `dropped`, so peers don't send it back.
+                if let Some((env_id, data)) = st.store.event_env(id)? {
+                    let env: Envelope = postcard::from_bytes(&data)?;
+                    st.store.drop_envelope(&env_id, &env.group_id)?;
+                }
                 if let Some(b) = st.store.take_event(id)? {
                     st.store
                         .set_meta(&format!("removed-event:{}", hex(id)), &[])?;
@@ -2579,8 +2586,8 @@ impl Node {
             let env = st.envelope(gid, ct, epoch)?;
             st.store_event(&ev, chat)?;
             st.store_env(&env)?;
+            st.store.set_event_env(&ev.id, &envelope_id(&env))?;
             if is_receipt(&ev.body) {
-                st.store.set_event_env(&ev.id, &envelope_id(&env))?;
                 st.compact_receipts(chat_key(chat))?;
             }
             (ev, env, st.peers_of(&gid)?)
@@ -4066,6 +4073,41 @@ mod tests {
         b.mark_read(&None).unwrap();
         b.mark_read(&Some([7; 32])).unwrap();
         assert_eq!(b.history(&Some([7; 32])).unwrap(), vec![dm]);
+        b.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_for_all_drops_the_envelope() {
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, _ra) = Node::open(da.path(), "pa", &Opts::default()).await.unwrap();
+        let (b, _rb) = Node::open(db.path(), "pb", &Opts::default()).await.unwrap();
+        a.create_space().unwrap();
+        b.join(&a.invite().await.unwrap()).await.unwrap();
+        let m = a.send_text(&None, "oops", None).unwrap();
+        let env = |n: &Node| n.st.lock().unwrap().store.event_env(&m.id).unwrap();
+        for _ in 0..100 {
+            if env(&b).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let (id, _) = env(&b).expect("b keeps the envelope");
+        let stored = |n: &Node| {
+            let st = n.st.lock().unwrap();
+            st.store.envelopes().unwrap().iter().any(|(e, _)| *e == id)
+        };
+        assert!(stored(&a) && stored(&b));
+        a.delete(m.id, true).unwrap();
+        assert!(!stored(&a));
+        for _ in 0..100 {
+            if !stored(&b) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(!stored(&b), "the receiver (an anchor) drops it too");
+        assert!(b.st.lock().unwrap().store.has_envelope(&id).unwrap());
+        a.close().await;
         b.close().await;
     }
 
