@@ -233,6 +233,14 @@ function Voice(p: { src: string; wave: number[]; ms: number; ready: boolean; bus
 // Voice → text on this device (whisper.cpp, stt.rs): the model is downloaded once, the text stays local.
 const STT_MB = 190;
 const [sttPct, setSttPct] = createSignal<number | null>(null);
+const pref = (k: string, d: string) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
+const keep = (k: string) => (v: string) => { try { localStorage.setItem(k, v); } catch {} };
+/** Settings: "button" | "auto" (once the model is here) | "off"; the text "full" | "short" (two lines, tap opens). */
+export const [sttMode, setSttModeRaw] = createSignal(pref("stt_mode", "button"));
+export const [sttView, setSttViewRaw] = createSignal(pref("stt_view", "full"));
+export const setSttMode = (v: string) => (setSttModeRaw(v), keep("stt_mode")(v));
+export const setSttView = (v: string) => (setSttViewRaw(v), keep("stt_view")(v));
+let sttQueue: Promise<unknown> = Promise.resolve(); // one whisper at a time: auto mode may start many
 listen<{ done: number; total: number }>("stt-progress", (e) => setSttPct(Math.round((e.payload.done / Math.max(1, e.payload.total || STT_MB << 20)) * 100)));
 
 /** The file decoded and resampled by the WebView: 16 kHz mono, what whisper wants. */
@@ -246,7 +254,23 @@ function Transcript(p: { id: string; src: string }) {
   const [text, setText] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [err, setErr] = createSignal("");
-  onMount(() => invoke<string | null>("transcript", { id: p.id }).then(setText, () => {}));
+  const [open, setOpen] = createSignal(false);
+  const recognize = async () => {
+    setBusy(true);
+    const pcm = await pcm16k(p.src);
+    setText(await invoke<string>("transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers: { id: p.id } }));
+  };
+  const queued = () => {
+    const job = sttQueue.then(recognize);
+    sttQueue = job.catch(() => {});
+    return job;
+  };
+  onMount(async () => {
+    const t = await invoke<string | null>("transcript", { id: p.id }).catch(() => null);
+    setText(t);
+    if (t === null && sttMode() === "auto" && (await invoke<boolean>("stt_model").catch(() => false)))
+      queued().catch((e) => setErr(String(e))).finally(() => setBusy(false));
+  });
   const run = async () => {
     if (busy()) return;
     setErr("");
@@ -258,21 +282,24 @@ function Transcript(p: { id: string; src: string }) {
         setSttPct(0);
         await invoke("stt_download").finally(() => setSttPct(null));
       }
-      setBusy(true);
-      const pcm = await pcm16k(p.src);
-      setText(await invoke<string>("transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers: { id: p.id } }));
+      await queued();
     } catch (e) {
       setErr(String(e));
     }
     setBusy(false);
   };
   return (
-    <Show when={text() === null} fallback={<p class="transcript">{text() || <span class="muted">Речь не распознана</span>}</p>}>
-      <button class="chip transcribe" classList={{ fail: !!err() }} onClick={(e) => (e.stopPropagation(), run())} disabled={busy()} title={err() || "Расшифровать в текст"}>
-        <Show when={busy()} fallback={err() ? <RotateCw size={14} /> : <Captions size={14} />}><LoaderCircle size={14} class="spin" /></Show>
-        {busy() ? (sttPct() !== null ? `Модель ${sttPct()}%` : "Распознаю…") : err() ? "Не вышло, ещё раз" : "В текст"}
-        <Show when={busy() && sttPct() !== null}><i style={{ width: `${sttPct()}%` }} /></Show>
-      </button>
+    <Show when={sttMode() !== "off"}>
+      <Show when={text() === null} fallback={
+        <p class="transcript" classList={{ short: sttView() === "short" && !open() }} onClick={(e) => sttView() === "short" && (e.stopPropagation(), setOpen(!open()))}>
+          {text() || <span class="muted">Речь не распознана</span>}
+        </p>}>
+        <button class="chip transcribe" classList={{ fail: !!err() }} onClick={(e) => (e.stopPropagation(), run())} disabled={busy()} title={err() || "Расшифровать в текст"}>
+          <Show when={busy()} fallback={err() ? <RotateCw size={14} /> : <Captions size={14} />}><LoaderCircle size={14} class="spin" /></Show>
+          {busy() ? (sttPct() !== null ? `Модель ${sttPct()}%` : "Распознаю…") : err() ? "Не вышло, ещё раз" : "В текст"}
+          <Show when={busy() && sttPct() !== null}><i style={{ width: `${sttPct()}%` }} /></Show>
+        </button>
+      </Show>
     </Show>
   );
 }

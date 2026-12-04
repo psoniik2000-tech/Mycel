@@ -11,7 +11,7 @@ import {
   EyeOff,
 } from "lucide-solid";
 import logo from "../app-icon.svg";
-import { label, Media, MediaView } from "./media";
+import { label, Media, MediaView, setSttMode, setSttView, sttMode, sttView } from "./media";
 import { Album, albums } from "./album";
 import { Shot, useBack, Viewer } from "./viewer";
 import { EMOJI, emojiOnly, recentEmoji, useEmoji } from "./emoji";
@@ -1058,6 +1058,21 @@ function AppSettings() {
         Предпросмотр ссылок
       </label>
       <p class="muted small">Страницу по ссылке загружаете только вы при отправке; получатель в сеть не ходит.</p>
+      <h3>Расшифровка голосовых</h3>
+      <label class="field">Когда расшифровывать
+        <select value={sttMode()} onChange={(e) => setSttMode(e.currentTarget.value)}>
+          <option value="button">По кнопке «В текст»</option>
+          <option value="auto">Сразу, автоматически</option>
+          <option value="off">Никогда (скрыть кнопку)</option>
+        </select>
+      </label>
+      <label class="field">Как показывать текст
+        <select value={sttView()} onChange={(e) => setSttView(e.currentTarget.value)}>
+          <option value="full">Целиком</option>
+          <option value="short">Две строки, нажать — раскрыть</option>
+        </select>
+      </label>
+      <p class="muted small">Автоматически — только когда модель уже скачана; голосовые расшифровываются по одному, на этом устройстве.</p>
       <Show when={sttModel()}>
         <button onClick={() => invoke("stt_delete").then(() => setSttModel(false), (e) => setMsg(errText(e)))}>Удалить модель расшифровки голосовых (190 МБ)</button>
       </Show>

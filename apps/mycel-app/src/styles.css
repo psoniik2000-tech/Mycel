@@ -591,6 +591,7 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .chip.transcribe:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .chip.transcribe:disabled { opacity: 1; cursor: default; }
 .chip.transcribe.fail { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.transcript.short { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; }
 .chip.transcribe .spin { animation: spin 1s linear infinite; }
 .chip.transcribe i { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); transition: width .3s; }
 .transcript { margin: 6px 0 0; padding: 2px 0 2px 9px; max-width: 280px; border-left: 2px solid var(--accent); font-size: 14px; line-height: 1.4; white-space: pre-wrap; animation: fade-in .2s ease-out; }
