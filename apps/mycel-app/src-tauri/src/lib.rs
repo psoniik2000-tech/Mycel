@@ -200,14 +200,24 @@ impl App {
 struct Visible(AtomicBool);
 
 /// The window was shown or hidden: notifications and our presence follow.
+/// On a PC a shown window is not presence by itself (`set_present` says when it is used).
 fn shown(app: &AppHandle, v: bool) {
     app.state::<Visible>().0.store(v, Ordering::Relaxed);
-    if let Ok(n) = app.state::<App>().node() {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            n.set_active(app.state::<Visible>().0.load(Ordering::Relaxed));
-        });
+    if cfg!(target_os = "android") || !v {
+        present(app, v);
     }
+}
+
+fn present(app: &AppHandle, v: bool) {
+    if let Ok(n) = app.state::<App>().node() {
+        tauri::async_runtime::spawn(async move { n.set_active(v) });
+    }
+}
+
+/// PC: the window is in front and used (the UI watches focus and input).
+#[tauri::command]
+fn set_present(app: AppHandle, v: bool) {
+    present(&app, v && app.state::<Visible>().0.load(Ordering::Relaxed));
 }
 
 fn notification_media(kind: MediaKind, caption: Option<&str>) -> String {
@@ -519,6 +529,7 @@ async fn open_bg(
     if let Ok(t) = std::fs::read_to_string(root.join("push_token")) {
         node.set_push_token(t.trim().to_string());
     }
+    node.set_push_notify(root.join("push_notify").exists());
     Some((node, rx))
 }
 
@@ -1471,10 +1482,11 @@ async fn unlock(
     if let Ok(t) = std::fs::read_to_string(root.join("push_token")) {
         node.set_push_token(t.trim().to_string());
     }
+    node.set_push_notify(root.join("push_notify").exists());
     #[cfg(target_os = "android")]
     node.set_active(can_auto_read(&app));
     #[cfg(not(target_os = "android"))]
-    node.set_active(app.state::<Visible>().0.load(Ordering::Relaxed));
+    node.set_active(can_auto_read(&app));
     let in_space = node.admin().is_ok();
     let archive = archive_only(&root, &id, &node)?;
     let space = id.clone();
@@ -3695,6 +3707,7 @@ pub fn run() {
             members,
             peers,
             set_visible,
+            set_present,
             privacy,
             set_privacy,
             mark_read,

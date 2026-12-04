@@ -76,8 +76,16 @@ object Push {
   fun hasGooglePlayServices(c: Context): Boolean =
     GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(c) == ConnectionResult.SUCCESS
 
+  // These shells drop silent pushes to a closed app; the mailbox sends them a visible one instead.
+  private val dropsSilentPush = setOf("xiaomi", "redmi", "poco", "huawei", "honor", "oppo", "realme",
+    "oneplus", "vivo", "iqoo", "meizu", "zte", "nubia", "lenovo", "motorola", "tecno", "infinix", "itel")
+
   fun fetchToken(c: Context) {
     if (!hasGooglePlayServices(c)) return
+    runCatching {
+      val flag = File(c.dataDir, "push_notify")
+      if (Build.MANUFACTURER.lowercase() in dropsSilentPush) flag.writeText("1") else flag.delete()
+    }
     runCatching {
       init(c)
       FirebaseMessaging.getInstance().token.addOnSuccessListener { save(c, it) }
@@ -116,6 +124,8 @@ object Push {
     configureBackgroundPull(c)
   }
 
+  /** The mailbox's visible "new message" push (FCM shows it as tag/0); the real one replaces it. */
+  private const val VISIBLE_PUSH_TAG = "mycel-new"
   private const val NOTE_ID = 2
   private const val SUMMARY_ID = 3
   private const val MESSAGE_ID = 4
@@ -256,6 +266,7 @@ object Push {
 
   fun clearFallback(c: Context) {
     val nm = c.getSystemService(NotificationManager::class.java)
+    nm.cancel(VISIBLE_PUSH_TAG, 0)
     nm.cancel(NOTE_ID)
     nm.cancel("call", NOTE_ID)
     // 0.2.13 used untagged chat notifications that cannot be matched to a read chat.
@@ -368,6 +379,7 @@ object Push {
   @JvmStatic @Synchronized fun show(c: Context, space: String, chat: String, message: String, title: String, text: String) {
     if (isForeground(c)) return
     val nm = channels(c)
+    if (message.isNotEmpty()) nm.cancel(VISIBLE_PUSH_TAG, 0)
     val uri = route(space, chat, message)
     val target = open(c, uri)
     val channel = if (message.isEmpty()) "msg-wake" else messageChannel(nm)

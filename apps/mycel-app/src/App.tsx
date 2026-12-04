@@ -1821,6 +1821,18 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     wideQuery.addEventListener("change", onWide);
     addEventListener("focus", onFocus);
     addEventListener("blur", onBlur);
+    // PC: "online" only while the window is in front and used (input within 5 min), as in Telegram.
+    let lastInput = Date.now(), present: boolean | null = null;
+    const updatePresent = () => {
+      if (android) return;
+      const v = !document.hidden && document.hasFocus() && Date.now() - lastInput < 5 * 60_000;
+      if (v !== present) { present = v; invoke("set_present", { v }).catch(() => {}); }
+    };
+    const onInput = () => { lastInput = Date.now(); updatePresent(); };
+    const presentEvents = ["focus", "blur", "visibilitychange", "pointermove", "pointerdown", "keydown", "wheel"];
+    for (const e of presentEvents) addEventListener(e, e === "focus" || e === "blur" || e === "visibilitychange" ? updatePresent : onInput, true);
+    const presentTimer = setInterval(updatePresent, 30_000);
+    updatePresent();
     // After the awaits the owner is gone: without it the cleanup would never run.
     runWithOwner(owner, () => onCleanup(() => {
       clearInterval(timer);
@@ -1836,6 +1848,8 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
       wideQuery.removeEventListener("change", onWide);
       removeEventListener("focus", onFocus);
       removeEventListener("blur", onBlur);
+      for (const e of presentEvents) removeEventListener(e, e === "focus" || e === "blur" || e === "visibilitychange" ? updatePresent : onInput, true);
+      clearInterval(presentTimer);
     }));
   });
 

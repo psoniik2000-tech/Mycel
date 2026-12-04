@@ -619,6 +619,9 @@ pub struct Node {
     push_token: Mutex<Option<String>>,
     /// Mailboxes (urls) that have the token since it last changed.
     push_registered: Mutex<HashSet<(String, String)>>,
+    /// The phone drops silent pushes to a closed app (Xiaomi, Huawei, Oppo, Vivo…): ask the
+    /// mailbox for a visible "new message" push instead.
+    push_notify: std::sync::atomic::AtomicBool,
     history_updates: tokio::sync::watch::Sender<()>,
     /// Per chat: (lamport, send time) of the newest own message nobody has confirmed yet.
     unacked: Mutex<HashMap<Chat, (u64, Instant)>>,
@@ -776,6 +779,7 @@ impl Node {
             box_tx,
             push_token: Mutex::new(None),
             push_registered: Default::default(),
+            push_notify: std::sync::atomic::AtomicBool::new(false),
             history_updates: tokio::sync::watch::channel(()).0,
             unacked: Default::default(),
             stored: Default::default(),
@@ -2899,6 +2903,13 @@ impl Node {
         self.push_registered.lock().unwrap().clear();
     }
 
+    /// See `push_notify`; takes effect with the next registration.
+    pub fn set_push_notify(&self, on: bool) {
+        if self.push_notify.swap(on, Ordering::Relaxed) != on {
+            self.push_registered.lock().unwrap().clear();
+        }
+    }
+
     /// Syncs with peers and pulls the mailbox now (the app came to the foreground or got a push).
     pub async fn sync_now(self: &Arc<Self>) -> bool {
         // After sleep or Android background the network may differ: iroh re-checks paths first.
@@ -3115,7 +3126,15 @@ impl Node {
             let mut req = b
                 .http
                 .post(format!("{}{path}", b.url))
-                .header("x-device", Mailbox::device_tag(space, &self.device_id()));
+                .header("x-device", Mailbox::device_tag(space, &self.device_id()))
+                .header(
+                    "x-notify",
+                    if self.push_notify.load(Ordering::Relaxed) {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                );
             for (k, v) in serverbox::sign(self.net.secret_key(), "POST", &path, token.as_bytes()) {
                 req = req.header(k, v);
             }

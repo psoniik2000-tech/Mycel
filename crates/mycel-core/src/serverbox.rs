@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use data_encoding::{BASE64, HEXLOWER};
 use iroh_blobs::Hash;
 use mycel_crypto::{SecretKey, sign_bytes, verify_bytes};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,6 +37,8 @@ pub(crate) struct ServerBox {
     st: Mutex<Inner>,
     /// topic → FCM token → (device tag, registered at).
     push: Mutex<BTreeMap<String, Tokens>>,
+    /// Tokens of phones that drop silent pushes (`notify.json`): they get a visible one.
+    notify: Mutex<BTreeSet<String>>,
     /// hash → (uploader key hex, size, ts).
     blobs: Mutex<HashMap<String, (String, u64, u64)>>,
     access: Access,
@@ -309,6 +311,12 @@ impl ServerBox {
                 pruned: 0,
             }),
             push: Mutex::new(push),
+            notify: Mutex::new(
+                std::fs::read(data.join("notify.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default(),
+            ),
             blobs: Mutex::new(blobs),
             access: Access::new(data),
             rate: Rate::default(),
@@ -372,15 +380,31 @@ impl ServerBox {
         let tmp = self.data.join("push.tmp");
         std::fs::write(&tmp, serde_json::to_vec(&*push)?)?;
         std::fs::rename(&tmp, self.data.join("push.json"))?;
+        let notify = serde_json::to_vec(&*self.notify.lock().unwrap())?;
+        std::fs::write(&tmp, notify)?;
+        std::fs::rename(&tmp, self.data.join("notify.json"))?;
         Ok(())
     }
 
     /// `POST /push/<topic>`: an FCM token of a phone in that space, `device` its tag.
-    pub(crate) fn add_push(&self, topic: &str, token: &str, device: &str) -> Result<()> {
+    pub(crate) fn add_push(
+        &self,
+        topic: &str,
+        token: &str,
+        device: &str,
+        notify: bool,
+    ) -> Result<()> {
         let token = token.trim();
         ensure!(hex64(topic), "bad topic");
         ensure!(!token.is_empty() && token.len() <= 4096, "bad token");
         let device = hex64(device).then(|| device.to_string());
+        let mut n = self.notify.lock().unwrap();
+        if notify {
+            n.insert(token.into());
+        } else {
+            n.remove(token);
+        }
+        drop(n);
         self.push
             .lock()
             .unwrap()
@@ -409,6 +433,7 @@ impl ServerBox {
         for t in self.push.lock().unwrap().values_mut() {
             t.remove(token);
         }
+        self.notify.lock().unwrap().remove(token);
         let _ = self.save_push();
     }
 
@@ -486,7 +511,8 @@ impl ServerBox {
             return;
         };
         for t in self.targets(topic, from, to) {
-            match f.send(&t).await {
+            let notify = self.notify.lock().unwrap().contains(&t);
+            match f.send(&t, notify).await {
                 Ok(true) => {}
                 Ok(false) => self.forget_push(&t),
                 Err(e) => eprintln!("mycel: push failed: {e}"),
@@ -573,7 +599,12 @@ pub(crate) async fn serve(
     };
     let res: Result<hyper::body::Bytes> = match (&m, &parts[..]) {
         (&Method::POST, ["", "push", topic]) => b
-            .add_push(topic, &String::from_utf8_lossy(&body), &hv("x-device"))
+            .add_push(
+                topic,
+                &String::from_utf8_lossy(&body),
+                &hv("x-device"),
+                hv("x-notify") == "1",
+            )
             .map(|()| "ok".into()),
         (&Method::GET, ["", "box", topic]) => {
             let after = pq
@@ -638,14 +669,20 @@ mod tests {
         let b = ServerBox::open(d.path()).unwrap();
         assert!(b.fcm.is_none(), "no fcm.json: pushes off");
         let (t, x, y) = ("a".repeat(64), "1".repeat(64), "2".repeat(64));
-        b.add_push(&t, "tx", &x).unwrap();
-        b.add_push(&t, "ty", &y).unwrap();
-        b.add_push(&t, "old", "").unwrap();
+        b.add_push(&t, "tx", &x, true).unwrap();
+        b.add_push(&t, "ty", &y, false).unwrap();
+        b.add_push(&t, "old", "", false).unwrap();
         assert_eq!(b.targets(&t, "tx", ""), ["old", "ty"]);
         assert_eq!(b.targets(&t, "", &x), ["old", "tx"]);
         b.forget_push("old");
         let b = ServerBox::open(d.path()).unwrap();
         assert_eq!(b.targets(&t, "", &y), ["ty"]);
+        assert!(
+            b.notify.lock().unwrap().contains("tx"),
+            "kept across restarts"
+        );
+        b.add_push(&t, "tx", &x, false).unwrap();
+        assert!(b.notify.lock().unwrap().is_empty());
     }
 
     #[test]

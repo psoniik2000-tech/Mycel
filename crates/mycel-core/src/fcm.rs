@@ -101,13 +101,24 @@ impl Fcm {
     }
 
     /// Wakes one phone. Ok(false): the app was removed or the token replaced, forget it.
-    pub(crate) async fn send(&self, token: &str) -> Result<bool> {
+    /// `notify`: a phone that drops silent pushes to a closed app gets a visible, content-free
+    /// "new message" the system shows itself (the app replaces it with the real one).
+    pub(crate) async fn send(&self, token: &str, notify: bool) -> Result<bool> {
         let auth = self.token().await?;
-        let msg = serde_json::json!({"message": {
-            "token": token,
-            "data": {"t": "msg"},
-            "android": {"priority": "high", "ttl": "86400s"},
-        }});
+        let mut android = serde_json::json!({"priority": "high", "ttl": "86400s"});
+        let mut message = serde_json::json!({"token": token, "data": {"t": "msg"}});
+        if notify {
+            message["notification"] =
+                serde_json::json!({"title": "Mycel", "body": "Новое сообщение"});
+            android["notification"] = serde_json::json!({
+                "channel_id": "msg-wake",
+                "tag": "mycel-new",
+                "notification_priority": "PRIORITY_HIGH",
+                "default_sound": true,
+            });
+        }
+        message["android"] = android;
+        let msg = serde_json::json!({ "message": message });
         let r = self
             .http
             .post(format!(
