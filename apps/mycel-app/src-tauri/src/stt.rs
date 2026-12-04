@@ -8,11 +8,27 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
 
-const NAME: &str = "ggml-small-q5_1.bin";
-const URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin";
-const SHA256: &str = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb";
+/// Settings: "fast" (base, ~60 MB, worse on Russian) or anything else = accurate (small, 190 MB).
+/// Name and SHA-256 as in the git-lfs pointers of huggingface.co/ggerganov/whisper.cpp.
+const MODELS: [(&str, &str); 2] = [
+    (
+        "ggml-small-q5_1.bin",
+        "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    ),
+    (
+        "ggml-base-q5_1.bin",
+        "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+    ),
+];
 
 static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Serialize, Clone)]
+struct Segment {
+    id: String,
+    text: String,
+    pct: i32,
+}
 
 #[derive(Serialize, Clone)]
 struct Progress {
@@ -24,8 +40,12 @@ fn es(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn model(app: &AppHandle) -> R<PathBuf> {
-    Ok(data_dir(app)?.join("stt").join(NAME))
+fn spec(model: &str) -> (&'static str, &'static str) {
+    MODELS[(model == "fast") as usize]
+}
+
+fn path(app: &AppHandle, model: &str) -> R<PathBuf> {
+    Ok(data_dir(app)?.join("stt").join(spec(model).0))
 }
 
 fn sha256(p: &Path) -> std::io::Result<String> {
@@ -36,22 +56,24 @@ fn sha256(p: &Path) -> std::io::Result<String> {
 
 /// Whether the model is downloaded.
 #[tauri::command]
-pub fn stt_model(app: AppHandle) -> R<bool> {
-    Ok(model(&app)?.exists())
+pub fn stt_model(app: AppHandle, model: String) -> R<bool> {
+    Ok(path(&app, &model)?.exists())
 }
 
 /// Downloads the model (`stt-progress` events) and checks its hash.
 #[tauri::command]
-pub async fn stt_download(app: AppHandle) -> R<()> {
+pub async fn stt_download(app: AppHandle, model: String) -> R<()> {
     let _one = DOWNLOAD.lock().await;
-    let to = model(&app)?;
+    let (name, sha) = spec(&model);
+    let to = path(&app, &model)?;
     if to.exists() {
         return Ok(());
     }
     std::fs::create_dir_all(to.parent().unwrap()).map_err(es)?;
     let part = to.with_extension("part");
     let emit = app.clone();
-    mycel_core::https_download(URL, &part, move |done, total| {
+    let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}");
+    mycel_core::https_download(&url, &part, move |done, total| {
         let _ = emit.emit("stt-progress", Progress { done, total });
     })
     .await
@@ -61,23 +83,25 @@ pub async fn stt_download(app: AppHandle) -> R<()> {
         .await
         .map_err(es)?
         .map_err(es)?;
-    if hash != SHA256 {
+    if hash != sha {
         let _ = std::fs::remove_file(&part);
         return Err("Модель скачалась с ошибкой, попробуйте ещё раз".into());
     }
     std::fs::rename(&part, &to).map_err(es)
 }
 
-/// Settings: frees the disk space.
+/// Settings: frees the disk space (both models).
 #[tauri::command]
 pub fn stt_delete(app: AppHandle) -> R<()> {
     #[cfg(any(windows, target_arch = "aarch64"))]
     {
         *whisper::CTX.lock().unwrap() = None;
     }
-    let p = model(&app)?;
-    if p.exists() {
-        std::fs::remove_file(p).map_err(es)?;
+    for (name, _) in MODELS {
+        let p = data_dir(&app)?.join("stt").join(name);
+        if p.exists() {
+            std::fs::remove_file(p).map_err(es)?;
+        }
     }
     Ok(())
 }
@@ -88,7 +112,8 @@ pub fn transcript(st: State<'_, App>, id: String) -> R<Option<String>> {
     st.node()?.transcript(&id).map_err(err)
 }
 
-/// Raw body: 16 kHz mono f32 little-endian PCM; header `id`: the message. Saves and returns the text.
+/// Raw body: 16 kHz mono f32 little-endian PCM; headers `id`: the message, `model`: see [`MODELS`].
+/// Emits `stt-segment` (text so far) while it runs; saves and returns the text.
 #[tauri::command]
 pub async fn transcribe(
     app: AppHandle,
@@ -96,20 +121,25 @@ pub async fn transcribe(
     request: tauri::ipc::Request<'_>,
 ) -> R<String> {
     let n = st.node()?;
-    let id = request
-        .headers()
-        .get("id")
-        .and_then(|v| v.to_str().ok())
-        .ok_or("no id")?
-        .to_string();
+    let h = |k| request.headers().get(k).and_then(|v| v.to_str().ok());
+    let id = h("id").ok_or("no id")?.to_string();
+    let path = path(&app, h("model").unwrap_or(""))?;
     let pcm: Vec<f32> = crate::body(&request)?
         .as_chunks::<4>()
         .0
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
-    let path = model(&app)?;
-    let text = tauri::async_runtime::spawn_blocking(move || run(&path, &pcm))
+    let (emit, i) = (app.clone(), id.clone());
+    let progress = move |text: &str, pct: i32| {
+        let s = Segment {
+            id: i.clone(),
+            text: text.trim().into(),
+            pct,
+        };
+        let _ = emit.emit("stt-segment", s);
+    };
+    let text = tauri::async_runtime::spawn_blocking(move || run(&path, &pcm, progress))
         .await
         .map_err(es)??;
     n.set_transcript(&id, &text).map_err(err)?;
@@ -121,24 +151,29 @@ use whisper::run;
 
 #[cfg(any(windows, target_arch = "aarch64"))]
 mod whisper {
-    use std::path::Path;
-    use std::sync::Mutex;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
     use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-    /// Loaded once (a second or two), dropped when the model is deleted.
-    pub static CTX: Mutex<Option<WhisperContext>> = Mutex::new(None);
+    /// Loaded once (a second or two), dropped when the model is deleted or another one is chosen.
+    pub static CTX: Mutex<Option<(PathBuf, WhisperContext)>> = Mutex::new(None);
 
-    pub fn run(model: &Path, pcm: &[f32]) -> Result<String, String> {
+    pub fn run(
+        model: &Path,
+        pcm: &[f32],
+        progress: impl Fn(&str, i32) + Send + 'static,
+    ) -> Result<String, String> {
         let mut ctx = CTX.lock().unwrap();
-        if ctx.is_none() {
-            *ctx = Some(
-                WhisperContext::new_with_params(model, WhisperContextParameters::default())
-                    .map_err(|e| format!("Модель не загрузилась: {e}"))?,
-            );
+        if ctx.as_ref().is_none_or(|(p, _)| p != model) {
+            *ctx = None;
+            let c = WhisperContext::new_with_params(model, WhisperContextParameters::default())
+                .map_err(|e| format!("Модель не загрузилась: {e}"))?;
+            *ctx = Some((model.into(), c));
         }
         let mut state = ctx
             .as_ref()
             .unwrap()
+            .1
             .create_state()
             .map_err(|e| e.to_string())?;
         let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -157,6 +192,20 @@ mod whisper {
         p.set_print_realtime(false);
         p.set_print_special(false);
         p.set_print_timestamps(false);
+        // Text so far and percent, for the bubble while it runs.
+        let so_far = Arc::new(Mutex::new((String::new(), 0)));
+        let (s, f) = (so_far.clone(), Arc::new(progress));
+        let g = f.clone();
+        p.set_segment_callback_safe_lossy(move |d: whisper_rs::SegmentCallbackData| {
+            let mut s = s.lock().unwrap();
+            s.0.push_str(&d.text);
+            g(&s.0, s.1);
+        });
+        p.set_progress_callback_safe(move |pct| {
+            let mut s = so_far.lock().unwrap();
+            s.1 = pct;
+            f(&s.0, pct);
+        });
         state.full(p, pcm).map_err(|e| e.to_string())?;
         let mut text = String::new();
         for s in state.as_iter() {
@@ -167,6 +216,6 @@ mod whisper {
 }
 
 #[cfg(not(any(windows, target_arch = "aarch64")))]
-fn run(_model: &Path, _pcm: &[f32]) -> Result<String, String> {
+fn run(_model: &Path, _pcm: &[f32], _: impl Fn(&str, i32)) -> Result<String, String> {
     Err("Расшифровка на этом устройстве не поддерживается".into())
 }

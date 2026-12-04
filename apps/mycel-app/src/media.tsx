@@ -232,17 +232,23 @@ function Voice(p: { src: string; wave: number[]; ms: number; ready: boolean; bus
 }
 
 // Voice → text on this device (whisper.cpp, stt.rs): the model is downloaded once, the text stays local.
-const STT_MB = 190;
 const [sttPct, setSttPct] = createSignal<number | null>(null);
 const pref = (k: string, d: string) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
 const keep = (k: string) => (v: string) => { try { localStorage.setItem(k, v); } catch {} };
 /** Settings: "button" | "auto" (once the model is here) | "off"; the text "full" | "short" (two lines, tap opens). */
 export const [sttMode, setSttModeRaw] = createSignal(pref("stt_mode", "button"));
 export const [sttView, setSttViewRaw] = createSignal(pref("stt_view", "full"));
+/** Model: "fast" (base, worse on Russian) | "accurate" (small). */
+export const [sttKind, setSttKindRaw] = createSignal(pref("stt_kind", "accurate"));
+export const setSttKind = (v: string) => (setSttKindRaw(v), keep("stt_kind")(v));
+export const sttMb = (k = sttKind()) => (k === "fast" ? 60 : 190);
 export const setSttMode = (v: string) => (setSttModeRaw(v), keep("stt_mode")(v));
 export const setSttView = (v: string) => (setSttViewRaw(v), keep("stt_view")(v));
 let sttQueue: Promise<unknown> = Promise.resolve(); // one whisper at a time: auto mode may start many
-listen<{ done: number; total: number }>("stt-progress", (e) => setSttPct(Math.round((e.payload.done / Math.max(1, e.payload.total || STT_MB << 20)) * 100)));
+listen<{ done: number; total: number }>("stt-progress", (e) => setSttPct(Math.round((e.payload.done / Math.max(1, e.payload.total || sttMb() << 20)) * 100)));
+/** The voice being recognised: text so far and percent (one at a time, see sttQueue). */
+const [sttLive, setSttLive] = createSignal<{ id: string; text: string; pct: number } | null>(null);
+listen<{ id: string; text: string; pct: number }>("stt-segment", (e) => setSttLive(e.payload));
 
 /** The file decoded and resampled by the WebView: 16 kHz mono, what whisper wants. */
 async function pcm16k(src: string) {
@@ -259,8 +265,13 @@ function Transcript(p: { id: string; src: string }) {
   const recognize = async () => {
     setBusy(true);
     const pcm = await pcm16k(p.src);
-    setText(await invoke<string>("transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers: { id: p.id } }));
+    try {
+      setText(await invoke<string>("transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers: { id: p.id, model: sttKind() } }));
+    } finally {
+      setSttLive(null);
+    }
   };
+  const live = () => (busy() && sttLive()?.id === p.id ? sttLive() : null);
   const queued = () => {
     const job = sttQueue.then(recognize);
     sttQueue = job.catch(() => {});
@@ -269,19 +280,19 @@ function Transcript(p: { id: string; src: string }) {
   onMount(async () => {
     const t = await invoke<string | null>("transcript", { id: p.id }).catch(() => null);
     setText(t);
-    if (t === null && sttMode() === "auto" && (await invoke<boolean>("stt_model").catch(() => false)))
+    if (t === null && sttMode() === "auto" && (await invoke<boolean>("stt_model", { model: sttKind() }).catch(() => false)))
       queued().catch((e) => setErr(String(e))).finally(() => setBusy(false));
   });
   const run = async () => {
     if (busy()) return;
     setErr("");
     try {
-      if (!(await invoke<boolean>("stt_model"))) {
-        const q = `Скачать модель распознавания речи (${STT_MB} МБ)? Звук расшифровывается на этом устройстве и никуда не отправляется.`;
+      if (!(await invoke<boolean>("stt_model", { model: sttKind() }))) {
+        const q = `Скачать модель распознавания речи (${sttMb()} МБ)? Звук расшифровывается на этом устройстве и никуда не отправляется.`;
         if (!(await ask(q, { title: "Расшифровка", okLabel: "Скачать", cancelLabel: "Отмена" }))) return;
         setBusy(true);
         setSttPct(0);
-        await invoke("stt_download").finally(() => setSttPct(null));
+        await invoke("stt_download", { model: sttKind() }).finally(() => setSttPct(null));
       }
       await queued();
     } catch (e) {
@@ -295,11 +306,14 @@ function Transcript(p: { id: string; src: string }) {
         <p class="transcript" classList={{ short: sttView() === "short" && !open() }} onClick={(e) => sttView() === "short" && (e.stopPropagation(), setOpen(!open()))}>
           {text() || <span class="muted">Речь не распознана</span>}
         </p>}>
+        <Show when={live()?.text} fallback={
         <button class="chip transcribe" classList={{ fail: !!err() }} onClick={(e) => (e.stopPropagation(), run())} disabled={busy()} title={err() || "Расшифровать в текст"}>
           <Show when={busy()} fallback={err() ? <RotateCw size={14} /> : <Captions size={14} />}><LoaderCircle size={14} class="spin" /></Show>
-          {busy() ? (sttPct() !== null ? `Модель ${sttPct()}%` : "Распознаю…") : err() ? "Не вышло, ещё раз" : "В текст"}
+          {busy() ? (sttPct() !== null ? `Модель ${sttPct()}%` : `Распознаю… ${live()?.pct || ""}${live()?.pct ? "%" : ""}`) : err() ? "Не вышло, ещё раз" : "В текст"}
           <Show when={busy() && sttPct() !== null}><i style={{ width: `${sttPct()}%` }} /></Show>
-        </button>
+        </button>}>
+          <p class="transcript">{live()!.text} <LoaderCircle size={12} class="spin" /></p>
+        </Show>
       </Show>
     </Show>
   );

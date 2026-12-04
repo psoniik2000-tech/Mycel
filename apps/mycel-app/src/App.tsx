@@ -13,7 +13,7 @@ import {
 import { useFolders } from "./folders";
 import logo from "../app-icon.svg";
 import { Toast, toast } from "./toast";
-import { label, Media, MediaView, setSttMode, setSttView, sttMode, sttView } from "./media";
+import { label, Media, MediaView, setSttKind, setSttMode, setSttView, sttKind, sttMb, sttMode, sttView } from "./media";
 import { Album, albums } from "./album";
 import { Shot, useBack, Viewer } from "./viewer";
 import { EMOJI, emojiOnly, recentEmoji, useEmoji } from "./emoji";
@@ -1034,8 +1034,9 @@ function AppSettings() {
   const backgroundMode = (enabled: boolean | null) =>
     invoke<boolean>("android_background_mode", { enabled }).then(setContinuousBackground, (e) => setNotificationHint(errText(e)));
   if (android) backgroundMode(null);
-  const [sttModel, setSttModel] = createSignal(false);
-  invoke<boolean>("stt_model").then(setSttModel, () => {});
+  const [sttModel, setSttModel] = createSignal(0); // MB of downloaded models
+  for (const model of ["fast", "accurate"])
+    invoke<boolean>("stt_model", { model }).then((y) => y && setSttModel((n) => n + sttMb(model)), () => {});
   const [vendorStatus, setVendorStatus] = createSignal("");
   if (android) invoke<string>("android_notification_settings", { action: "vendorStatus" }).then(setVendorStatus, () => {});
   const notificationSettings = async (action: "system" | "test" | "floating" | "autostart" | "battery") => {
@@ -1078,9 +1079,15 @@ function AppSettings() {
           <option value="short">Две строки, нажать — раскрыть</option>
         </select>
       </label>
+      <label class="field">Модель
+        <select value={sttKind()} onChange={(e) => setSttKind(e.currentTarget.value)}>
+          <option value="accurate">Точная (190 МБ)</option>
+          <option value="fast">Быстрая (~60 МБ, хуже на русском)</option>
+        </select>
+      </label>
       <p class="muted small">Автоматически — только когда модель уже скачана; голосовые расшифровываются по одному, на этом устройстве.</p>
       <Show when={sttModel()}>
-        <button onClick={() => invoke("stt_delete").then(() => setSttModel(false), (e) => setMsg(errText(e)))}>Удалить модель расшифровки голосовых (190 МБ)</button>
+        <button onClick={() => invoke("stt_delete").then(() => setSttModel(0), (e) => setMsg(errText(e)))}>Удалить модель расшифровки голосовых ({sttModel()} МБ)</button>
       </Show>
       <Show when={android}>
         <h3>Уведомления Android</h3>
