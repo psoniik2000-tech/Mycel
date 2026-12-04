@@ -4403,7 +4403,7 @@ dependencies = [
 
 [[package]]
 name = "mycel-anchor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "mycel-core",
@@ -4413,7 +4413,7 @@ dependencies = [
 
 [[package]]
 name = "mycel-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "igd-next 0.18.0",
@@ -4442,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "mycel-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "argon2 0.6.0",
@@ -4481,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "mycel-crypto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4497,7 +4497,7 @@ dependencies = [
 
 [[package]]
 name = "mycel-media"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blurhash",
@@ -4510,7 +4510,7 @@ dependencies = [
 
 [[package]]
 name = "mycel-net"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "iroh",
@@ -4524,7 +4524,7 @@ dependencies = [
 
 [[package]]
 name = "mycel-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "postcard",
  "serde",
@@ -4532,7 +4532,7 @@ dependencies = [
 
 [[package]]
 name = "mycel-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "argon2 0.6.0",
@@ -4542,7 +4542,7 @@ dependencies = [
 
 [[package]]
 name = "mycel-sync"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "n0-dns-resolver"
