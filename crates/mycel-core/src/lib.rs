@@ -1385,9 +1385,17 @@ impl Node {
         last_resort: bool,
     ) -> Result<JoinResp> {
         self.wait_relay().await;
+        // Saved at once: a retry after a dropped answer (or restart) gets the inviter's cached
+        // Welcome for this very KeyPackage, which needs its private part.
+        let key_package = {
+            let st = self.st.lock().unwrap();
+            let kp = st.mls.key_package(last_resort)?;
+            st.save_mls()?;
+            kp
+        };
         let req = JoinReq {
             secret,
-            key_package: self.st.lock().unwrap().mls.key_package(last_resort)?,
+            key_package,
             addr: self.my_addr()?,
         };
         let resp = tokio::time::timeout(

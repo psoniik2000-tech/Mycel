@@ -21,7 +21,7 @@ mod imp {
     use super::retry;
     use std::path::Path;
 
-    // shortcut: on Linux keyring has no backend enabled here (mock store), so "remember" lasts until exit.
+    // Linux: Secret Service; without it (no keyring daemon) saving fails and the caller says so.
     /// Keyed by the data folder too: another profile (`MYCEL_DIR`) has its own `main`.
     fn entry(root: &Path, id: &str) -> keyring::Result<keyring::Entry> {
         keyring::Entry::new("Mycel", &format!("{id}@{}", root.display()))

@@ -68,7 +68,7 @@ export function Appearance(p: { theme: string }) {
   media.addEventListener("change", watch);
   onCleanup(() => media.removeEventListener("change", watch));
   // The wallpaper picked here is the one of the theme on screen.
-  const side = (): Side => (p.theme === "dark" || (p.theme === "system" && sysDark()) ? "dark" : "light");
+  const side = (): Side => (p.theme === "dark" || p.theme === "amoled" || (p.theme === "system" && sysDark()) ? "dark" : "light");
   const photo = () => walls()[side()].startsWith("data:");
   const [err, setErr] = createSignal("");
   const pick = async (input: HTMLInputElement) => {

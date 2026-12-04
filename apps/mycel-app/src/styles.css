@@ -37,7 +37,7 @@
     --wall: var(--wall-dark);
   }
 }
-:root[data-theme="dark"] {
+:root[data-theme="dark"], :root[data-theme="amoled"] {
   color-scheme: dark;
   --bg: #16181d;
   --panel: #1b1e24;
@@ -53,6 +53,22 @@
   --chat-bg: #16181d;
   --wall: var(--wall-dark);
 }
+/* AMOLED: the dark theme on true black, so the pixels are off. */
+:root[data-theme="amoled"] {
+  --bg: #000; --panel: #0b0b0d; --rail: #000; --line: #1c1d22; --hover: #17181c;
+  --theirs: #17181c; --field: #121317; --chat-bg: #000;
+}
+/* Accent colour: --mine follows it; ink is the text on top of it. */
+:root[data-accent] { --mine: color-mix(in srgb, var(--accent) 40%, var(--panel)); }
+:root[data-accent]:is([data-theme="dark"], [data-theme="amoled"]) { --mine: color-mix(in srgb, var(--accent) 35%, var(--bg)); }
+@media (prefers-color-scheme: dark) {
+  :root[data-accent]:not([data-theme="light"]):not([data-theme="dark"]):not([data-theme="amoled"]) { --mine: color-mix(in srgb, var(--accent) 35%, var(--bg)); }
+}
+:root[data-accent="blue"] { --accent: #3b82f6; --accent-ink: #fff; }
+:root[data-accent="green"] { --accent: #2fa86a; --accent-ink: #fff; }
+:root[data-accent="red"] { --accent: #e0523f; --accent-ink: #fff; }
+:root[data-accent="purple"] { --accent: #8b5cf6; --accent-ink: #fff; }
+:root[data-accent="pink"] { --accent: #e0559c; --accent-ink: #fff; }
 
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
@@ -200,6 +216,9 @@ input, textarea {
 .section { padding: 8px 16px 4px; margin: 0; font-size: 13px; }
 .segmented { display: flex; gap: 4px; padding: 4px; background: var(--hover); border-radius: 10px; }
 .segmented button { flex: 1; border: 0; background: none; padding: 8px; font-size: 14px; }
+.swatches { display: flex; gap: 12px; flex-wrap: wrap; }
+.swatch { width: 36px; height: 36px; padding: 0; border-radius: 50%; border: 2px solid transparent; }
+.swatch.active { outline: 2px solid var(--text); outline-offset: 2px; }
 .segmented button.active { background: var(--panel); box-shadow: var(--shadow); font-weight: 500; }
 .path { display: block; padding: 10px 12px; background: var(--hover); border-radius: 10px; font-size: 12px; word-break: break-all; user-select: all; }
 .invite { margin-top: 16px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
@@ -219,8 +238,8 @@ input, textarea {
   position: relative; display: flex; align-items: flex-end; gap: 8px; padding: 0 12px;
   transition: background .15s, transform .15s; touch-action: pan-y;
 }
-/* Sits left of the row, so it slides into view with the swipe. */
-.swipe-reply { position: absolute; right: 100%; align-self: center; display: flex; color: var(--accent); }
+/* Sits right of the row, so it slides into view with the swipe left. */
+.swipe-reply { position: absolute; left: 100%; margin-left: 8px; align-self: center; display: flex; color: var(--accent); }
 .msg:not(.cont) { margin-top: 6px; }
 .msg.mine { justify-content: flex-end; }
 .msg.sel { background: color-mix(in srgb, var(--accent) 20%, transparent); }

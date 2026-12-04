@@ -17,6 +17,8 @@ mod spaces;
 mod update;
 mod vault;
 #[cfg(windows)]
+mod video_win;
+#[cfg(windows)]
 mod windows_notifications;
 
 type R<T> = Result<T, String>;
@@ -1441,7 +1443,15 @@ async fn unlock(
     .map_err(err)?;
     if password.is_some() {
         if remember {
-            vault::save(&root, &id, &pw)?;
+            // Linux without a keyring daemon: log in anyway, just ask again next time.
+            if let Err(e) = vault::save(&root, &id, &pw) {
+                if !cfg!(target_os = "linux") {
+                    return Err(e);
+                }
+                eprintln!(
+                    "mycel: password not remembered (no Secret Service, e.g. gnome-keyring): {e}"
+                );
+            }
         } else {
             vault::forget(&root, &id);
         }
@@ -2066,6 +2076,19 @@ fn set_muted(app: AppHandle, st: State<App>, chat: String, on: bool) -> R<()> {
         .map_err(err)
 }
 
+/// Theme and accent shared with our other devices ("theme accent"); the later change wins.
+#[tauri::command]
+fn set_look(st: State<App>, v: String) -> R<()> {
+    let (n, _) = st.open()?;
+    n.set_setting("look", v.into_bytes()).map_err(err)
+}
+
+#[tauri::command]
+fn get_look(st: State<App>) -> R<Option<String>> {
+    let (n, _) = st.open()?;
+    Ok(n.setting("look").and_then(|m| String::from_utf8(m).ok()))
+}
+
 /// Pinned and archived chats of the list, on this device only, like `set_muted`.
 #[tauri::command]
 fn set_pinned(app: AppHandle, st: State<App>, chat: String, on: bool) -> R<()> {
@@ -2303,15 +2326,15 @@ async fn prepare(n: &Node, path: String, original: bool) -> R<Prepared> {
     } else {
         MediaKind::File
     };
-    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+    #[cfg_attr(not(any(target_os = "android", windows)), allow(unused_mut))]
     let mut p = Prepared {
         kind,
         src,
         meta: blob_meta(mime, name),
         tmp: false,
     };
-    // shortcut: only Android re-encodes video (Media3); Windows sends it as is, without a poster, until Media Foundation is worth the installer size.
-    #[cfg(target_os = "android")]
+    // Android: Media3 (Video.kt); Windows: MediaTranscoder (video_win.rs). Linux/macOS send it as is.
+    #[cfg(any(target_os = "android", windows))]
     if !original && kind == MediaKind::Video {
         let (out, poster) = (tmp_file("mp4"), tmp_file("jpg"));
         let (from, o, po) = (p.src.clone(), out.clone(), poster.clone());
@@ -2341,6 +2364,9 @@ async fn prepare(n: &Node, path: String, original: bool) -> R<Prepared> {
     }
     Ok(p)
 }
+
+#[cfg(windows)]
+use video_win::prepare as video_prepare;
 
 /// Android: poster + re-encode through Video.kt; "c,W,H" / "o,W,H" (see there).
 #[cfg(target_os = "android")]
@@ -3656,6 +3682,8 @@ pub fn run() {
             set_privacy,
             mark_read,
             set_muted,
+            set_look,
+            get_look,
             set_pinned,
             set_archived,
             stash,

@@ -94,6 +94,7 @@ const initials = (id: string) => {
 const errText = (e: unknown): string =>
   typeof e === "string" ? e : e instanceof Error ? e.message : typeof (e as any)?.message === "string" ? (e as any).message : JSON.stringify(e);
 const android = /Android/.test(navigator.userAgent);
+const vib = (ms: number) => android && void invoke("vibrate", { ms }).catch(() => {});
 // n0, relays and the anchor are per space: the key carries the space id (a new space, not yet
 // named, uses the bare key).
 const sk = (k: string, space?: string | null) => (space ? `${k}:${space}` : k);
@@ -344,6 +345,12 @@ export default function App() {
     document.documentElement.dataset.theme = theme();
     localStorage.setItem("theme", theme());
   });
+  const [accent, setAccent] = createSignal(localStorage.getItem("accent") ?? "amber");
+  createEffect(() => {
+    if (accent() === "amber") delete document.documentElement.dataset.accent;
+    else document.documentElement.dataset.accent = accent();
+    localStorage.setItem("accent", accent());
+  });
   const refresh = async () => {
     const s = await invoke<Status>("status");
     if (spaceId !== (s.current ?? "")) {
@@ -566,7 +573,7 @@ export default function App() {
               onCancel={() => back(!space() && !s().in_space ? s().current ?? undefined : undefined)} canceling={canceling()} />
           </Match>
           <Match when={stage() === "main" && s().spaces.find((x) => x.id === s().current)}>
-            {(sp) => /* Another space is another node: Main starts over (chats, messages, listeners). */ <Show when={sp().id} keyed>{(_) => <Main dir={s().dir} theme={theme()} setTheme={setTheme} space={sp()} spaces={s().spaces} onLeave={leave} refresh={refresh}
+            {(sp) => /* Another space is another node: Main starts over (chats, messages, listeners). */ <Show when={sp().id} keyed>{(_) => <Main dir={s().dir} theme={theme()} setTheme={setTheme} accent={accent()} setAccent={setAccent} space={sp()} spaces={s().spaces} onLeave={leave} refresh={refresh}
               onEnter={(id) => { const next = s().spaces.find((x) => x.id === id); if (next) { setReturnTo(sp()); enter(next); } }}
               pendingAnswer={pendingAnswer()} onAnswerHandled={() => setPendingAnswer(undefined)}
               pendingNotification={pendingNotification()} onNotificationHandled={() => setPendingNotification(undefined)}
@@ -1495,7 +1502,23 @@ let media: CallMedia | undefined;
 let callStarting = false;
 let callEnding = false;
 
-function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void; pendingAnswer?: CallSignal; onAnswerHandled: () => void; pendingNotification?: MessageNotification; onNotificationHandled: () => void }) {
+function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; accent: string; setAccent: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void; pendingAnswer?: CallSignal; onAnswerHandled: () => void; pendingNotification?: MessageNotification; onNotificationHandled: () => void }) {
+  // Theme and accent are shared with our other devices ("look" setting, "theme accent").
+  const look = (t: string, a: string) => {
+    p.setTheme(t);
+    p.setAccent(a);
+    invoke("set_look", { v: `${t} ${a}` }).catch(() => {});
+  };
+  const pullLook = () =>
+    invoke<string | null>("get_look").then((v) => {
+      const [t, a] = (v ?? "").split(" ");
+      if (t && a && (t !== p.theme || a !== p.accent)) (p.setTheme(t), p.setAccent(a));
+    }, () => {});
+  onMount(() => {
+    pullLook();
+    addEventListener("focus", pullLook);
+    onCleanup(() => removeEventListener("focus", pullLook));
+  });
   const [del, setDel] = createSignal(false);
   const [deleteAccount, setDeleteAccount] = createSignal<Space>();
   const archiveOnly = () => !!p.space.archiveOnly;
@@ -2078,9 +2101,17 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
                   <Match when={sub() === "Оформление"}>
                     <h3>Тема</h3>
                     <div class="segmented">
-                      <For each={[["system", "Как в системе"], ["light", "Светлая"], ["dark", "Тёмная"]]}>
+                      <For each={[["system", "Как в системе"], ["light", "Светлая"], ["dark", "Тёмная"], ["amoled", "Чёрная"]]}>
                         {([v, label]) => (
-                          <button classList={{ active: p.theme === v }} onClick={() => p.setTheme(v)}>{label}</button>
+                          <button classList={{ active: p.theme === v }} onClick={() => look(v, p.accent)}>{label}</button>
+                        )}
+                      </For>
+                    </div>
+                    <h3>Цвет акцента</h3>
+                    <div class="swatches">
+                      <For each={[["amber", "#e8a33d", "Янтарный"], ["blue", "#3b82f6", "Синий"], ["green", "#2fa86a", "Зелёный"], ["red", "#e0523f", "Красный"], ["purple", "#8b5cf6", "Фиолетовый"], ["pink", "#e0559c", "Розовый"]]}>
+                        {([v, c, label]) => (
+                          <button class="swatch" classList={{ active: p.accent === v }} style={{ background: c }} aria-label={label} aria-pressed={p.accent === v} onClick={() => look(p.theme, v)} />
                         )}
                       </For>
                     </div>
@@ -2540,7 +2571,7 @@ function Chat(p: {
     setReply(undefined);
     queueMicrotask(grow);
   };
-  // Touch: holding opens the menu, sliding right replies.
+  // Touch: holding opens the menu, sliding left replies (a tick when it will).
   let pressTimer = 0, held = false, touch: { x: number; y: number } | undefined;
   const [swipe, setSwipe] = createSignal<{ id: string; dx: number }>();
   const press = (e: PointerEvent, m: Msg) => {
@@ -2556,12 +2587,15 @@ function Chat(p: {
     // A resting finger jitters: only a real move cancels the hold.
     if (!swipe() && Math.hypot(dx, e.clientY - touch.y) < 10) return;
     clearTimeout(pressTimer);
-    setSwipe({ id: m.id, dx: Math.max(0, Math.min(dx, 80)) });
+    const was = (swipe()?.dx ?? 0) <= -60;
+    const d = Math.min(0, Math.max(dx, -80));
+    if (!was && d <= -60) vib(15);
+    setSwipe({ id: m.id, dx: d });
   };
   // pointercancel means the list took the gesture to scroll: no reply then.
   const unpress = (e: PointerEvent, m: Msg) => {
     clearTimeout(pressTimer);
-    if (e.type === "pointerup" && (swipe()?.dx ?? 0) >= 60) startReply(headOf(m));
+    if (e.type === "pointerup" && (swipe()?.dx ?? 0) <= -60) startReply(headOf(m));
     touch = undefined;
     setSwipe(undefined);
   };
@@ -2710,7 +2744,6 @@ function Chat(p: {
   let changingRecorder = false;
   let ctx: AudioContext | undefined;
   // Telegram-like haptics: short ticks on start, entering the cancel zone, lock, send and cancel; never on every move.
-  const vib = (ms: number) => android && void invoke("vibrate", { ms }).catch(() => {});
   // The halo behind the mic scales 1.0–1.25 with the microphone's loudness (smoothed).
   const meter = (r: Recording) => {
     let lvl = 0;
@@ -3048,7 +3081,7 @@ function Chat(p: {
                       onTouchEnd={(e) => held && e.preventDefault()}
                       style={swipe()?.id === m.id ? { transform: `translateX(${swipe()!.dx}px)`, transition: "none" } : {}}>
                       <Show when={swipe()?.id === m.id}>
-                        <span class="swipe-reply" style={{ opacity: Math.min(1, swipe()!.dx / 60) }}><Reply size={18} /></span>
+                        <span class="swipe-reply" style={{ opacity: Math.min(1, -swipe()!.dx / 60) }}><Reply size={18} /></span>
                       </Show>
                       <button class="pick" title="Выделить" onClick={(e) => (e.stopPropagation(), toggle(m))}>
                         <Show when={sel().includes(m.id)}><Check size={14} /></Show>
