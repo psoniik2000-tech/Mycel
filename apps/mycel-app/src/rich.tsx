@@ -1,5 +1,6 @@
 // Emoji drawn as Twemoji SVGs shipped with the app (/emoji, see vite.config.ts), like in Telegram.
 import { createEffect, createSignal, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { invoke } from "@tauri-apps/api/core";
 import { EMOJI_RE, emojiFile, isArt } from "./emoji";
 import { motionEnabled } from "./motion";
 
@@ -15,7 +16,18 @@ export function Emoji(p: { e: string }) {
 /** Plain text with its emoji replaced by pictures (alt keeps copy-paste intact). */
 export const rich = (text: string) => text.split(EMOJI_RE).map((s, i) => (i % 2 && isArt(s) ? <Emoji e={s} /> : s));
 
-const visibleEmoji = new WeakMap<Element, () => void>();
+/** `rich` text where http(s) links open in the system browser (trailing punctuation stays outside). */
+export const richLinks = (text: string) =>
+  text.split(/(https?:\/\/[^\s<>"]+)/).map((s, i) => {
+    if (!(i % 2)) return rich(s);
+    const url = s.replace(/[.,;:!?)\]}»"']+$/, "");
+    return [
+      <a class="ext" href={url} style={{ color: "inherit", "text-decoration": "underline", "word-break": "break-all" }} onClick={(e) => (e.preventDefault(), e.stopPropagation(), invoke("open_link", { url }).catch(() => {}))}>{url}</a>,
+      s.slice(url.length),
+    ];
+  });
+
+const visibleEmoji =new WeakMap<Element, () => void>();
 const emojiObserver = new IntersectionObserver((entries) => {
   for (const entry of entries) {
     if (!entry.isIntersecting) continue;

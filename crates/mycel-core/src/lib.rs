@@ -2062,6 +2062,11 @@ impl Node {
                 if let Some(b) = st.store.take_event(id)? {
                     st.store
                         .set_meta(&format!("removed-event:{}", hex(id)), &[])?;
+                    // The voice transcript goes with its message (empty = none, see `transcript`).
+                    let stt = format!("stt:{}", hex(id));
+                    if st.store.meta(&stt)?.is_some() {
+                        st.store.set_meta(&stt, &[])?;
+                    }
                     gone.push(postcard::from_bytes::<Event>(&b)?);
                 }
             }
@@ -3267,7 +3272,8 @@ impl Node {
     /// The voice message's text recognised on this device; local only, never sent.
     pub fn transcript(&self, id: &str) -> Result<Option<String>> {
         let v = self.st.lock().unwrap().store.meta(&format!("stt:{id}"))?;
-        Ok(v.map(|b| String::from_utf8_lossy(&b).into_owned()))
+        Ok(v.filter(|b| !b.is_empty())
+            .map(|b| String::from_utf8_lossy(&b).into_owned()))
     }
 
     pub fn set_transcript(&self, id: &str, text: &str) -> Result<()> {
@@ -4261,8 +4267,14 @@ mod tests {
             st.store.envelopes().unwrap().iter().any(|(e, _)| *e == id)
         };
         assert!(stored(&a) && stored(&b));
+        a.set_transcript(&hex(&m.id), "hi").unwrap();
         a.delete(m.id, true).unwrap();
         assert!(!stored(&a));
+        assert_eq!(
+            a.transcript(&hex(&m.id)).unwrap(),
+            None,
+            "the transcript goes too"
+        );
         for _ in 0..100 {
             if !stored(&b) {
                 break;

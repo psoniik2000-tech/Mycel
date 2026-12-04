@@ -12,11 +12,12 @@ import {
 } from "lucide-solid";
 import { useFolders } from "./folders";
 import logo from "../app-icon.svg";
+import { Toast, toast } from "./toast";
 import { label, Media, MediaView, setSttMode, setSttView, sttMode, sttView } from "./media";
 import { Album, albums } from "./album";
 import { Shot, useBack, Viewer } from "./viewer";
 import { EMOJI, emojiOnly, recentEmoji, useEmoji } from "./emoji";
-import { Emoji, LargeEmoji, rich } from "./rich";
+import { Emoji, LargeEmoji, rich, richLinks } from "./rich";
 import { Picker, Sticker } from "./stickers";
 import { analyzeVoice, record, recordNative, Recording } from "./capture";
 import { CallMedia, camError, Peer, ring } from "./call";
@@ -94,6 +95,9 @@ const initials = (id: string) => {
 /** Any thrown value as readable text: string, Error, or a plugin's `{ message }` object. */
 const errText = (e: unknown): string =>
   typeof e === "string" ? e : e instanceof Error ? e.message : typeof (e as any)?.message === "string" ? (e as any).message : JSON.stringify(e);
+// Own message still ⏱ after 2 minutes: shown as «Не отправлено» (a shortcut: the core keeps retrying on its own).
+const [now, setNow] = createSignal(Date.now());
+setInterval(() => setNow(Date.now()), 15_000);
 const android = /Android/.test(navigator.userAgent);
 const vib = (ms: number) => android && void invoke("vibrate", { ms }).catch(() => {});
 // n0, relays and the anchor are per space: the key carries the space id (a new space, not yet
@@ -552,8 +556,9 @@ export default function App() {
     <Show when={status()}>
       {(s) => (
         <>
+        <Toast />
         <Switch>
-          <Match when={stage() === "choose" || (stage() === "spaces" && !s().spaces.length && !mode())}>
+          <Match when={stage() === "choose" ||(stage() === "spaces" && !s().spaces.length && !mode())}>
             <ModeChoice onSimple={() => enter()} onPassword={() => enter(undefined, "password")} onSpaces={() => enter(undefined, "create")} onJoin={() => enter(undefined, "join")} onRestore={() => setRestoring(true)}
               onCancel={returnTo() ? () => void back() : undefined} />
             <Show when={restoring()}><Restore onClose={() => setRestoring(false)} /></Show>
@@ -1011,7 +1016,7 @@ const installUpdate = async (r: Release) => {
   try {
     await invoke("update_install", { url: r.url, version: r.version });
   } catch (e) {
-    alert(errText(e));
+    toast(errText(e));
   } finally {
     off();
     setProgress(null);
@@ -1099,7 +1104,7 @@ function AppSettings() {
       </Show>
       <Show when={!android}>
         <label class="check">
-          <input type="checkbox" checked={on()} onChange={(e) => invoke<boolean>("autostart", { on: e.currentTarget.checked }).then(setOn, (err) => alert(errText(err)))} />
+          <input type="checkbox" checked={on()} onChange={(e) => invoke<boolean>("autostart", { on: e.currentTarget.checked }).then(setOn, (err) => toast(errText(err)))} />
           Запускать вместе с Windows
         </label>
         <p class="muted">Закрытие окна сворачивает Mycel в трей (значок у часов): сообщения и звонки продолжают приходить, уведомления показываются. Выйти полностью: правой кнопкой по значку → «Выйти». Когда Mycel полностью закрыт, новые сообщения придут при следующем запуске — {simple() ? "от отправителя или с сервера" : "от отправителя или от якоря"}.</p>
@@ -1581,7 +1586,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   const [loaded, setLoaded] = createSignal(false); // the chat list came at least once: no skeleton after that
   const loadChats = () => invoke<ChatRow[]>("chats").then((r) => (setRows(personal() ? r.filter((x) => x.id) : r), setLoaded(true)));
   // The anchor runs in spaces mode only: switching the mode applies that at once.
-  createEffect(on(simple, () => reopen(p.space.id).then(loadChats, (e) => alert(errText(e))), { defer: true }));
+  createEffect(on(simple, () => reopen(p.space.id).then(loadChats, (e) => toast(errText(e))), { defer: true }));
   // Unread counts follow our Read receipts: reload them once the receipt is stored.
   const markRead = () => {
     if (!document.hidden && document.hasFocus() && !archiveOnly() && !rows().find((r) => r.id === chat())?.readOnly) {
@@ -1595,7 +1600,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   const archived = () => rows().filter((r) => r.archived);
   const unread = () => sum(rows().filter((r) => !r.archived));
   const setFlag = (cmd: "set_muted" | "set_pinned" | "set_archived", id: string, on: boolean) =>
-    invoke(cmd, { chat: id, on }).then(loadChats, (e) => alert("Не удалось изменить чат: " + errText(e)));
+    invoke(cmd, { chat: id, on }).then(loadChats, (e) => toast("Не удалось изменить чат: " + errText(e)));
   // Chat row gestures, like on messages: right click or holding opens the menu, sliding left archives.
   const [rowMenu, setRowMenu] = createSignal<{ id: string; x: number; y: number }>();
   const [rowShown, rowLeaving] = lingering(rowMenu);
@@ -2070,7 +2075,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                         {r().muted ? <Bell size={16} /> : <BellOff size={16} />} {r().muted ? "Со звуком" : "Без звука"}
                       </button>
                       <Show when={r().unread}>
-                        <button onClick={() => invoke("mark_read", { chat: r().id }).then(loadChats, (e) => alert("Не удалось отметить: " + errText(e)))}>
+                        <button onClick={() => invoke("mark_read", { chat: r().id }).then(loadChats, (e) => toast("Не удалось отметить: " + errText(e)))}>
                           <CheckCheck size={16} /> Отметить прочитанным
                         </button>
                       </Show>
@@ -2183,7 +2188,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                     <label class="check">
                       <input type="checkbox" checked={n0(p.space.id)} onChange={(e) => {
                         localStorage.setItem(sk("n0", p.space.id), e.currentTarget.checked ? "1" : "0");
-                        reopen(p.space.id).catch((e) => alert(errText(e)));
+                        reopen(p.space.id).catch((e) => toast(errText(e)));
                       }} />
                       Публичные серверы связи n0 (Европа, США, Азия)
                     </label>
@@ -3185,9 +3190,9 @@ function Chat(p: {
                         <Show when={head().sticker}>{(id) => <Sticker id={id()} emoji={head().text} />}</Show>
                         <Show when={!head().sticker && head().text}>
                           <span class="text" style={big() ? { "font-size": `${112 - 16 * big()}px` } : undefined}>
-                            {re() ? head().text.split(re()!).map((s, i) => (i % 2 ? <mark>{rich(s)}</mark> : rich(s)))
+                            {re() ? head().text.split(re()!).map((s, i) => (i % 2 ? <mark>{richLinks(s)}</mark> : richLinks(s)))
                               : big() ? <LargeEmoji text={head().text} canReplay={() => !sel().length && !held} />
-                              : p.chat ? rich(head().text) : mentionText(head().text, people(), p.onMention)}
+                              : p.chat ? richLinks(head().text) : mentionText(head().text, people(), p.onMention)}
                           </span>
                         </Show>
                         <Show when={head().link}>{(l) => <LinkCard l={l()} />}</Show>
@@ -3211,6 +3216,10 @@ function Chat(p: {
                           {time(m.ts)}
                           <Show when={m.mine && !p.readOnly}>
                             <Switch>
+                              <Match when={status() === 0 && now() - m.ts > 120_000}>
+                                <span style={{ color: "#d33" }}>Не отправлено · <button class="link" style={{ color: "inherit", "text-decoration": "underline" }}
+                                  onClick={(e) => (e.stopPropagation(), invoke("sync_now").then(() => toast("Пробуем отправить ещё раз"), (er) => toast(errText(er))))}>Повторить</button></span>
+                              </Match>
                               <Match when={status() === 0}><span title="Отправляется"><Clock size={14} /></span></Match>
                               <Match when={status() === 1}><span title="Отправлено"><Check size={14} /></span></Match>
                               <Match when={status() === 2}><span title="Прочитано"><CheckCheck size={14} /></span></Match>
@@ -3252,6 +3261,9 @@ function Chat(p: {
               </button>
               </Show>
               <Show when={plain(head())}><button onClick={() => copy([head()])}><Copy size={16} /> Копировать</button></Show>
+              <Show when={head().media?.kind === "voice" || head().media?.kind === "videonote"}>
+                <button onClick={() => invoke<string | null>("transcript", { id: head().id }).then((t) => (t ? navigator.clipboard.writeText(t).then(() => toast("Текст скопирован")) : toast("Текст ещё не расшифрован")), (e) => toast(errText(e)))}><Copy size={16} /> Копировать текст речи</button>
+              </Show>
               <button onClick={() => setDlg({ kind: "forward", ids: ids() })}><Forward size={16} /> Переслать</button>
               <button onClick={() => setSel(ids())}><CircleCheck size={16} /> Выделить</button>
               <button class="del" onClick={() => setDlg({ kind: "delete", ids: ids() })}><Trash2 size={16} /> Удалить</button>

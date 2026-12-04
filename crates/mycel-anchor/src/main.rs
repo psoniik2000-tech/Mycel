@@ -256,9 +256,13 @@ data in {}; pushes {}; allowlist: {}; Ctrl+C to stop",
     let password = match std::env::var("MYCEL_PASSWORD") {
         Ok(p) => p,
         Err(_) => {
-            // shortcut: password is echoed; hide input (rpassword) when the CLI gets real users.
             eprint!("password: ");
-            lines.next_line().await?.unwrap_or_default()
+            // At a terminal the typing is hidden; piped stdin (services, scripts) is read as before.
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                tokio::task::spawn_blocking(rpassword::read_password).await??
+            } else {
+                lines.next_line().await?.unwrap_or_default()
+            }
         }
     };
 

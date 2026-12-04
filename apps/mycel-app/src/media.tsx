@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ask, save } from "@tauri-apps/plugin-dialog";
 import { decode } from "blurhash";
 import { Captions, Download, ExternalLink, FileText, LoaderCircle, Pause, Play, RotateCw, Save } from "lucide-solid";
+import { toast } from "./toast";
 
 export type Media = {
   kind: "file" | "photo" | "video" | "voice" | "videonote";
@@ -36,7 +37,7 @@ const android = /Android/.test(navigator.userAgent);
 export async function saveAs(id: string, m: Media) {
   if (android) {
     const where = await invoke<string>("save_download", { id });
-    alert(`Сохранено в «${where}»`);
+    toast(`Сохранено в «${where}»`);
     return;
   }
   // Photos from a phone gallery may come without a name; Android needs one with an extension.
