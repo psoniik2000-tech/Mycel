@@ -27,9 +27,12 @@ tauri-plugin-deep-link = "2"
 sha2 = "0.10"
 tokio.workspace = true
 
-# Voice → text (whisper.cpp, built by cmake). Not on 32-bit ARM phones.
+# Voice → text (whisper.cpp, built by cmake; GigaAM on prebuilt ONNX Runtime). Not on 32-bit ARM phones.
 [target.'cfg(any(windows, target_arch = "aarch64"))'.dependencies]
 whisper-rs = "0.16"
+transcribe-rs = { version = "0.3.12", default-features = false, features = ["onnx"] }
+# transcribe-rs 0.3.12 does not build with ort rc.13+.
+ort = "=2.0.0-rc.12"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 keyring = { version = "3", features = ["windows-native", "apple-native"] }

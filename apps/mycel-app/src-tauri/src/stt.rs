@@ -1,5 +1,5 @@
-//! Voice → text on this device (whisper.cpp). The model is downloaded once into the data folder
-//! and checked by SHA-256; the sound (16 kHz mono PCM decoded by the WebView) never leaves the
+//! Voice → text on this device: whisper.cpp, and GigaAM (ONNX Runtime) for Russian. Models are
+//! downloaded once into the data folder and checked by SHA-256; the sound (16 kHz mono PCM decoded by the WebView) never leaves the
 //! device, and the text is kept only in the local DB.
 
 use crate::{App, R, data_dir, err};
@@ -8,18 +8,57 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
 
-/// Settings: "fast" (base, ~60 MB, worse on Russian) or anything else = accurate (small, 190 MB).
-/// Name and SHA-256 as in the git-lfs pointers of huggingface.co/ggerganov/whisper.cpp.
-const MODELS: [(&str, &str); 2] = [
+/// A file under `stt/`: name, URL, SHA-256, size. Whisper models as in the git-lfs pointers of
+/// huggingface.co/ggerganov/whisper.cpp; GigaAM v3 e2e CTC (Russian with punctuation, MIT) as
+/// int8 ONNX from huggingface.co/istupakov/gigaam-v3-onnx, pinned to its commit.
+type File = (&'static str, &'static str, &'static str, u64);
+const WHISPER: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
+const GIGA: &str = "https://huggingface.co/istupakov/gigaam-v3-onnx/resolve/322c3b29492673eb7d0b434bfa9dfb8653e34d02/";
+const SMALL: File = (
+    "ggml-small-q5_1.bin",
+    WHISPER,
+    "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    190085487,
+);
+const BASE: File = (
+    "ggml-base-q5_1.bin",
+    WHISPER,
+    "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+    59707625,
+);
+/// Stored as `gigaam/model.int8.onnx` + `gigaam/vocab.txt`: the names transcribe-rs looks for.
+const GIGA_FILES: [(&str, &str, &str, u64); 2] = [
     (
-        "ggml-small-q5_1.bin",
-        "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        "v3_e2e_ctc.int8.onnx",
+        "model.int8.onnx",
+        "2e3fcb7a7b66030336fd10c2fcfb033bd1dc7e1bf238fe5cfd83b1d0cfc9d28e",
+        224893347,
     ),
     (
-        "ggml-base-q5_1.bin",
-        "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+        "v3_e2e_ctc_vocab.txt",
+        "vocab.txt",
+        "142de7570b3de5b3035ce111a89c228e80e6085273731d944093ddf24fa539cd",
+        2007,
     ),
 ];
+
+/// Settings: "auto" (default: Whisper base tells Russian from English, Russian → GigaAM,
+/// else Whisper base), "fast" (Whisper base only) or "accurate" (Whisper small only).
+/// Each entry: (path under `stt/`, URL, SHA-256, size).
+fn files(model: &str) -> Vec<(String, String, &'static str, u64)> {
+    let w = |f: File| (f.0.to_string(), format!("{}{}", f.1, f.0), f.2, f.3);
+    match model {
+        "fast" => vec![w(BASE)],
+        "accurate" => vec![w(SMALL)],
+        _ => {
+            let mut v = vec![w(BASE)];
+            for (src, name, sha, size) in GIGA_FILES {
+                v.push((format!("gigaam/{name}"), format!("{GIGA}{src}"), sha, size));
+            }
+            v
+        }
+    }
+}
 
 static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -40,12 +79,8 @@ fn es(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn spec(model: &str) -> (&'static str, &'static str) {
-    MODELS[(model == "fast") as usize]
-}
-
-fn path(app: &AppHandle, model: &str) -> R<PathBuf> {
-    Ok(data_dir(app)?.join("stt").join(spec(model).0))
+fn dir(app: &AppHandle) -> R<PathBuf> {
+    Ok(data_dir(app)?.join("stt"))
 }
 
 fn sha256(p: &Path) -> std::io::Result<String> {
@@ -57,51 +92,56 @@ fn sha256(p: &Path) -> std::io::Result<String> {
 /// Whether the model is downloaded.
 #[tauri::command]
 pub fn stt_model(app: AppHandle, model: String) -> R<bool> {
-    Ok(path(&app, &model)?.exists())
+    let d = dir(&app)?;
+    Ok(files(&model).iter().all(|f| d.join(&f.0).exists()))
 }
 
-/// Downloads the model (`stt-progress` events) and checks its hash.
+/// Downloads the model's files (`stt-progress` events over all of them) and checks their hashes.
 #[tauri::command]
 pub async fn stt_download(app: AppHandle, model: String) -> R<()> {
     let _one = DOWNLOAD.lock().await;
-    let (name, sha) = spec(&model);
-    let to = path(&app, &model)?;
-    if to.exists() {
-        return Ok(());
+    let fs = files(&model);
+    let total: u64 = fs.iter().map(|f| f.3).sum();
+    let mut before = 0;
+    for (name, url, sha, size) in fs {
+        let to = dir(&app)?.join(&name);
+        if !to.exists() {
+            std::fs::create_dir_all(to.parent().unwrap()).map_err(es)?;
+            let part = to.with_extension("part");
+            let emit = app.clone();
+            mycel_core::https_download(&url, &part, move |done, _| {
+                let done = before + done;
+                let _ = emit.emit("stt-progress", Progress { done, total });
+            })
+            .await
+            .map_err(|e| format!("Не удалось скачать модель: {e}"))?;
+            let p = part.clone();
+            let hash = tauri::async_runtime::spawn_blocking(move || sha256(&p))
+                .await
+                .map_err(es)?
+                .map_err(es)?;
+            if hash != sha {
+                let _ = std::fs::remove_file(&part);
+                return Err("Модель скачалась с ошибкой, попробуйте ещё раз".into());
+            }
+            std::fs::rename(&part, &to).map_err(es)?;
+        }
+        before += size;
     }
-    std::fs::create_dir_all(to.parent().unwrap()).map_err(es)?;
-    let part = to.with_extension("part");
-    let emit = app.clone();
-    let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}");
-    mycel_core::https_download(&url, &part, move |done, total| {
-        let _ = emit.emit("stt-progress", Progress { done, total });
-    })
-    .await
-    .map_err(|e| format!("Не удалось скачать модель: {e}"))?;
-    let p = part.clone();
-    let hash = tauri::async_runtime::spawn_blocking(move || sha256(&p))
-        .await
-        .map_err(es)?
-        .map_err(es)?;
-    if hash != sha {
-        let _ = std::fs::remove_file(&part);
-        return Err("Модель скачалась с ошибкой, попробуйте ещё раз".into());
-    }
-    std::fs::rename(&part, &to).map_err(es)
+    Ok(())
 }
 
-/// Settings: frees the disk space (both models).
+/// Settings: frees the disk space (all models).
 #[tauri::command]
 pub fn stt_delete(app: AppHandle) -> R<()> {
     #[cfg(any(windows, target_arch = "aarch64"))]
     {
         *whisper::CTX.lock().unwrap() = None;
+        *whisper::GIGA.lock().unwrap() = None;
     }
-    for (name, _) in MODELS {
-        let p = data_dir(&app)?.join("stt").join(name);
-        if p.exists() {
-            std::fs::remove_file(p).map_err(es)?;
-        }
+    let d = dir(&app)?;
+    if d.exists() {
+        std::fs::remove_dir_all(d).map_err(es)?;
     }
     Ok(())
 }
@@ -122,7 +162,7 @@ pub fn read_media(path: String) -> R<tauri::ipc::Response> {
     Ok(tauri::ipc::Response::new(std::fs::read(p).map_err(es)?))
 }
 
-/// Raw body: 16 kHz mono f32 little-endian PCM; headers `id`: the message, `model`: see [`MODELS`].
+/// Raw body: 16 kHz mono f32 little-endian PCM; headers `id`: the message, `model`: see [`files`].
 /// Emits `stt-segment` (text so far) while it runs; saves and returns the text.
 #[tauri::command]
 pub async fn transcribe(
@@ -133,7 +173,7 @@ pub async fn transcribe(
     let n = st.node()?;
     let h = |k| request.headers().get(k).and_then(|v| v.to_str().ok());
     let id = h("id").ok_or("no id")?.to_string();
-    let path = path(&app, h("model").unwrap_or(""))?;
+    let (dir, model) = (dir(&app)?, h("model").unwrap_or("").to_string());
     let pcm: Vec<f32> = crate::body(&request)?
         .as_chunks::<4>()
         .0
@@ -149,7 +189,7 @@ pub async fn transcribe(
         };
         let _ = emit.emit("stt-segment", s);
     };
-    let text = tauri::async_runtime::spawn_blocking(move || run(&path, &pcm, progress))
+    let text = tauri::async_runtime::spawn_blocking(move || run(&dir, &model, &pcm, progress))
         .await
         .map_err(es)??;
     n.set_transcript(&id, &text).map_err(err)?;
@@ -163,22 +203,36 @@ use whisper::run;
 mod whisper {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
+    use transcribe_rs::onnx::{Quantization, gigaam};
     use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
     /// Loaded once (a second or two), dropped when the model is deleted or another one is chosen.
     pub static CTX: Mutex<Option<(PathBuf, WhisperContext)>> = Mutex::new(None);
+    pub static GIGA: Mutex<Option<gigaam::GigaAMModel>> = Mutex::new(None);
 
     pub fn run(
-        model: &Path,
+        dir: &Path,
+        model: &str,
         pcm: &[f32],
         progress: impl Fn(&str, i32) + Send + 'static,
     ) -> Result<String, String> {
+        // Auto: GigaAM, unless its first window comes out mostly in Latin letters (English).
+        let auto = model != "fast" && model != "accurate";
+        if auto && let Some(text) = giga(dir, pcm, &progress)? {
+            return Ok(text);
+        }
+        let file = if model == "accurate" {
+            super::SMALL.0
+        } else {
+            super::BASE.0
+        };
+        let path = dir.join(file);
         let mut ctx = CTX.lock().unwrap();
-        if ctx.as_ref().is_none_or(|(p, _)| p != model) {
+        if ctx.as_ref().is_none_or(|(p, _)| *p != path) {
             *ctx = None;
-            let c = WhisperContext::new_with_params(model, WhisperContextParameters::default())
+            let c = WhisperContext::new_with_params(&path, WhisperContextParameters::default())
                 .map_err(|e| format!("Модель не загрузилась: {e}"))?;
-            *ctx = Some((model.into(), c));
+            *ctx = Some((path, c));
         }
         let mut state = ctx
             .as_ref()
@@ -186,9 +240,9 @@ mod whisper {
             .1
             .create_state()
             .map_err(|e| e.to_string())?;
+        let lang = if auto { "en" } else { "ru" };
         let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        // "auto" runs the encoder twice (detect, then transcribe): the app's speech is Russian.
-        p.set_language(Some("ru"));
+        p.set_language(Some(lang));
         // Phones: only the big cores help, the little ones slow the whole step down.
         let max = if cfg!(target_os = "android") { 4 } else { 8 };
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(max));
@@ -223,9 +277,59 @@ mod whisper {
         }
         Ok(text.trim().to_string())
     }
+
+    /// GigaAM (trained on short utterances): windows of up to 22 s, cut at the quietest 0.1 s
+    /// after 15 s; the text grows window by window. `None`: the first window is not Russian.
+    fn giga(
+        dir: &Path,
+        pcm: &[f32],
+        progress: &impl Fn(&str, i32),
+    ) -> Result<Option<String>, String> {
+        let mut g = GIGA.lock().unwrap();
+        if g.is_none() {
+            let m = gigaam::GigaAMModel::load(&dir.join("gigaam"), &Quantization::Int8)
+                .map_err(|e| format!("Модель не загрузилась: {e}"))?;
+            *g = Some(m);
+        }
+        let g = g.as_mut().unwrap();
+        const S: usize = 16000;
+        let (mut text, mut at) = (String::new(), 0);
+        progress("", 0);
+        while at < pcm.len() {
+            let end = if pcm.len() - at <= 22 * S {
+                pcm.len()
+            } else {
+                let loud = |i: usize| pcm[i..i + S / 10].iter().map(|x| x * x).sum::<f32>();
+                (at + 15 * S..at + 22 * S - S / 10)
+                    .step_by(S / 20)
+                    .min_by(|&a, &b| loud(a).total_cmp(&loud(b)))
+                    .unwrap()
+                    + S / 20
+            };
+            let r = g
+                .transcribe_with(&pcm[at..end], &gigaam::GigaAMParams::default())
+                .map_err(|e| e.to_string())?;
+            let t = r.text.trim();
+            if at == 0 {
+                let n = |f: fn(&char) -> bool| t.chars().filter(f).count();
+                if n(char::is_ascii_alphabetic) > n(|c| c.is_alphabetic() && !c.is_ascii()) {
+                    return Ok(None);
+                }
+            }
+            if !t.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(t);
+            }
+            at = end;
+            progress(&text, (at * 100 / pcm.len()) as i32);
+        }
+        Ok(Some(text))
+    }
 }
 
 #[cfg(not(any(windows, target_arch = "aarch64")))]
-fn run(_model: &Path, _pcm: &[f32], _: impl Fn(&str, i32)) -> Result<String, String> {
+fn run(_dir: &Path, _model: &str, _pcm: &[f32], _: impl Fn(&str, i32)) -> Result<String, String> {
     Err("Расшифровка на этом устройстве не поддерживается".into())
 }

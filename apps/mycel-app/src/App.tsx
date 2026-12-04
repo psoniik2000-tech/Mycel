@@ -1091,8 +1091,9 @@ function AppSettings() {
     invoke<boolean>("android_background_mode", { enabled }).then(setContinuousBackground, (e) => setNotificationHint(errText(e)));
   if (android) backgroundMode(null);
   const [sttModel, setSttModel] = createSignal(0); // MB of downloaded models
-  for (const model of ["fast", "accurate"])
-    invoke<boolean>("stt_model", { model }).then((y) => y && setSttModel((n) => n + sttMb(model)), () => {});
+  // "auto" = base (counted under "fast") + GigaAM 225 MB.
+  for (const [model, mb] of [["fast", 60], ["accurate", 190], ["auto", 225]] as const)
+    invoke<boolean>("stt_model", { model }).then((y) => y && setSttModel((n) => n + mb), () => {});
   const [vendorStatus, setVendorStatus] = createSignal("");
   if (android) invoke<string>("android_notification_settings", { action: "vendorStatus" }).then(setVendorStatus, () => {});
   const notificationSettings = async (action: "system" | "test" | "floating" | "autostart" | "battery") => {
@@ -1137,13 +1138,14 @@ function AppSettings() {
       </label>
       <label class="field">Модель
         <select value={sttKind()} onChange={(e) => setSttKind(e.currentTarget.value)}>
-          <option value="accurate">Точная (190 МБ)</option>
-          <option value="fast">Быстрая (~60 МБ, хуже на русском)</option>
+          <option value="auto">Авто (RU: GigaAM, EN: Whisper; 285 МБ)</option>
+          <option value="fast">Только Whisper base (60 МБ, хуже на русском)</option>
+          <option value="accurate">Только Whisper small (190 МБ, медленнее)</option>
         </select>
       </label>
       <p class="muted small">Автоматически — только когда модель уже скачана; голосовые расшифровываются по одному, на этом устройстве.</p>
       <Show when={sttModel()}>
-        <button onClick={() => invoke("stt_delete").then(() => setSttModel(0), (e) => setMsg(errText(e)))}>Удалить модель расшифровки голосовых ({sttModel()} МБ)</button>
+        <button onClick={() => invoke("stt_delete").then(() => setSttModel(0), (e) => setMsg(errText(e)))}>Удалить модели расшифровки голосовых ({sttModel()} МБ)</button>
       </Show>
       <Show when={android}>
         <h3>Уведомления Android</h3>
