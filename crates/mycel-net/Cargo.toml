@@ -11,6 +11,7 @@ iroh-tickets.workspace = true
 postcard.workspace = true
 tokio = { workspace = true, features = ["net"] }
 anyhow.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [dev-dependencies]
 iroh-relay.workspace = true

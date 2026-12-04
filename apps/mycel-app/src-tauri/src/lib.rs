@@ -112,6 +112,10 @@ async fn keep_relay(
         match mycel_core::spawn_anchor(&url, &root).await {
             Ok(mut s) => {
                 up.store(true, Ordering::Relaxed);
+                // HTTPS twin for members whose provider blocks the plain port; 443 may be taken or not forwarded.
+                if let Err(e) = s.serve_tls(443).await {
+                    eprintln!("mycel: anchor relay over TLS on 443 is off: {e:#}");
+                }
                 let stopped = loop {
                     let r = tokio::select! {
                         r = s.join() => Some(r),

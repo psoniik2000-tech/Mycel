@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 mod panel;
 mod update;
 
-const USAGE: &str = "usage: mycel-anchor [--dir DIR] [--port PORT] [--n0-relay] [--keep-days N] [--panel PORT] [--no-update]
+const USAGE: &str = "usage: mycel-anchor [--dir DIR] [--port PORT] [--n0-relay] [--keep-days N] [--panel PORT] [--no-update] [--tls-port PORT]
                     <http://PUBLIC-IP:PORT | init | id | members | chat | invite | join <link> | serve <relay-url>
                      | allow <key|@name> [dir] [box] [files] | deny <key|@name> | allowlist
                      | backup <file> | restore <file> | cluster [add <url#id> | remove <url>]>
@@ -29,7 +29,9 @@ const USAGE: &str = "usage: mycel-anchor [--dir DIR] [--port PORT] [--n0-relay] 
   serve http://PUBLIC-IP:PORT: run 24/7 as an anchor: an iroh-relay on PORT (TCP) for the members,
         store-and-forward for offline members, events kept --keep-days (default 30),
         and the username directory (mycel/dir/1, data in DIR)
-  --n0-relay: also use the public n0 relays (off by default)";
+  --n0-relay: also use the public n0 relays (off by default)
+  --tls-port PORT: also serve the relay as HTTPS on PORT (443: looks like a website; clients use it
+        when the plain port is blocked; forward the port on the router)";
 
 /// Started by a double click: no arguments. An error stays on screen until Enter.
 #[tokio::main]
@@ -105,6 +107,7 @@ async fn run(clicked: bool) -> Result<()> {
     let mut opts = Opts::default();
     let mut keep_days = 30u64;
     let (mut panel_port, mut auto_update) = (3341u16, true);
+    let mut tls_port = None;
     let mut rest = vec![];
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -115,6 +118,7 @@ async fn run(clicked: bool) -> Result<()> {
             "--keep-days" => keep_days = args.next().unwrap_or_default().parse()?,
             "--panel" => panel_port = args.next().unwrap_or_default().parse()?,
             "--no-update" => auto_update = false,
+            "--tls-port" => tls_port = Some(args.next().unwrap_or_default().parse()?),
             _ => rest.push(a),
         }
     }
@@ -188,7 +192,11 @@ async fn run(clicked: bool) -> Result<()> {
         if std::env::var_os("MYCEL_RESTARTED").is_some() {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        let s = std::sync::Arc::new(mycel_core::spawn_anchor(url, &dir).await?);
+        let mut s = mycel_core::spawn_anchor(url, &dir).await?;
+        if let Some(p) = tls_port {
+            s.serve_tls(p).await?;
+        }
+        let s = std::sync::Arc::new(s);
         let id = s.dir_id().context("directory did not start")?;
         println!(
             "main server up: {url}#{id}
@@ -235,7 +243,11 @@ data in {}; pushes {}; allowlist: {}; Ctrl+C to stop",
         ["serve", url] => {
             opts.own_relay = Some(url.to_string());
             opts.keep_blobs = true;
-            Some(mycel_core::spawn_anchor(url, &dir).await?)
+            let mut s = mycel_core::spawn_anchor(url, &dir).await?;
+            if let Some(p) = tls_port {
+                s.serve_tls(p).await?;
+            }
+            Some(s)
         }
         _ => None,
     };

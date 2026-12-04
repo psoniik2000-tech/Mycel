@@ -4466,6 +4466,7 @@ dependencies = [
  "opaque-ke",
  "postcard",
  "rand 0.8.8",
+ "rcgen",
  "reqwest",
  "ring",
  "rustls",
@@ -4517,6 +4518,7 @@ dependencies = [
  "iroh-tickets",
  "mycel-proto",
  "postcard",
+ "rustls",
  "tokio",
 ]
 

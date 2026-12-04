@@ -3808,6 +3808,8 @@ pub struct NetInfo {
 #[cfg(not(target_os = "android"))]
 pub struct RelayServer {
     task: tokio::task::JoinHandle<()>,
+    /// The same relay over TLS (`serve_tls`).
+    tls: Option<tokio::task::JoinHandle<()>>,
     svc: iroh_relay::server::RelayService,
     dir: Option<dir::DirServer>,
 }
@@ -3816,6 +3818,9 @@ pub struct RelayServer {
 impl Drop for RelayServer {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(t) = &self.tls {
+            t.abort();
+        }
         // Relayed clients live outside the accept loop: disconnect them, so they move to
         // whatever serves the port next.
         let svc = self.svc.clone();
@@ -3840,6 +3845,40 @@ impl RelayServer {
             .release_username(name)
     }
 
+    /// Also serves the relay as HTTPS on `port` (443 looks like any website to a censor):
+    /// clients whose plain path is blocked find it as `https://<same host>` (DESIGN §6.1).
+    /// The certificate is self-signed; clients accept any for an IP host (see `mycel_net`).
+    // shortcut: no mailbox and no ACME here; a domain host needs a real certificate in front.
+    pub async fn serve_tls(&mut self, port: u16) -> Result<()> {
+        let cert = rcgen::generate_simple_self_signed(vec!["mycel-relay".to_string()])?;
+        let key = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)?;
+        let tls = iroh_relay::server::http_server::TlsConfig::new(Arc::new(cfg));
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
+                .await
+                .with_context(|| format!("port {port} is busy"))?;
+        let svc = self.svc.clone();
+        self.tls = Some(tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(_) = conns.join_next() => {}
+                    r = listener.accept() => if let Ok((s, _)) = r {
+                        conns.spawn(svc.clone().handle_connection(s, Some(tls.clone()), std::time::Duration::from_secs(30)));
+                    }
+                }
+            }
+        }));
+        Ok(())
+    }
+
     /// Waits until the accept loop stops.
     pub async fn join(&mut self) -> Result<(), tokio::task::JoinError> {
         (&mut self.task).await
@@ -3848,8 +3887,7 @@ impl RelayServer {
 
 /// iroh-relay over plain HTTP on the port of `url` (like `http://1.2.3.4:3340`), all interfaces.
 /// Pass the same URL as [`Opts::own_relay`]. Kept running until the returned server is dropped.
-// shortcut: no TLS (relayed QUIC is end-to-end encrypted anyway, but not disguised as HTTPS);
-// serve HTTPS (ACME) once an anchor has a domain. Needs the TCP port forwarded and NAT loopback on the router.
+// Plain HTTP; `RelayServer::serve_tls` adds the HTTPS twin on 443. Needs the TCP port forwarded and NAT loopback on the router.
 #[cfg(not(target_os = "android"))]
 pub async fn spawn_relay(url: &str) -> Result<RelayServer> {
     relay_with(url, None, None).await
@@ -3955,6 +3993,7 @@ async fn relay_with(
     });
     Ok(RelayServer {
         task,
+        tls: None,
         svc,
         dir: None,
     })
@@ -4319,6 +4358,23 @@ mod tests {
         a.close().await;
         b.close().await;
         c.close().await;
+    }
+
+    #[tokio::test]
+    async fn relay_over_tls_with_a_self_signed_certificate() {
+        let mut relay = spawn_relay("http://127.0.0.1:34881").await.unwrap();
+        relay.serve_tls(34882).await.unwrap();
+        let (net, ..) = mycel_net::Net::bind(
+            mycel_net::SecretKey::generate(),
+            0,
+            &["https://127.0.0.1:34882".into()],
+            false,
+        )
+        .await
+        .unwrap();
+        net.online().await;
+        assert!(net.relay_up());
+        net.close().await;
     }
 
     #[tokio::test]

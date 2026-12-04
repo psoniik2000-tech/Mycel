@@ -73,7 +73,7 @@ impl Net {
         } else {
             Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(RelayMap::empty()))
         };
-        b = b.secret_key(key).alpns(vec![
+        b = b.ca_tls_config(relay_certs()).secret_key(key).alpns(vec![
             ALPN.to_vec(),
             JOIN_ALPN.to_vec(),
             BLOBS_ALPN.to_vec(),
@@ -133,10 +133,29 @@ impl Net {
     async fn watch_relays(self) {
         let mut down_since: Option<tokio::time::Instant> = None;
         let mut probed = tokio::time::Instant::now();
+        let (mut tls_down, mut tls_probed) = (None, None::<tokio::time::Instant>);
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if self.ep.is_closed() {
                 break;
+            }
+            // Plain path blocked: try our relays' HTTPS twins on 443 (an anchor may serve one).
+            if self.relay_up() {
+                tls_down = None;
+            } else if tls_down
+                .get_or_insert_with(tokio::time::Instant::now)
+                .elapsed()
+                >= NO_RELAY_FOR
+                && tls_probed.is_none_or(|t| t.elapsed() >= PROBE_EVERY)
+            {
+                tls_probed = Some(tokio::time::Instant::now());
+                let ours = self.relays.lock().unwrap().clone();
+                for t in ours.iter().filter_map(tls_twin) {
+                    if !ours.contains(&t) && answers(&t).await {
+                        eprintln!("mycel: plain relay path blocked, trying {t}");
+                        let _ = self.add_relay(t.as_str()).await;
+                    }
+                }
             }
             let fallback = self.fallback.lock().unwrap().clone();
             let ours = self.relays.lock().unwrap().clone();
@@ -445,6 +464,66 @@ fn is_public(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// `http://host:port` → `https://host` (443): where an anchor serves the same relay over TLS.
+fn tls_twin(url: &RelayUrl) -> Option<RelayUrl> {
+    (url.scheme() == "http").then_some(())?;
+    format!("https://{}", url.host_str()?).parse().ok()
+}
+
+/// Relay TLS: real certificates for named hosts, any certificate for an IP host (an anchor
+/// without a domain serves a self-signed one on 443). Relayed traffic is end-to-end encrypted
+/// by QUIC either way; TLS here only makes it look like HTTPS, and plain `http://` relays
+/// have none at all.
+fn relay_certs() -> iroh::tls::CaTlsConfig {
+    use rustls::client::danger::ServerCertVerifier;
+    iroh::tls::CaTlsConfig::custom_server_cert_verifier(Arc::new(|p| {
+        let web = iroh::tls::CaTlsConfig::embedded().server_cert_verifier(p)?;
+        Ok(Arc::new(RelayCerts(web)) as Arc<dyn ServerCertVerifier>)
+    }))
+}
+
+#[derive(Debug)]
+struct RelayCerts(Arc<dyn rustls::client::danger::ServerCertVerifier>);
+
+impl rustls::client::danger::ServerCertVerifier for RelayCerts {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if matches!(server_name, rustls::pki_types::ServerName::IpAddress(_)) {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        self.0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
 /// The relay's host accepts a TCP connection within 3 s.
 async fn answers(url: &RelayUrl) -> bool {
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
@@ -483,6 +562,16 @@ async fn serve_join(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tls_twin() {
+        let t = |u: &str| super::tls_twin(&u.parse().unwrap()).map(|u| u.to_string());
+        assert_eq!(
+            t("http://1.2.3.4:3340").as_deref(),
+            Some("https://1.2.3.4/")
+        );
+        assert_eq!(t("https://relay.example.com"), None);
+    }
+
     #[test]
     fn public_ips() {
         for (ip, public) in [
