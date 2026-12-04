@@ -133,3 +133,46 @@ async fn names_and_private_chat_closed_to_third() {
         assert!(!env.windows(6).any(|w| w == &"секрет".as_bytes()[..6]));
     }
 }
+
+/// 9.4: both open the chat at once, so there are two 1:1 groups; they show as one chat, every
+/// message arrives, and both then write into the same group (the smaller id).
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_opened_by_both_at_once_is_one() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, _ra) = Node::open(dirs[0].path(), "pa", &Opts::default())
+        .await
+        .unwrap();
+    let (b, _rb) = Node::open(dirs[1].path(), "pb", &Opts::default())
+        .await
+        .unwrap();
+    a.create_space().unwrap();
+    b.join(&a.invite().await.unwrap()).await.unwrap();
+    a.set_profile("Аня", "", 1).unwrap();
+    b.set_profile("Боря", "", 1).unwrap();
+    until(|| a.profiles().unwrap().len() == 2 && b.profiles().unwrap().len() == 2).await;
+
+    let (ka, kb) = (Some(a.device_id()), Some(b.device_id()));
+    // B opens it while A is offline; A, back, opens its own before sync brings B's.
+    a.close().await;
+    drop(a);
+    b.open_dm(ka.unwrap()).unwrap();
+    b.send_text(&ka, "от Бори", None).unwrap();
+    let (a, _ra) = Node::open(dirs[0].path(), "pa", &Opts::default())
+        .await
+        .unwrap();
+    a.open_dm(b.device_id()).unwrap();
+    a.send_text(&kb, "от Ани", None).unwrap();
+    let both = |n: &Node, k| {
+        let mut t = texts(n, k);
+        t.sort();
+        t == ["от Ани", "от Бори"]
+    };
+    until(|| both(&a, &kb) && both(&b, &ka)).await;
+    assert_eq!(a.dms().unwrap(), vec![b.device_id()]);
+    assert_eq!(b.dms().unwrap(), vec![a.device_id()]);
+    a.send_text(&kb, "ещё", None).unwrap();
+    b.send_text(&ka, "и ещё", None).unwrap();
+    until(|| texts(&a, &kb).len() == 4 && texts(&b, &ka).len() == 4).await;
+    a.close().await;
+    b.close().await;
+}
