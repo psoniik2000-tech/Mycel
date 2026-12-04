@@ -241,7 +241,7 @@ export const [sttView, setSttViewRaw] = createSignal(pref("stt_view", "full"));
 /** Model: "fast" (base, worse on Russian) | "accurate" (small). */
 export const [sttKind, setSttKindRaw] = createSignal(pref("stt_kind", "auto"));
 export const setSttKind = (v: string) => (setSttKindRaw(v), keep("stt_kind")(v));
-export const sttMb = (k = sttKind()) => (k === "fast" ? 60 : k === "accurate" ? 190 : 285);
+export const sttMb = (k = sttKind()) => (k === "fast" ? 60 : k === "accurate" ? 190 : 133);
 export const setSttMode = (v: string) => (setSttModeRaw(v), keep("stt_mode")(v));
 export const setSttView = (v: string) => (setSttViewRaw(v), keep("stt_view")(v));
 let sttQueue: Promise<unknown> = Promise.resolve(); // one whisper at a time: auto mode may start many

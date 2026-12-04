@@ -1091,8 +1091,8 @@ function AppSettings() {
     invoke<boolean>("android_background_mode", { enabled }).then(setContinuousBackground, (e) => setNotificationHint(errText(e)));
   if (android) backgroundMode(null);
   const [sttModel, setSttModel] = createSignal(0); // MB of downloaded models
-  // "auto" = base (counted under "fast") + GigaAM 225 MB.
-  for (const [model, mb] of [["fast", 60], ["accurate", 190], ["auto", 225]] as const)
+  // "auto" = base (counted under "fast") + Vosk 73 MB.
+  for (const [model, mb] of [["fast", 60], ["accurate", 190], ["auto", 73]] as const)
     invoke<boolean>("stt_model", { model }).then((y) => y && setSttModel((n) => n + mb), () => {});
   const [vendorStatus, setVendorStatus] = createSignal("");
   if (android) invoke<string>("android_notification_settings", { action: "vendorStatus" }).then(setVendorStatus, () => {});
@@ -1138,7 +1138,7 @@ function AppSettings() {
       </label>
       <label class="field">Модель
         <select value={sttKind()} onChange={(e) => setSttKind(e.currentTarget.value)}>
-          <option value="auto">Авто (RU: GigaAM, EN: Whisper; 285 МБ)</option>
+          <option value="auto">Авто (RU: Vosk, EN: Whisper; 133 МБ)</option>
           <option value="fast">Только Whisper base (60 МБ, хуже на русском)</option>
           <option value="accurate">Только Whisper small (190 МБ, медленнее)</option>
         </select>
