@@ -87,6 +87,15 @@ impl Net {
                 .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))?;
         }
         let ep = b.bind().await?;
+        // LAN peers found over mDNS (DESIGN.md §6.2): direct Wi-Fi path without internet or relay.
+        // Best effort: no multicast (locked-down Wi-Fi) just means no LAN discovery.
+        match iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+            .service_name("mycel")
+            .build(ep.id())
+        {
+            Ok(mdns) => ep.address_lookup()?.add(mdns),
+            Err(e) => eprintln!("mycel: mDNS off: {e}"),
+        }
         let (tx, rx) = mpsc::channel(256);
         let (jtx, jrx) = mpsc::channel(16);
         let (btx, brx) = mpsc::channel(16);

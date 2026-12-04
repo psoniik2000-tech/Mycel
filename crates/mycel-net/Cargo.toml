@@ -8,6 +8,7 @@ license.workspace = true
 mycel-proto.workspace = true
 iroh.workspace = true
 iroh-tickets.workspace = true
+iroh-mdns-address-lookup = "0.6.1"
 postcard.workspace = true
 tokio = { workspace = true, features = ["net"] }
 anyhow.workspace = true

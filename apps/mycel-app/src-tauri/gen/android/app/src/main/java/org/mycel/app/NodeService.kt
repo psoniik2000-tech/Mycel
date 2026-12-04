@@ -4,19 +4,39 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 
+/** Android drops incoming multicast without it: LAN peers over mDNS (DESIGN §6.2). Held for the process lifetime. */
+object Multicast {
+  private var lock: WifiManager.MulticastLock? = null
+
+  @Synchronized fun hold(ctx: Context) {
+    if (lock != null) return
+    lock = runCatching {
+      ctx.applicationContext.getSystemService(WifiManager::class.java)
+        .createMulticastLock("mycel-mdns").apply { setReferenceCounted(false); acquire() }
+    }.onFailure { Log.w("Mycel", "No multicast lock", it) }.getOrNull()
+  }
+}
+
 /** Keeps the process (and the Rust node in it) alive while the app is in the background (DESIGN §7.5). */
 class NodeService : Service() {
   companion object {
     /** The service channel is separate from incoming-message badges. */
     const val CHANNEL = "node-background"
+  }
+
+  override fun onCreate() {
+    super.onCreate()
+    Multicast.hold(this)
   }
 
   override fun onBind(intent: Intent?): IBinder? = null

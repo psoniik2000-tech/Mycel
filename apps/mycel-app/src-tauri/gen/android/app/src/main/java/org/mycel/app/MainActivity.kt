@@ -22,6 +22,7 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    Multicast.hold(this)
     // Edge-to-edge: keep the WebView clear of the bars, the notch and the keyboard (no adjustResize here).
     ViewCompat.setOnApplyWindowInsetsListener(findViewById<View>(android.R.id.content)) { v, insets ->
       val i = insets.getInsets(
