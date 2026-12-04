@@ -104,6 +104,18 @@ pub fn photo(src: &Path) -> Result<Photo> {
     })
 }
 
+/// A 128 px WebP thumbnail of any picture (a link preview's image).
+pub fn thumb(bytes: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes)?
+        .thumbnail(128, 128)
+        .to_rgba8();
+    Ok(
+        webp::Encoder::from_rgba(img.as_raw(), img.width(), img.height())
+            .encode(60.0)
+            .to_vec(),
+    )
+}
+
 fn blurhash_of(img: &DynamicImage) -> Result<String> {
     let small = img.thumbnail(32, 32).to_rgba8();
     blurhash::encode(4, 3, small.width(), small.height(), small.as_raw())

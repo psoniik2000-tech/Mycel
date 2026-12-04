@@ -152,6 +152,15 @@ pub enum EventBody {
         ttl_secs: u32,
         forwarded: Option<Forwarded>,
     },
+    /// The preview of a link in the author's own message `target`, fetched by the author so
+    /// that readers never touch the site. `image` is a small WebP. Older clients skip it.
+    Link {
+        target: EventId,
+        url: String,
+        title: String,
+        desc: String,
+        image: Option<Vec<u8>>,
+    },
 }
 
 /// A sticker is a `Text` whose text is its emoji and whose first mention is this tag plus the id

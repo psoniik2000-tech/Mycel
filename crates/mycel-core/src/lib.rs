@@ -33,6 +33,7 @@ pub mod cluster;
 pub mod dir;
 #[cfg(not(target_os = "android"))]
 mod fcm;
+pub mod preview;
 mod privacy;
 mod serverbox;
 pub use call::{AUDIO, Frame, KEY_REQUEST, LinkStats, VIDEO_DELTA, VIDEO_KEY};
@@ -1857,6 +1858,21 @@ impl Node {
         self.send_event(&chat, EventBody::Pin { target, pinned })
     }
 
+    /// Attaches a fetched link preview to own message `target`.
+    pub fn link_preview(&self, target: EventId, p: LinkPreview) -> Result<Event> {
+        let chat = self.event(&target)?.0;
+        self.send_event(
+            &chat,
+            EventBody::Link {
+                target,
+                url: p.url,
+                title: p.title,
+                desc: p.desc,
+                image: p.image,
+            },
+        )
+    }
+
     /// Toggles own reaction `emoji` on a message: the same one again takes it back.
     pub fn react(&self, target: EventId, emoji: &str) -> Result<Event> {
         let chat = self.event(&target)?.0;
@@ -3437,6 +3453,45 @@ pub fn edits_and_pins(hist: &[Event]) -> (HashMap<EventId, String>, Vec<EventId>
         }
     }
     (edits, pins)
+}
+
+/// A link preview as shown under a message.
+#[derive(Clone)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: String,
+    pub desc: String,
+    pub image: Option<Vec<u8>>,
+}
+
+/// Link previews over a history, per message: only the message's own author may attach one, and
+/// the first wins (sizes are capped: the data comes from a peer).
+pub fn links(hist: &[Event]) -> HashMap<EventId, LinkPreview> {
+    let author: HashMap<_, _> = hist.iter().map(|e| (e.id, e.author_device)).collect();
+    let mut out = HashMap::new();
+    for e in hist {
+        if let EventBody::Link {
+            target,
+            url,
+            title,
+            desc,
+            image,
+        } = &e.body
+            && author.get(target) == Some(&e.author_device)
+            && url.len() <= 2048
+            && title.len() <= 600
+            && desc.len() <= 1200
+            && image.as_ref().is_none_or(|i| i.len() <= 40_000)
+        {
+            out.entry(*target).or_insert_with(|| LinkPreview {
+                url: url.clone(),
+                title: title.clone(),
+                desc: desc.clone(),
+                image: image.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// The reactions on one message: each emoji (in the order first set) with who set it.

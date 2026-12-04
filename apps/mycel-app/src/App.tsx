@@ -34,7 +34,9 @@ type Msg = { id: string; author: string; authorName?: string | null; mine: boole
   reply: { id: string; author: string; text: string } | null; edited: boolean; pinned: boolean;
   reactions: [string, string[]][];
   // ttl: seconds after ts it disappears (0 = never); fwd: «Переслано от …»; service: a line like «X включил(а) автоудаление».
-  ttl: number; fwd: string | null; service: boolean };
+  ttl: number; fwd: string | null; service: boolean;
+  // The page's card, fetched by the sender; image = WebP bytes.
+  link?: { url: string; title: string; desc: string; image: number[] | null } | null };
 type CallView = { id: string; video: boolean; author: string; chat: string; mine: boolean; ts: number; duration_ms: number | null; missed: boolean; active: boolean };
 // chat: "" = the space chat (group call), else the 1:1 partner's id.
 type CallSignal = { id: string; space: string; action: "offer" | "accept" | "reject" | "end"; video: boolean; own: boolean; ring: boolean; author: string; name: string; device: string; chat: string; ts: number };
@@ -1006,6 +1008,11 @@ function AppSettings() {
         <input type="checkbox" checked={messageSound()} onChange={(e) => setMessageSound(e.currentTarget.checked)} />
         Звук отправки сообщений
       </label>
+      <label class="check">
+        <input type="checkbox" checked={linkPreview()} onChange={(e) => (localStorage.setItem("link_preview", e.currentTarget.checked ? "1" : "0"))} />
+        Предпросмотр ссылок
+      </label>
+      <p class="muted small">Страницу по ссылке загружаете только вы при отправке; получатель в сеть не ходит.</p>
       <Show when={android}>
         <h3>Уведомления Android</h3>
         <button onClick={() => notificationSettings("system")}>Настройки уведомлений и баннеров</button>
@@ -1780,6 +1787,14 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
     if (l?.service) return serviceText(l);
     return l ? (l.mine ? "Вы: " : !r.id && !l.call ? `${authorName(l)}: ` : "") + (l.call ? callLabel(l.call) : l.media ? label(l.media) : l.sticker ? `${l.text} Стикер` : l.text) : "Сообщений пока нет";
   };
+  // Messages of all chats matching the search, asked after a short pause.
+  const [hits, setHits] = createSignal<{ chat: string; id: string; author: string; text: string; ts: number }[]>([]);
+  createEffect(() => {
+    const q = find()?.trim();
+    if (!q || archiveOnly()) return setHits([]);
+    const t = setTimeout(() => invoke<ReturnType<typeof hits>>("search_all", { q }).then((h) => find()?.trim() === q && setHits(h), () => {}), 300);
+    onCleanup(() => clearTimeout(t));
+  });
   const sortedRows = () => {
     const q = find()?.trim().toLowerCase();
     // A search looks everywhere, the archive included.
@@ -1903,6 +1918,17 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
                 }}
               </For>
               <Show when={!rows().length}><p class="muted small pad">{archiveOnly() ? "В этой копии нет переписки" : "Новый чат: «Контакты» → нажмите на человека → «Написать». Добавить человека — там же"}</p></Show>
+              <Show when={hits().length}>
+                <p class="muted small pad">Сообщения</p>
+                <For each={hits()}>{(h) => (
+                  <button class="row chat-row" onClick={() => { setFind(undefined); openChat(h.chat).then(() => setNotificationTarget({ space: p.space.id, chat: h.chat, message: h.id })); }}>
+                    <div class="grow">
+                      <div class="row-top"><b class="ellipsis">{chatName(h.chat)}</b><span class="muted small">{when(h.ts)}</span></div>
+                      <span class="muted ellipsis">{h.author ? `${h.author}: ` : ""}{h.text}</span>
+                    </div>
+                  </button>
+                )}</For>
+              </Show>
               <Show when={find()?.trim() && !sortedRows().length}><p class="muted small pad">Ничего не найдено</p></Show>
               <Show when={find()?.trim()}>
                 <Show when={!archiveOnly()}><DirSearch q={find()!} onOpen={(id) => (setFind(undefined), loadChats(), openChat(id))} /></Show>
@@ -2322,6 +2348,19 @@ type Dialog = { kind: "delete" | "forward"; ids: string[] };
 const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 const isPhoto = (path: string) => /\.(jpe?g|png|webp)$/i.test(path);
 const isVideo = (path: string) => /\.(mp4|m4v|webm|mov|mkv)$/i.test(path);
+
+const linkPreview = () => localStorage.getItem("link_preview") !== "0";
+
+function LinkCard(p: { l: NonNullable<Msg["link"]> }) {
+  const img = createMemo(() => (p.l.image ? URL.createObjectURL(new Blob([new Uint8Array(p.l.image)], { type: "image/webp" })) : ""));
+  onCleanup(() => img() && URL.revokeObjectURL(img()));
+  return (
+    <a class="linkcard" href={p.l.url} target="_blank" rel="noopener noreferrer" onClick={(e) => (e.preventDefault(), e.stopPropagation(), invoke("open_link", { url: p.l.url }).catch(() => {}))}>
+      <Show when={img()}><img src={img()} alt="" /></Show>
+      <div><b>{p.l.title}</b><span class="small">{p.l.desc}</span></div>
+    </a>
+  );
+}
 
 function Chat(p: {
   chat: string; title: string; readOnly: boolean; msgs: Msg[]; members: number; me: string; admin: boolean; peers: number; back: () => void; reload: () => Promise<void>;
@@ -2829,7 +2868,7 @@ function Chat(p: {
     if (ed) return t !== ed.text && act(invoke("edit", { id: ed.id, text: t }));
     const mentions = p.chat ? [] : mentionIds(t, people());
     queue({ text: t, reply: r ? { id: r.id, author: r.author, text: plain(r) } : null },
-      () => invoke<string>("send", { chat: p.chat, text: t, replyTo: r?.id ?? null, mentions }),
+      () => invoke<string>("send", { chat: p.chat, text: t, replyTo: r?.id ?? null, mentions, preview: linkPreview() }),
       // The chat may be closed by now: keep the unsent text as its draft unless a newer one exists.
       () => (getDraft(key) || setDraft(key, t), setText(t), setReply(r), queueMicrotask(grow)));
   };
@@ -3011,6 +3050,7 @@ function Chat(p: {
                               : p.chat ? rich(head().text) : mentionText(head().text, people(), p.onMention)}
                           </span>
                         </Show>
+                        <Show when={head().link}>{(l) => <LinkCard l={l()} />}</Show>
                         <Show when={!p.readOnly && joinLink(head().text ?? "")}><JoinGroup text={head().text} mine={m.mine} /></Show>
                         <Show when={reactionsOf(m).length}>
                           <div class="reacts">

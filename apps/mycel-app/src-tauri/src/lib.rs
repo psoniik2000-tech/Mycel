@@ -681,6 +681,17 @@ struct Msg {
     fwd: Option<String>,
     /// A service line: `text` follows the author's name («включил(а) автоудаление: 1 день»).
     service: bool,
+    /// The link preview the sender attached.
+    link: Option<LinkView>,
+}
+
+#[derive(Serialize, Clone)]
+struct LinkView {
+    url: String,
+    title: String,
+    desc: String,
+    /// A small WebP.
+    image: Option<Vec<u8>>,
 }
 
 /// The quoted message above a reply.
@@ -697,6 +708,7 @@ struct Ctx<'a> {
     edits: HashMap<EventId, String>,
     pins: Vec<EventId>,
     reactions: HashMap<EventId, mycel_core::Reactions>,
+    links: HashMap<EventId, mycel_core::LinkPreview>,
     by_id: HashMap<EventId, &'a Event>,
     profiles: &'a HashMap<[u8; 32], mycel_core::Profile>,
 }
@@ -714,6 +726,7 @@ impl<'a> Ctx<'a> {
             edits,
             pins,
             reactions: reactions(hist),
+            links: mycel_core::links(hist),
             by_id: hist.iter().map(|e| (e.id, e)).collect(),
             profiles,
         }
@@ -940,6 +953,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             ttl: 0,
             fwd: None,
             service: false,
+            link: None,
         });
     }
     if let EventBody::ChatMeta {
@@ -969,6 +983,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             ttl: 0,
             fwd: None,
             service: true,
+            link: None,
         });
     }
     let (mv, reply_to) = match ev.body.msg() {
@@ -1022,6 +1037,12 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             s => s.into(),
         }),
         service: false,
+        link: cx.links.get(&ev.id).map(|l| LinkView {
+            url: l.url.clone(),
+            title: l.title.clone(),
+            desc: l.desc.clone(),
+            image: l.image.clone(),
+        }),
     })
 }
 
@@ -1876,6 +1897,45 @@ async fn history(st: State<'_, App>, chat: String) -> R<Vec<Msg>> {
     chat_msgs(n, &chat, &profiles)
 }
 
+#[derive(Serialize)]
+struct Hit {
+    chat: String,
+    id: String,
+    author: String,
+    text: String,
+    ts: u64,
+}
+
+/// Messages of every chat whose text holds `q` (newest first, at most 50): the chat list's search.
+#[tauri::command]
+async fn search_all(st: State<'_, App>, q: String) -> R<Vec<Hit>> {
+    let q = q.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok(vec![]);
+    }
+    let n = &st.node()?;
+    let profiles = n.profiles().map_err(err)?;
+    let mut list = vec![None];
+    list.extend(n.dms().map_err(err)?.into_iter().map(Some));
+    let mut hits = vec![];
+    for c in &list {
+        for m in chat_msgs(n, c, &profiles)? {
+            if !m.service && m.call.is_none() && m.text.to_lowercase().contains(&q) {
+                hits.push(Hit {
+                    chat: chat_id(c),
+                    id: m.id,
+                    author: m.author_name.unwrap_or_default(),
+                    text: m.text,
+                    ts: m.ts,
+                });
+            }
+        }
+    }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.ts));
+    hits.truncate(50);
+    Ok(hits)
+}
+
 fn can_auto_read(app: &AppHandle) -> bool {
     #[cfg(desktop)]
     return app.get_webview_window("main").is_some_and(|w| {
@@ -2077,6 +2137,7 @@ async fn send(
     reply_to: Option<String>,
     mentions: Option<Vec<String>>,
     sticker: Option<String>,
+    preview: Option<bool>,
 ) -> R<String> {
     let n = &st.node()?;
     let r = reply_to.map(|r| unhex(&r)).transpose()?;
@@ -2092,7 +2153,52 @@ async fn send(
         .map(|k| n.account_of(&k))
         .collect();
     let ev = n.send_mention(&chat, &text, r, m).map_err(err)?;
+    // Only we touch the site; the preview then travels as an event of its own.
+    if let (true, Some(url)) = (preview.unwrap_or(true), first_url(&text)) {
+        let (n, id) = (n.clone(), ev.id);
+        tokio::spawn(async move {
+            if let Some(p) = fetch_preview(&url).await {
+                let _ = n.link_preview(id, p);
+            }
+        });
+    }
     Ok(hex(&ev.id))
+}
+
+fn first_url(text: &str) -> Option<String> {
+    let w = text
+        .split_whitespace()
+        .find(|w| w.starts_with("http://") || w.starts_with("https://"))?;
+    Some(w.trim_end_matches(['.', ',', ')', '!', '?', ';']).into())
+}
+
+async fn fetch_preview(url: &str) -> Option<mycel_core::LinkPreview> {
+    let page = mycel_core::preview::fetch_page(url).await.ok()?;
+    if page.title.is_empty() && page.desc.is_empty() {
+        return None;
+    }
+    let image = match page.image {
+        Some(i) => match mycel_core::preview::fetch_bytes(&i, 2_000_000).await {
+            Ok((_, b)) => mycel_media::thumb(&b).ok().filter(|t| t.len() <= 40_000),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    Some(mycel_core::LinkPreview {
+        url: url.into(),
+        title: page.title,
+        desc: page.desc,
+        image,
+    })
+}
+
+/// A link card's tap: only web addresses go to the system browser.
+#[tauri::command]
+fn open_link(url: String) -> R<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("not a web link".into());
+    }
+    tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3502,6 +3608,7 @@ pub fn run() {
             unlink_device,
             safety_code,
             history,
+            search_all,
             chats,
             open_dm,
             delete_chat,
@@ -3519,6 +3626,7 @@ pub fn run() {
             fetch_media,
             save_media,
             open_media,
+            open_link,
             calls_list,
             call_start,
             call_accept,
