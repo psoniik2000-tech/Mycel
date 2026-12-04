@@ -777,7 +777,9 @@ impl Node {
         tokio::spawn(async move {
             loop {
                 let before = n.group_size();
+                // Biased: `close` drains what came in before its barrier on the mailbox queue.
                 let (from, res) = tokio::select! {
+                    biased;
                     Some((from, msg)) = inbox.recv() => (Some(from), n.handle(from, msg)),
                     Some(envs) = box_rx.recv() => (None, n.take_envs(envs)),
                     else => break,
@@ -2655,9 +2657,19 @@ impl Node {
     }
 
     pub async fn close(&self) {
-        self.st.lock().unwrap().closed = true;
         let _ = std::fs::remove_dir_all(self.dir.join("view"));
         self.net.close().await;
+        // Messages already received still get stored: an empty batch queued behind them is the
+        // barrier. After it nothing writes MLS rows, which a reopened node would get overwritten.
+        if self.box_tx.send(vec![]).await.is_ok() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while self.box_tx.capacity() < self.box_tx.max_capacity() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+        }
+        self.st.lock().unwrap().closed = true;
         // Releases the blob database lock, so the same folder can be opened again.
         let _ = self.blobs.shutdown().await;
     }
