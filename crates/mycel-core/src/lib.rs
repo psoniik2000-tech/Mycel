@@ -939,6 +939,26 @@ impl Node {
         self.net.addr().relay_urls().next().map(|u| u.to_string())
     }
 
+    /// Settings → Связь: what the connection goes through right now.
+    pub fn net_info(&self) -> NetInfo {
+        let (direct, relayed) = self.net.link_counts();
+        NetInfo {
+            home: self.relay_now(),
+            ours: self.relays(),
+            fallback: self.net.on_fallback(),
+            n0: self.n0,
+            direct,
+            relayed,
+            public: self
+                .net
+                .public_addrs()
+                .iter()
+                .map(|a| a.to_string())
+                .collect(),
+            error: self.net.last_error(),
+        }
+    }
+
     /// Bytes of sync messages this node has sent (tests watch sync traffic with it).
     pub fn bytes_sent(&self) -> u64 {
         self.net.bytes_sent()
@@ -3748,6 +3768,25 @@ pub async fn check_server(url: &str, mailbox: bool) -> Result<u64> {
         );
     }
     Ok(ms)
+}
+
+/// See [`Node::net_info`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NetInfo {
+    /// Connected home relay.
+    pub home: Option<String>,
+    /// Our relays (anchor, added, learned; not n0).
+    pub ours: Vec<String>,
+    /// None of ours answers: the public n0 relays stand in.
+    pub fallback: bool,
+    pub n0: bool,
+    /// Open sync connections, direct and via a relay.
+    pub direct: usize,
+    pub relayed: usize,
+    /// Our addresses as seen from the internet.
+    pub public: Vec<String>,
+    /// Last failed dial or send: (unix ms, error).
+    pub error: Option<(u64, String)>,
 }
 
 /// A running relay and, on a main server, its username directory (§4.6). Stops when dropped.

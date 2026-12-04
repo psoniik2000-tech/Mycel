@@ -811,6 +811,40 @@ function CheckMark(p: { c?: { ms: number | null; err: string } }) {
   );
 }
 
+type NetInfo = { home: string | null; ours: string[]; fallback: boolean; n0: boolean; direct: number; relayed: number; public: string[]; error: [number, string] | null };
+/** Settings → Связь: what the connection goes through right now and why it may fail, in plain words. */
+function NetStatus(p: { space: Space }) {
+  const [info, setInfo] = createSignal<NetInfo>();
+  const load = () => invoke<NetInfo>("net_info").then(setInfo, () => setInfo(undefined));
+  load();
+  const timer = setInterval(load, 5000);
+  onCleanup(() => clearInterval(timer));
+  const kind = (u: string) =>
+    u === anchor(p.space.id) ? "якорь пространства" : /n0\.iroh/.test(u) ? "публичный сервер n0" : info()?.ours.includes(u) ? "ваш сервер" : "сервер связи";
+  return (
+    <Show when={info()} fallback={<p class="muted">Проверяю сеть…</p>}>
+      {(i) => (
+        <div class="anchor-status">
+          <h3>Сеть сейчас</h3>
+          <div>Сервер связи: <Show when={i().home} fallback={<b>нет. Связь только напрямую (обычно это работает лишь в одной домашней сети)</b>}>
+            {(h) => <><b>{kind(h())}</b> <code>{h()}</code></>}
+          </Show></div>
+          <Show when={i().fallback && i().ours.length}><div class="muted small">Ваши серверы не отвечают, временно используются публичные.</div></Show>
+          <div>Публичные серверы n0: {i().n0 ? "включены" : "выключены"}</div>
+          <div>Соединения с устройствами: <b>{i().direct}</b> напрямую, <b>{i().relayed}</b> через сервер связи</div>
+          <p class="muted small">Напрямую — быстрее всего. «Через сервер» — тоже зашифровано, просто чуть медленнее: так бывает, когда роутер или провайдер не пускают прямое соединение.</p>
+          <div>Ваш внешний адрес: <Show when={i().public.length} fallback={<span class="muted">не определён (провайдер прячет устройство за общим адресом; прямая связь из других сетей может не получаться)</span>}>
+            <code>{i().public.join(", ")}</code>
+          </Show></div>
+          <div>Последняя ошибка подключения: <Show when={i().error} fallback={<span class="muted">нет</span>}>
+            {(e) => <><span class="muted small">{new Date(e()[0]).toLocaleTimeString()}</span> <span class="error small">{e()[1]}</span></>}
+          </Show></div>
+        </div>
+      )}
+    </Show>
+  );
+}
+
 function RelaySettings(p: { space: Space }) {
   const [checked, setChecked] = createSignal<Check>({});
   const [checking, setChecking] = createSignal(false);
@@ -2056,6 +2090,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; sp
                     <VoiceSettings />
                   </Match>
                   <Match when={sub() === "Связь"}>
+                    <NetStatus space={p.space} />
                     <label class="check">
                       <input type="checkbox" checked={n0(p.space.id)} onChange={(e) => {
                         localStorage.setItem(sk("n0", p.space.id), e.currentTarget.checked ? "1" : "0");

@@ -55,6 +55,8 @@ pub struct Net {
     lost: Arc<Mutex<Option<mpsc::UnboundedSender<EndpointId>>>>,
     /// Bytes of sync messages written (`bytes_sent`).
     sent: Arc<AtomicU64>,
+    /// Last failed dial or send: (unix ms, error), for Settings → Связь.
+    last_err: Arc<Mutex<Option<(u64, String)>>>,
 }
 
 impl Net {
@@ -102,6 +104,7 @@ impl Net {
             fallback_on: Arc::new(AtomicBool::new(n0)),
             lost: Default::default(),
             sent: Default::default(),
+            last_err: Default::default(),
         };
         let n = net.clone();
         tokio::spawn(async move {
@@ -277,13 +280,66 @@ impl Net {
             }
             conn.close(0u32.into(), b"stale");
         }
-        let conn = self.ep.connect(self.reach(to), ALPN).await?;
-        self.track(conn.clone());
-        write(&conn, &bytes).await
+        let res = async {
+            let conn = self.ep.connect(self.reach(to), ALPN).await?;
+            self.track(conn.clone());
+            write(&conn, &bytes).await
+        }
+        .await;
+        self.note(res)
+    }
+
+    /// Keeps the error of a failed dial or send (`last_error`).
+    fn note<T>(&self, res: Result<T>) -> Result<T> {
+        if let Err(e) = &res {
+            *self.last_err.lock().unwrap() = Some((now_ms(), format!("{e:#}")));
+        }
+        res
+    }
+
+    /// The last failed dial or send: (unix ms, error).
+    pub fn last_error(&self) -> Option<(u64, String)> {
+        self.last_err.lock().unwrap().clone()
+    }
+
+    /// Whether the fallback relays (n0) stand in for ours right now.
+    pub fn on_fallback(&self) -> bool {
+        self.fallback_on.load(Ordering::Relaxed) && !self.relays.lock().unwrap().is_empty()
+    }
+
+    /// Open sync connections: (direct, via a relay).
+    pub fn link_counts(&self) -> (usize, usize) {
+        let conns: Vec<_> = self.conns.lock().unwrap().values().cloned().collect();
+        conns
+            .iter()
+            .filter(|c| c.close_reason().is_none())
+            .fold((0, 0), |(d, r), c| {
+                let relay = c
+                    .paths()
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .is_some_and(|p| p.is_relay());
+                if relay { (d, r + 1) } else { (d + 1, r) }
+            })
+    }
+
+    /// Our addresses as seen from the internet (not LAN / loopback ones).
+    pub fn public_addrs(&self) -> Vec<SocketAddr> {
+        self.ep
+            .addr()
+            .ip_addrs()
+            .filter(|a| is_public(a.ip()))
+            .copied()
+            .collect()
     }
 
     /// One request/response on `mycel/join/1`.
     pub async fn join(&self, to: EndpointAddr, req: &[u8]) -> Result<Vec<u8>> {
+        let res = self.join_once(to, req).await;
+        self.note(res)
+    }
+
+    async fn join_once(&self, to: EndpointAddr, req: &[u8]) -> Result<Vec<u8>> {
         let conn = self.ep.connect(self.reach(to), JOIN_ALPN).await?;
         let (mut s, mut r) = conn.open_bi().await?;
         s.write_all(req).await?;
@@ -295,7 +351,8 @@ impl Net {
 
     /// A fresh connection on `alpn` (blobs: iroh-blobs requests run over it; calls).
     pub async fn connect(&self, to: EndpointAddr, alpn: &[u8]) -> Result<Connection> {
-        Ok(self.ep.connect(self.reach(to), alpn).await?)
+        let res = self.ep.connect(self.reach(to), alpn).await;
+        self.note(res.map_err(Into::into))
     }
 
     pub async fn close(&self) {
@@ -339,10 +396,7 @@ impl Net {
                 let Ok(bytes) = rs.read_to_end(MAX_MSG).await else {
                     continue;
                 };
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
-                seen.lock().unwrap().insert(peer, now);
+                seen.lock().unwrap().insert(peer, now_ms());
                 if let Ok(msg) = postcard::from_bytes::<SyncMsg>(&bytes)
                     && tx.send((peer, msg)).await.is_err()
                 {
@@ -361,6 +415,33 @@ impl Net {
                 }
             }
         });
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Not loopback, LAN, link-local or carrier-grade NAT.
+fn is_public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64))
+        }
+        std::net::IpAddr::V6(v) => {
+            let s = v.segments()[0];
+            !(v.is_loopback()
+                || v.is_unspecified()
+                || (s & 0xfe00) == 0xfc00
+                || (s & 0xffc0) == 0xfe80)
+        }
     }
 }
 
@@ -398,4 +479,23 @@ async fn serve_join(
     s.finish()?;
     conn.closed().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn public_ips() {
+        for (ip, public) in [
+            ("8.8.8.8", true),
+            ("192.168.1.5", false),
+            ("10.0.0.1", false),
+            ("100.64.1.1", false),
+            ("100.128.0.1", true),
+            ("2a00:1450::1", true),
+            ("fd00::1", false),
+            ("fe80::1", false),
+        ] {
+            assert_eq!(super::is_public(ip.parse().unwrap()), public, "{ip}");
+        }
+    }
 }

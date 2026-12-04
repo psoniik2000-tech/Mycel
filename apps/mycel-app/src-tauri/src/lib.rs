@@ -1713,6 +1713,12 @@ async fn home_relay(st: State<'_, App>) -> R<Option<String>> {
     Ok(n.home_relay())
 }
 
+/// Settings → Связь: relay, direct / relayed links, external address, last error.
+#[tauri::command]
+fn net_info(st: State<App>) -> R<mycel_core::NetInfo> {
+    Ok(st.node()?.net_info())
+}
+
 /// Settings → «Проверить»: per server, the round trip in ms or why it did not answer.
 #[tauri::command]
 async fn check_servers(urls: Vec<String>, mailbox: bool) -> Vec<(String, Option<u64>, String)> {
@@ -3582,6 +3588,7 @@ pub fn run() {
             anchor_check,
             anchor_port_free,
             home_relay,
+            net_info,
             check_servers,
             sync_now,
             allow_preview,
