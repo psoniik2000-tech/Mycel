@@ -99,7 +99,7 @@ fn write_segment(out: &mut impl Write, ct: &[u8]) -> Result<()> {
 }
 
 /// Writes a backup of `spaces` — (name, data folder, store password) — to `out`.
-/// `media`: also the decrypted media files this device has.
+/// `media`: also the media files this device has (blob ciphertext; the keys are in the events).
 pub fn write(
     out: &Path,
     password: &str,
@@ -198,8 +198,8 @@ fn write_inner(
         };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            // A `.part` is a half-decrypted file (Node::media_path).
-            if !e.file_type()?.is_file() || name.ends_with(".part") {
+            // Encrypted `<hash>` files (Node::media_enc) and 0.3 plaintext ones; `.part`/`.new` are half-written.
+            if !e.file_type()?.is_file() || name.ends_with(".part") || name.ends_with(".new") {
                 continue;
             }
             let mut r = std::fs::File::open(e.path())?;

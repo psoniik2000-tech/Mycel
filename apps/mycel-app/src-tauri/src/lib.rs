@@ -1427,7 +1427,7 @@ async fn unlock(
     }
     // <img>/<video> load decrypted media through the asset protocol.
     let _ = app.asset_protocol_scope().allow_directory(
-        std::path::absolute(dir.join("media")).map_err(|e| e.to_string())?,
+        std::path::absolute(dir.join("view")).map_err(|e| e.to_string())?,
         true,
     );
     // The FCM token MainActivity/PushService wrote (Android): the mailbox wakes this phone.

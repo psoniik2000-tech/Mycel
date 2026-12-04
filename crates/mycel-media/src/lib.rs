@@ -24,7 +24,13 @@ fn read_chunk(r: &mut impl Read, n: usize) -> Result<Vec<u8>> {
 pub fn encrypt(src: &Path, dst: &Path) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
     getrandom::fill(&mut key).map_err(|e| anyhow!("rng: {e}"))?;
-    let mut enc = EncryptorBE32::from_aead(XChaCha20Poly1305::new(&key.into()), &NONCE.into());
+    encrypt_with(src, dst, &key)?;
+    Ok(key)
+}
+
+/// [`encrypt`] with a given key: the same file and key give the same ciphertext (blob hash).
+pub fn encrypt_with(src: &Path, dst: &Path, key: &[u8; 32]) -> Result<()> {
+    let mut enc = EncryptorBE32::from_aead(XChaCha20Poly1305::new(key.into()), &NONCE.into());
     let mut r = BufReader::new(File::open(src)?);
     let mut w = BufWriter::new(File::create(dst)?);
     let mut cur = read_chunk(&mut r, CHUNK)?;
@@ -44,7 +50,7 @@ pub fn encrypt(src: &Path, dst: &Path) -> Result<[u8; 32]> {
         cur = next;
     }
     w.flush()?;
-    Ok(key)
+    Ok(())
 }
 
 /// Decrypts a blob made by [`encrypt`]; fails on any tampered, reordered or missing chunk.
@@ -160,6 +166,8 @@ mod tests {
             assert_eq!(ct.len(), len + 16 * len.div_ceil(CHUNK).max(1));
             decrypt(&p("b"), &p("c"), &key).unwrap();
             assert_eq!(std::fs::read(p("c")).unwrap(), data);
+            encrypt_with(&p("c"), &p("d"), &key).unwrap();
+            assert_eq!(std::fs::read(p("d")).unwrap(), ct);
             if len > CHUNK {
                 // Truncated to whole chunks: the last-chunk flag catches it.
                 std::fs::write(p("t"), &ct[..CHUNK + 16]).unwrap();

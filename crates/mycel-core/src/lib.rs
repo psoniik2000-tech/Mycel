@@ -700,6 +700,7 @@ impl Node {
             }
             st.store.set_meta("receipts-compact", &[1])?;
         }
+        secure_media(dir, &st.store);
         let mut relays = st.relays()?;
         relays.extend(opts.own_relay.clone());
         relays.extend(opts.extra_relays.iter().cloned());
@@ -1973,6 +1974,7 @@ impl Node {
                 && !kept.contains(&b.hash)
             {
                 let _ = std::fs::remove_file(self.media_file(b));
+                let _ = std::fs::remove_file(self.media_enc(b));
                 let (blobs, tag) = (self.blobs.clone(), hex(&b.hash));
                 tokio::spawn(async move { blobs.tags().delete(tag).await });
             }
@@ -2175,6 +2177,9 @@ impl Node {
             let added = self.blobs.add_path(&tmp).temp_tag().await?;
             let hash = added.hash();
             self.blobs.tags().set(hex(hash.as_bytes()), hash).await?;
+            let media = self.dir.join("media");
+            std::fs::create_dir_all(&media)?;
+            std::fs::rename(&tmp, media.join(hex(hash.as_bytes())))?;
             Ok::<_, anyhow::Error>((key, hash, bytes))
         }
         .await;
@@ -2223,6 +2228,10 @@ impl Node {
             "blob is over {} bytes",
             self.max_blob
         );
+        // Restored from a backup: the ciphertext is here, outside the blob store.
+        if self.media_enc(blob).exists() {
+            return Ok(0);
+        }
         let hash = Hash::from_bytes(blob.hash);
         // The tag also keeps a partial download from GC, so it resumes later.
         self.blobs.tags().set(hex(&blob.hash), hash).await?;
@@ -2370,27 +2379,36 @@ impl Node {
         bail!("download stopped")
     }
 
-    /// The decrypted media file, decrypting the blob on first use (the blob must be here).
-    // shortcut: plaintext cache in `dir/media` for <img>/<video> and "open with"; decrypt on the fly via a custom protocol if at-rest secrecy of media matters.
+    /// The decrypted media file, decrypting on first use (the blob or `media_enc` must be here).
+    /// The ciphertext stays in `dir/media`; the plaintext only in `dir/view`, wiped each start.
+    // shortcut: plaintext in `dir/view` while the app runs (<img>/<video>, "open with"); decrypt on the fly via a custom protocol if that matters.
     pub async fn media_path(&self, blob: &BlobRef) -> Result<PathBuf> {
         let out = self.media_file(blob);
         if out.exists() {
             return Ok(out);
         }
-        std::fs::create_dir_all(out.parent().context("media dir")?)?;
-        let tmp = self.temp()?;
-        let hash = Hash::from_bytes(blob.hash);
-        self.blobs.export(hash, &tmp).finish().await?;
+        std::fs::create_dir_all(out.parent().context("view dir")?)?;
+        let enc = self.media_enc(blob);
+        if !enc.exists() {
+            std::fs::create_dir_all(enc.parent().context("media dir")?)?;
+            let tmp = self.temp()?;
+            let hash = Hash::from_bytes(blob.hash);
+            self.blobs.export(hash, &tmp).finish().await?;
+            std::fs::rename(&tmp, &enc)?;
+        }
         let part = out.with_extension("part");
-        let (t, p, key) = (tmp.clone(), part.clone(), blob.key);
-        let res = tokio::task::spawn_blocking(move || mycel_media::decrypt(&t, &p, &key)).await?;
-        let _ = std::fs::remove_file(&tmp);
-        res?;
+        let (e, p, key) = (enc, part.clone(), blob.key);
+        tokio::task::spawn_blocking(move || mycel_media::decrypt(&e, &p, &key)).await??;
         std::fs::rename(&part, &out)?;
         Ok(out)
     }
 
-    /// `dir/media/<hash>.<ext>`, the extension from the name or the mime subtype; exists once decrypted.
+    /// `dir/media/<hash>`: the blob's ciphertext kept for the backup (the key is in the store).
+    fn media_enc(&self, b: &BlobRef) -> PathBuf {
+        self.dir.join("media").join(hex(&b.hash))
+    }
+
+    /// `dir/view/<hash>.<ext>`, the extension from the name or the mime subtype; exists once decrypted.
     pub fn media_file(&self, b: &BlobRef) -> PathBuf {
         let ext = b
             .name
@@ -2404,7 +2422,7 @@ impl Node {
             .take(8)
             .collect();
         self.dir
-            .join("media")
+            .join("view")
             .join(format!("{}.{ext}", hex(&b.hash)))
     }
 
@@ -2472,6 +2490,7 @@ impl Node {
     }
 
     pub async fn close(&self) {
+        let _ = std::fs::remove_dir_all(self.dir.join("view"));
         self.net.close().await;
         // Releases the blob database lock, so the same folder can be opened again.
         let _ = self.blobs.shutdown().await;
@@ -3573,6 +3592,50 @@ fn now_ms() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64)
 }
 
+/// Wipes the decrypted media of the last run (`dir/view`) and encrypts plaintext media left in
+/// `dir/media` by 0.3 or an old backup with its blob key (same bytes as the blob).
+fn secure_media(dir: &Path, store: &mycel_store::Store) {
+    let _ = std::fs::remove_dir_all(dir.join("view"));
+    let mdir = dir.join("media");
+    let Ok(rd) = std::fs::read_dir(&mdir) else {
+        return;
+    };
+    let old: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some())
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    let keys: HashMap<String, [u8; 32]> = store
+        .all_events()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(_, b)| postcard::from_bytes::<Event>(b).ok())
+        .filter_map(|e| media(&e).map(|(_, b)| (hex(&b.hash), b.key)))
+        .collect();
+    for p in old {
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let enc = mdir.join(stem);
+        // `.part`/`.new`: half-written by an interrupted run.
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        if !matches!(ext, "part" | "new")
+            && !enc.exists()
+            && let Some(key) = keys.get(stem)
+        {
+            let new = enc.with_extension("new");
+            if let Err(e) = mycel_media::encrypt_with(&p, &new, key)
+                .and_then(|()| Ok(std::fs::rename(&new, &enc)?))
+            {
+                eprintln!("mycel: media encrypt failed: {e}");
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -3910,6 +3973,57 @@ mod tests {
         b.mark_read(&Some([7; 32])).unwrap();
         assert_eq!(b.history(&Some([7; 32])).unwrap(), vec![dm]);
         b.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn media_rests_encrypted() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("in.bin");
+        let data = vec![42u8; 300_000];
+        std::fs::write(&src, &data).unwrap();
+        let dir = d.path().join("n");
+        let (a, _rx) = Node::open(&dir, "pa", &Opts::default()).await.unwrap();
+        a.create_space().unwrap();
+        let meta = BlobRef {
+            hash: [0; 32],
+            size: 0,
+            key: [0; 32],
+            mime: "application/octet-stream".into(),
+            name: Some("in.bin".into()),
+            preview: None,
+            duration_ms: None,
+            dims: None,
+        };
+        let ev = a
+            .send_media(&None, MediaKind::File, &src, meta, None)
+            .await
+            .unwrap();
+        let b = media(&ev).unwrap().1.clone();
+        let enc = dir.join("media").join(hex(&b.hash));
+        let ct = std::fs::read(&enc).unwrap();
+        assert_ne!(ct[..16], data[..16]);
+        assert_eq!(
+            std::fs::read(a.media_path(&b).await.unwrap()).unwrap(),
+            data
+        );
+        a.close().await;
+        drop(a);
+        assert!(!dir.join("view").exists(), "close wipes the plaintext");
+        // A 0.3 folder: plaintext in media, no ciphertext; the next start encrypts it.
+        std::fs::remove_file(&enc).unwrap();
+        std::fs::write(
+            dir.join("media").join(format!("{}.bin", hex(&b.hash))),
+            &data,
+        )
+        .unwrap();
+        let (a, _rx) = Node::open(&dir, "pa", &Opts::default()).await.unwrap();
+        assert_eq!(std::fs::read(&enc).unwrap(), ct);
+        assert_eq!(std::fs::read_dir(dir.join("media")).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(a.media_path(&b).await.unwrap()).unwrap(),
+            data
+        );
+        a.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
