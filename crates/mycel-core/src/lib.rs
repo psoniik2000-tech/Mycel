@@ -462,32 +462,6 @@ impl State {
         Ok(new)
     }
 
-    /// Decrypts and stores envelopes (commits and 1:1 Welcomes, epoch 0, first); bad ones are skipped.
-    fn take(&mut self, mut envs: Vec<Envelope>, me: [u8; 32]) -> Vec<(Chat, Event)> {
-        envs.sort_by_key(|e| e.epoch);
-        let mut out = vec![];
-        for env in envs {
-            match self.receive(&env, me) {
-                Ok(evs) => out.extend(evs),
-                Err(e) => eprintln!("mycel: bad envelope: {e}"),
-            }
-        }
-        // An Account event later in this batch can move earlier messages to its root chat.
-        if out
-            .iter()
-            .any(|(_, ev)| matches!(ev.body, EventBody::Account { .. }))
-        {
-            for (chat, _) in &mut out {
-                if let Some(peer) = chat
-                    && let Ok(account) = self.account_of(peer)
-                {
-                    *peer = account;
-                }
-            }
-        }
-        out
-    }
-
     /// Decrypts and stores one envelope; returns the new events (several when it is the
     /// Welcome of a 1:1 chat whose messages came first).
     fn receive(&mut self, env: &Envelope, me: [u8; 32]) -> Result<Vec<(Chat, Event)>> {
@@ -2893,10 +2867,39 @@ impl Node {
         Ok(())
     }
 
+    /// Decrypts and stores envelopes (commits and 1:1 Welcomes, epoch 0, first); bad ones are skipped.
+    /// The lock is taken per envelope: a long catch-up must not block opening a chat.
+    fn take(&self, mut envs: Vec<Envelope>, me: [u8; 32]) -> Vec<(Chat, Event)> {
+        envs.sort_by_key(|e| e.epoch);
+        let mut out = vec![];
+        for env in envs {
+            let got = self.st.lock().unwrap().receive(&env, me);
+            match got {
+                Ok(evs) => out.extend(evs),
+                Err(e) => eprintln!("mycel: bad envelope: {e}"),
+            }
+        }
+        // An Account event later in this batch can move earlier messages to its root chat.
+        if out
+            .iter()
+            .any(|(_, ev)| matches!(ev.body, EventBody::Account { .. }))
+        {
+            let st = self.st.lock().unwrap();
+            for (chat, _) in &mut out {
+                if let Some(peer) = chat
+                    && let Ok(account) = st.account_of(peer)
+                {
+                    *peer = account;
+                }
+            }
+        }
+        out
+    }
+
     /// Envelopes pulled from the mailbox (MLS authenticates them; no peer to check).
     fn take_envs(&self, envs: Vec<Envelope>) -> Result<Vec<(Chat, Event)>> {
         let me = self.device_id();
-        Ok(self.st.lock().unwrap().take(envs, me))
+        Ok(self.take(envs, me))
     }
 
     /// Sets this phone's FCM token; it is registered with the mailbox on the next pull.
@@ -3333,7 +3336,10 @@ impl Node {
         }
         let mut out = vec![];
         match msg {
-            SyncMsg::Envs(envs) => out = st.take(envs, me),
+            SyncMsg::Envs(envs) => {
+                drop(st);
+                out = self.take(envs, me);
+            }
             SyncMsg::Have { ids, reply } => {
                 let theirs: HashSet<_> = ids.into_iter().collect();
                 let sees = st.audience()?;
