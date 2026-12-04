@@ -790,3 +790,12 @@ details.muted summary { cursor: pointer; margin: 8px 0; }
 .linkcard img { width: 56px; height: 56px; object-fit: cover; border-radius: 6px; flex: none; }
 .linkcard div { display: flex; flex-direction: column; min-width: 0; }
 .linkcard b, .linkcard span { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+
+/* Chat folders */
+.folders { display: flex; gap: 6px; padding: 6px 10px; overflow-x: auto; flex: none; scrollbar-width: none; border-bottom: 1px solid var(--line); }
+.folders::-webkit-scrollbar { display: none; }
+.folders button { flex: none; display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 16px; border: 0; background: none; color: var(--muted); font-size: 14px; white-space: nowrap; user-select: none; -webkit-touch-callout: none; }
+.folders button.active { background: var(--hover); color: var(--text); font-weight: 500; }
+.folders .badge { position: static; }
+.folder-pick { max-height: 240px; overflow-y: auto; margin: 8px 0; }
+.folder-pick .row { gap: 10px; padding: 6px 2px; }

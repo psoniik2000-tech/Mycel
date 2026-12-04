@@ -10,6 +10,7 @@ import {
   Settings, ShieldAlert, Smile, ShieldCheck, Trash2, UserMinus, UserPlus, ScreenShare, ScreenShareOff, Users, Video, VideoOff, X, ChevronRight, Database, Layers, Monitor, Palette, Wifi, Archive, ArchiveRestore, Smartphone, Timer, SwitchCamera,
   EyeOff,
 } from "lucide-solid";
+import { useFolders } from "./folders";
 import logo from "../app-icon.svg";
 import { label, Media, MediaView, setSttMode, setSttView, sttMode, sttView } from "./media";
 import { Album, albums } from "./album";
@@ -1899,10 +1900,11 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     const t = setTimeout(() => invoke<ReturnType<typeof hits>>("search_all", { q }).then((h) => find()?.trim() === q && setHits(h), () => {}), 300);
     onCleanup(() => clearTimeout(t));
   });
+  const folders = useFolders(() => p.space.id, rows, (id) => chatName(id));
   const sortedRows = () => {
     const q = find()?.trim().toLowerCase();
     // A search looks everywhere, the archive included.
-    return rows().filter((r) => (q ? `${chatName(r.id)} ${preview(r)}`.toLowerCase().includes(q) : r.archived === arch()))
+    return rows().filter((r) => (q ? `${chatName(r.id)} ${preview(r)}`.toLowerCase().includes(q) : r.archived === arch() && (arch() || folders.match(r))))
       .sort((a, b) => (a.pin ?? Infinity) - (b.pin ?? Infinity) || (b.last?.ts ?? 0) - (a.last?.ts ?? 0));
   };
   const chatName = (id: string) => {
@@ -1967,6 +1969,8 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
         </header>
         <Switch>
           <Match when={tab() === "chats"}>
+            <Show when={!arch() && find() === undefined && !archiveOnly()}><folders.Bar /></Show>
+            <folders.Dialogs />
             <div class="scroll">
               <Show when={archiveOnly() && !arch() && find() === undefined}>
                 <p class="muted small pad">Переписка из резервной копии</p>
