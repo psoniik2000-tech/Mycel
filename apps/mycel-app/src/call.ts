@@ -146,6 +146,12 @@ export class CallMedia {
   private aenc?: AudioEncoder;
   private kbps = this.v.kbps; // current Opus bitrate: the setting, lowered on loss
   private red = false; // heavy loss: each packet also carries the previous frame
+  private weakSig = createSignal(false);
+  /** Bad link: our video is paused, voice only (`poll` turns it back on). */
+  weak = this.weakSig[0];
+  private bad = 0; // polls in a row with a bad / good link
+  private good = 0;
+  private calm = 5; // good polls needed to resume video; doubles each time it had to stop again
   private ptt = false;
   private unlistenPtt?: UnlistenFn;
   private openUntil = 0;
@@ -387,7 +393,7 @@ export class CallMedia {
       if (!enc || enc.state === "closed" || this.vcfg?.width !== f.displayWidth || this.vcfg?.height !== f.displayHeight || (soft && this.vcfg.hardwareAcceleration !== "prefer-software"))
         open(f.displayWidth, f.displayHeight);
       // Busy encoder (slow PC): skip a frame rather than build up delay.
-      if ((this.cam || this.screen) && enc!.state === "configured" && enc!.encodeQueueSize < 2) {
+      if ((this.cam || this.screen) && !this.weak() && enc!.state === "configured" && enc!.encodeQueueSize < 2) {
         enc!.encode(f, { keyFrame: this.forceKey || n++ % KEY_EVERY === 0 });
         this.forceKey = false;
       }
@@ -400,7 +406,7 @@ export class CallMedia {
   private async poll() {
     const links = await invoke<{ id: string; account: string; rtt: number; loss: number; relay: boolean }[]>("call_stats").catch(() => undefined);
     if (this.stopped || !links) return;
-    let loss = 0;
+    let loss = 0, rtt = 0;
     // A connection gone (someone from outside the call's chat leaves without a signal we see): drop the tile.
     for (const id of [...this.rx.keys()]) if (!links.some((l) => l.id === id)) this.drop(id);
     for (const l of links) {
@@ -409,6 +415,16 @@ export class CallMedia {
       p.setNet({ rtt: l.rtt, loss: l.loss, relay: l.relay, kbps: Math.round((p.rxBytes * 8) / 2000) });
       p.rxBytes = 0;
       loss = Math.max(loss, l.loss);
+      rtt = Math.max(rtt, l.rtt);
+    }
+    // Voice only on a bad link (~4 s of it); video back once it stays clean, waiting longer each time.
+    this.bad = loss > 0.15 || rtt > 1000 ? this.bad + 1 : 0;
+    this.good = loss < 0.03 && rtt < 500 ? this.good + 1 : 0;
+    if (!this.weak() && this.bad >= 2) this.weakSig[1](true);
+    else if (this.weak() && this.good >= this.calm) {
+      this.weakSig[1](false);
+      this.calm = Math.min(this.calm * 2, 30);
+      this.forceKey = true;
     }
     // Audio: redundancy on heavy loss; bitrate down on loss, back up to the setting when clean.
     this.red = loss > 0.03 || (this.red && loss > 0.005);

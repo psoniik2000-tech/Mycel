@@ -667,6 +667,7 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 /* Floats over the picture, so showing it moves nothing. */
 .call-screen .call-err { position: absolute; left: 16px; right: 16px; top: calc(max(24px, env(safe-area-inset-top)) + 52px); z-index: 2; margin: 0 auto; width: fit-content;
   max-width: calc(100% - 32px); padding: 6px 12px; border-radius: 10px; background: #000c; color: #ff8a78; text-align: center; overflow-wrap: anywhere; }
+.call-screen .call-err.weak { color: #fff; }
 button.round { width: 60px; height: 60px; border-radius: 50%; display: grid; place-items: center; padding: 0; border: 0; background: #2c3039; color: #fff; }
 button.round.off { background: #eee; color: #222; }
 button.round.hang { background: #d6453a; }

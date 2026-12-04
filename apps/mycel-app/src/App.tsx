@@ -3418,7 +3418,9 @@ function CallScreen(p: { a: Active; space: string; waitingMs?: number; tiles: Pe
       <Show when={cam() || screen()}>
         <video class="self" classList={{ back: !front() }} autoplay muted playsinline ref={(v) => (v.srcObject = p.media.local)} />
       </Show>
-      <Show when={camErr()}><p class="error call-err">{camErr()}</p></Show>
+      <Show when={camErr()} fallback={
+        <Show when={p.media.weak() && (cam() || screen())}><p class="call-err weak">Слабая сеть: ваше видео на паузе, идёт только звук</p></Show>
+      }><p class="error call-err">{camErr()}</p></Show>
       <div class="call-buttons">
         <button class="round" classList={{ off: !mic() }} onClick={toggleMic}
           title={mic() ? "Выключить микрофон" : "Включить микрофон"}>{mic() ? <Mic size={24} /> : <MicOff size={24} />}</button>
