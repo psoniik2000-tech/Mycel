@@ -2842,6 +2842,20 @@ function Chat(p: {
       () => invoke<string>("send", { chat: p.chat, text: emoji, replyTo: r?.id ?? null, sticker }),
       () => reply() || setReply(r));
   };
+  // The message being replied to is part of the draft: it survives closing the chat and a restart.
+  const replyKey = `${key}:reply`;
+  let replyWanted: string | null = null;
+  try { replyWanted = localStorage.getItem(replyKey); } catch { /* not kept */ }
+  createEffect(() => {
+    if (!replyWanted) return;
+    const m = p.msgs.find((x) => x.id === replyWanted);
+    if (m) (replyWanted = null), !editing() && setReply(m);
+  });
+  createEffect(() => {
+    const r = reply();
+    if (!r && replyWanted) return; // not restored yet
+    try { r ? localStorage.setItem(replyKey, r.id) : localStorage.removeItem(replyKey); } catch { /* not kept */ }
+  });
   // While editing, the field holds the old message, not the draft.
   createEffect(() => {
     const t = text();
