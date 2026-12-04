@@ -79,7 +79,7 @@ export function VoiceSettings() {
       <input type="range" min="0" max="200" value={v()[key]} onInput={(e) => set({ [key]: +e.currentTarget.value })} />
     </label>
   );
-  const check = (label: string, key: "ns" | "aec" | "agc") => (
+  const check = (label: string, key: "aec" | "agc") => (
     <label class="check">
       <input type="checkbox" checked={v()[key]} onChange={(e) => set({ [key]: e.currentTarget.checked })} /> {label}
     </label>
@@ -126,7 +126,15 @@ export function VoiceSettings() {
       </Show>
       <button onClick={test} classList={{ active: testing() }}>{testing() ? "Остановить проверку" : "Проверить микрофон"}</button>
       <p class="muted small">Во время проверки вы слышите себя. Лучше в наушниках.</p>
-      {check("Шумоподавление", "ns")}
+      <div class="field">
+        <span>Шумоподавление</span>
+        <div class="segmented">
+          <button classList={{ active: v().ns === "off" }} onClick={() => set({ ns: "off" })}>Выкл</button>
+          <button classList={{ active: v().ns === "normal" }} onClick={() => set({ ns: "normal" })}>Обычное</button>
+          <button classList={{ active: v().ns === "strong" }} onClick={() => set({ ns: "strong" })}>Сильное</button>
+        </div>
+      </div>
+      <p class="muted small">Нейросеть убирает клавиатуру, вентилятор, улицу. «Сильное» чище, но чуть больше нагружает телефон.</p>
       {check("Эхоподавление", "aec")}
       {check("Автоматическая регулировка громкости", "agc")}
       <label class="field">

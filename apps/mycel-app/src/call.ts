@@ -1,6 +1,13 @@
 // Call media in the WebView (§9): getUserMedia (echo/noise suppression) → WebCodecs Opus/VP8 → Rust
 // (encrypts, sends over `mycel/call/1`); incoming frames → decoders → speakers / a canvas per peer.
-// Chromium already ships AEC, noise suppression and both codecs, so Rust needs no audio/video stack.
+// Chromium already ships AEC, AGC and both codecs, so Rust needs no audio/video stack; noise is removed by
+// a neural net (RNNoise, or the stronger GTCRN) in an AudioWorklet, like Discord's Krisp.
+import { GtcrnWorkletNode, loadGtcrn, loadRnnoise, RnnoiseWorkletNode } from "@sapphi-red/web-noise-suppressor";
+import gtcrnWasm from "@sapphi-red/web-noise-suppressor/gtcrn.wasm?url";
+import gtcrnWorklet from "@sapphi-red/web-noise-suppressor/gtcrnWorklet.js?url";
+import rnnoiseWasm from "@sapphi-red/web-noise-suppressor/rnnoise.wasm?url";
+import rnnoiseSimd from "@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url";
+import rnnoiseWorklet from "@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?url";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { Accessor, createSignal, Setter } from "solid-js";
@@ -34,13 +41,16 @@ export type Voice = {
   mode: "vad" | "ptt";
   threshold: number; // dB, -100..0: voice activation opens above it
   pttKey: string; // KeyboardEvent.code
-  ns: boolean; aec: boolean; agc: boolean;
+  ns: "off" | "normal" | "strong"; // noise suppression: none / RNNoise / GTCRN
+  aec: boolean; agc: boolean;
   kbps: number; // Opus bitrate, 16..128
 };
-const DEFAULT: Voice = { mic: "", out: "", cam: "", inVol: 100, outVol: 100, mode: "vad", threshold: -55, pttKey: "KeyV", ns: true, aec: true, agc: true, kbps: 64 };
+const DEFAULT: Voice = { mic: "", out: "", cam: "", inVol: 100, outVol: 100, mode: "vad", threshold: -55, pttKey: "KeyV", ns: "normal", aec: true, agc: true, kbps: 64 };
 export function loadVoice(): Voice {
   try {
-    return { ...DEFAULT, ...JSON.parse(localStorage.getItem("voice") ?? "{}") };
+    const v = { ...DEFAULT, ...JSON.parse(localStorage.getItem("voice") ?? "{}") };
+    if (typeof v.ns === "boolean") v.ns = v.ns ? "normal" : "off"; // saved by older versions
+    return v;
   } catch {
     return { ...DEFAULT };
   }
@@ -60,13 +70,30 @@ export function speakers(ctx: AudioContext, v: Voice): GainNode {
   return g;
 }
 
-/** Microphone → input gain → level meter. Reopened on device / processing changes. */
+// Opus tuned for speech; phones get a lighter encoder.
+const opus = (kbps: number): AudioEncoderConfig => ({
+  codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: kbps * 1000,
+  opus: { complexity: /Android/i.test(navigator.userAgent) ? 7 : 10, frameDuration: FRAME_US, application: "voip", signal: "voice" } as OpusEncoderConfig,
+});
+
+type Denoiser = AudioWorkletNode & { destroy(): void };
+const wasm: Partial<Record<Voice["ns"], Promise<ArrayBuffer>>> = {};
+async function denoiser(ctx: AudioContext, level: "normal" | "strong"): Promise<Denoiser> {
+  const strong = level === "strong";
+  const bin = (wasm[level] ??= strong ? loadGtcrn({ url: gtcrnWasm }) : loadRnnoise({ url: rnnoiseWasm, simdUrl: rnnoiseSimd }));
+  await ctx.audioWorklet.addModule(strong ? gtcrnWorklet : rnnoiseWorklet);
+  const opts = { maxChannels: 1, wasmBinary: await bin };
+  return strong ? new GtcrnWorkletNode(ctx, opts) : new RnnoiseWorkletNode(ctx, opts);
+}
+
+/** Microphone → noise suppression → input gain → level meter. Reopened on device / processing changes. */
 export class Mic {
   gain: GainNode;
   private an: AnalyserNode;
   private buf = new Float32Array(1024);
   private raw?: MediaStream;
   private src?: MediaStreamAudioSourceNode;
+  private ns?: Denoiser;
   constructor(private ctx: AudioContext) {
     this.gain = ctx.createGain();
     this.an = ctx.createAnalyser();
@@ -74,13 +101,17 @@ export class Mic {
     this.gain.connect(this.an);
   }
   async open(v: Voice) {
+    // The net gets the raw signal; Chromium's own suppressor only if it failed to load.
+    const ns = v.ns === "off" ? undefined : await denoiser(this.ctx, v.ns).catch((e) => void console.warn("denoiser", e));
     const s = await navigator.mediaDevices.getUserMedia({
-      audio: { deviceId: v.mic || undefined, channelCount: 1, sampleRate: 48000, echoCancellation: v.aec, noiseSuppression: v.ns, autoGainControl: v.agc },
-    });
+      audio: { deviceId: v.mic || undefined, channelCount: 1, sampleRate: 48000, echoCancellation: v.aec, noiseSuppression: v.ns !== "off" && !ns, autoGainControl: v.agc },
+    }).catch((e) => (ns?.destroy(), Promise.reject(e)));
     this.close();
     this.raw = s;
+    this.ns = ns;
     this.src = this.ctx.createMediaStreamSource(s);
-    this.src.connect(this.gain);
+    if (ns) this.src.connect(ns).connect(this.gain);
+    else this.src.connect(this.gain);
     this.gain.gain.value = v.inVol / 100;
   }
   /** Current level, dB (-100..0). */
@@ -92,6 +123,8 @@ export class Mic {
   }
   close() {
     this.src?.disconnect();
+    this.ns?.disconnect();
+    this.ns?.destroy();
     this.raw?.getTracks().forEach((t) => t.stop());
   }
 }
@@ -305,7 +338,7 @@ export class CallMedia {
 
   private setKbps(k: number) {
     this.kbps = k;
-    if (this.aenc?.state === "configured") this.aenc.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: k * 1000 });
+    if (this.aenc?.state === "configured") this.aenc.configure(opus(k));
   }
 
   // Audio payload: frame number u32 | length u16 | frame [| previous frame, while `red`].
@@ -340,7 +373,7 @@ export class CallMedia {
       },
       error: () => {},
     }));
-    enc.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: this.kbps * 1000 });
+    enc.configure(opus(this.kbps));
     const r = frames<AudioData>(track, MAX_AUDIO_QUEUE);
     while (!this.stopped) {
       const { value, done } = await r.read();
