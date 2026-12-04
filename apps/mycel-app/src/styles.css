@@ -948,3 +948,12 @@ input:not([type="checkbox"], [type="radio"], [type="range"]):focus-visible, text
 .folders button { font-weight: 500; transition: background .15s, color .15s; }
 .folders button.active { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); font-weight: 600; }
 .bar:has(+ .folders) { box-shadow: none; }
+
+/* Android notification setup wizard */
+.dialog.setup { max-height: 90vh; overflow-y: auto; gap: 10px; }
+.setup-step { display: flex; gap: 12px; padding: 12px; border-radius: 16px; background: var(--hover); }
+.setup-step .grow { flex: 1; min-width: 0; }
+.setup-step p { margin: 2px 0 8px; }
+.setup-step button { padding: 6px 14px; border-radius: 10px; }
+.setup-ic { flex: none; width: 36px; height: 36px; border-radius: 12px; display: grid; place-items: center; background: var(--accent); color: var(--accent-ink); }
+.setup-step.done .setup-ic { background: #3ccf6e; color: #fff; }

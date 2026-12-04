@@ -2698,7 +2698,7 @@ fn android_notification_settings(action: String) -> R<String> {
         let args = [JValue::Object(ctx)];
         if !matches!(
             action.as_str(),
-            "test" | "backgroundStatus" | "vendorStatus" | "autostart" | "battery"
+            "test" | "backgroundStatus" | "vendorStatus" | "autostart" | "battery" | "status"
         ) {
             let method = if action == "floating" {
                 "openFloating"

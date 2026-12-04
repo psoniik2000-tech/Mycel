@@ -1023,6 +1023,61 @@ const installUpdate = async (r: Release) => {
   }
 };
 
+const [notifySetup, setNotifySetup] = createSignal(false);
+const closeNotifySetup = () => { localStorage.setItem("notify_setup", "1"); setNotifySetup(false); };
+
+// Android first-run wizard: pushes need notifications, «Автозапуск» (vendor shells), battery «Без ограничений».
+function NotifySetup() {
+  const call = (action: string) => invoke<string>("android_notification_settings", { action });
+  const [st, setSt] = createSignal<[boolean, boolean, boolean]>([false, false, false]); // notifications, battery, vendor shell
+  const [auto, setAuto] = createSignal(localStorage.getItem("autostart_done") === "1");
+  const [hint, setHint] = createSignal("");
+  const refresh = () => call("status").then((s) => { const [n, b, v] = s.split(",").map((x) => x === "1"); setSt([n, b, v]); }, () => {});
+  refresh();
+  onMount(() => {
+    const on = () => document.visibilityState === "visible" && refresh();
+    document.addEventListener("visibilitychange", on);
+    addEventListener("focus", on);
+    onCleanup(() => { document.removeEventListener("visibilitychange", on); removeEventListener("focus", on); });
+  });
+  const run = (action: string) => call(action).then((t) => t && setHint(t), (e) => setHint(errText(e)));
+  const step = (Icon: typeof Bell, title: string, text: string, done: boolean, button: string, action: () => void) => (
+    <div class="setup-step" classList={{ done }}>
+      <span class="setup-ic">{done ? <Check size={20} /> : <Icon size={20} />}</span>
+      <div class="grow">
+        <b>{title}</b>
+        <p class="muted small">{text}</p>
+        <button onClick={action}>{done ? "Открыть снова" : button}</button>
+      </div>
+    </div>
+  );
+  return (
+    <div class="modal">
+      <div class="card dialog setup">
+        <h3>Чтобы уведомления приходили</h3>
+        {step(Bell, "Уведомления", "Разрешите Mycel показывать уведомления.", st()[0], "Разрешить", () => run("system"))}
+        <Show when={st()[2]}>
+          {step(Smartphone, "Автозапуск", "Телефон не будит закрытый Mycel, пока автозапуск выключен. Включите его и нажмите «Готово».", auto(), "Открыть автозапуск", () => {
+            run("autostart"); localStorage.setItem("autostart_done", "1"); setAuto(true);
+          })}
+        </Show>
+        {step(Timer, "Батарея", "Выберите «Без ограничений» (на Xiaomi — «Контроль активности» → «Нет ограничений»).", st()[1], "Снять ограничения", () => run("battery"))}
+        <div class="setup-step">
+          <span class="setup-ic"><ShieldCheck size={20} /></span>
+          <div class="grow">
+            <b>Не смахивайте Mycel</b>
+            <p class="muted small">Смахивание из недавних — это принудительная остановка: уведомления перестанут приходить. Просто сверните приложение.</p>
+            <button onClick={() => run("test")}>Отправить тестовое уведомление</button>
+          </div>
+        </div>
+        <Show when={hint()}><p class="muted small" role="status">{hint()}</p></Show>
+        <button class="primary" onClick={closeNotifySetup}>Готово</button>
+        <p class="muted small">Позже: Настройки → Приложение → «Настроить уведомления».</p>
+      </div>
+    </div>
+  );
+}
+
 function AppSettings() {
   const [on, setOn] = createSignal(false);
   const [msg, setMsg] = createSignal("");
@@ -1091,6 +1146,7 @@ function AppSettings() {
       </Show>
       <Show when={android}>
         <h3>Уведомления Android</h3>
+        <button onClick={() => setNotifySetup(true)}>Настроить уведомления</button>
         <button onClick={() => notificationSettings("system")}>Настройки уведомлений и баннеров</button>
         <p class="muted">На Xiaomi: Настройки → Уведомления и строка состояния (или Центр управления) → Всплывающие уведомления → Mycel.</p>
         <Show when={backgroundStatus()}><p class="muted">{backgroundStatus()}</p></Show>
@@ -1568,12 +1624,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   const [arch, setArch] = createSignal(false); // the chats tab shows the archive
   const openArch = () => (history.pushState(null, ""), setArch(true));
   const [sub, setSub] = createSignal(""); // open settings page, "" = the list
-  // Xiaomi-like shells: one hint toward «Автозапуск» (Settings → Приложение has the buttons).
-  const [vendorHint, setVendorHint] = createSignal(false);
-  if (android && localStorage.getItem("vendor_hint") !== "1") {
-    invoke<string>("android_notification_settings", { action: "vendorStatus" }).then((t) => setVendorHint(!!t), () => {});
-  }
-  const hideVendorHint = () => { localStorage.setItem("vendor_hint", "1"); setVendorHint(false); };
+  if (android && localStorage.getItem("notify_setup") !== "1") setNotifySetup(true);
   const openSub = (s: string) => (history.pushState(null, ""), setSub(s));
   // The open chat: "" = the space chat, else the 1:1 partner's id.
   const [chat, setChat] = createSignal("");
@@ -1947,13 +1998,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
       </nav>
 
       <section class="panel">
-        <Show when={vendorHint()}>
-          <div class="update-banner">
-            <span class="grow">Чтобы уведомления приходили при закрытом Mycel, разрешите автозапуск</span>
-            <button onClick={() => { hideVendorHint(); setTab("settings"); openSub("Приложение"); }}>Настроить</button>
-            <button class="icon" onClick={hideVendorHint} title="Позже"><X size={18} /></button>
-          </div>
-        </Show>
+        <Show when={android && notifySetup()}><NotifySetup /></Show>
         <Show when={release()}>
           {(r) => (
             <div class="update-banner">

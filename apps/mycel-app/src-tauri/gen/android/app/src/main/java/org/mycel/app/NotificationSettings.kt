@@ -62,6 +62,13 @@ object NotificationSettings {
     return "Разрешите работу в фоне. На Xiaomi: О приложении → Контроль активности (Батарея) → Нет ограничений."
   }
 
+  /** «notif,battery,vendor» as 0/1 flags for the setup wizard. */
+  @JvmStatic fun status(context: Context): String {
+    val notif = context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+    val battery = context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
+    return "${if (notif) 1 else 0},${if (battery) 1 else 0},${if (vendorShell()) 1 else 0}"
+  }
+
   @JvmStatic fun backgroundStatus(context: Context): String =
     if (!Push.needsBackgroundPull(context)) ""
     else "Пока push через Google Play недоступен, Android проверяет сообщения в фоне примерно каждые 15 минут или реже. Если Mycel выгружен, проверке нужен пароль, запомненный на устройстве."
