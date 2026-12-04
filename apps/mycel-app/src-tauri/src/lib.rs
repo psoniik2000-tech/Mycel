@@ -25,9 +25,14 @@ mod windows_notifications;
 type R<T> = Result<T, String>;
 
 /// The open space: one node at a time, swapped without restarting the app. The second slot keeps
-/// the space left during a call open in the background until that call ends.
+/// the space left during a call open in the background until that call ends. The third holds nodes
+/// still closing (iroh waits for peers to ack the close, up to ~3 s): a switch does not wait for them.
 #[derive(Default)]
-struct App(Mutex<Option<Open>>, Mutex<Option<Open>>);
+struct App(
+    Mutex<Option<Open>>,
+    Mutex<Option<Open>>,
+    Mutex<Vec<(String, tauri::async_runtime::JoinHandle<()>)>>,
+);
 
 struct Open {
     node: Arc<Node>,
@@ -176,7 +181,25 @@ impl App {
             None => o,
         };
         let _ = o.node.call_end();
-        o.node.close().await;
+        let task = tauri::async_runtime::spawn(async move { o.node.close().await });
+        let mut closing = self.2.lock().unwrap();
+        closing.retain(|(_, t)| !t.inner().is_finished());
+        closing.push((o.id, task));
+    }
+
+    /// Waits until space `id`'s node, if closing, has let go of its folder (blob database lock).
+    async fn settled(&self, id: &str) {
+        let tasks: Vec<_> = {
+            let mut closing = self.2.lock().unwrap();
+            let (mine, rest) = std::mem::take(&mut *closing)
+                .into_iter()
+                .partition(|(i, _)| i == id);
+            *closing = rest;
+            mine
+        };
+        for (_, t) in tasks {
+            let _ = t.await;
+        }
     }
 
     /// The node holding the call: the background one, else the open one.
@@ -1482,8 +1505,13 @@ async fn unlock(
         }
         None => {
             let old = RELAY.lock().unwrap().take();
+            // In the background: with UPnP off the gateway search alone waits its 3 s timeout.
             if let Some(r) = old {
-                let _ = upnp(port_of(&r.url), false).await;
+                let port = port_of(&r.url);
+                drop(r);
+                tauri::async_runtime::spawn(async move {
+                    let _ = upnp(port, false).await;
+                });
             }
         }
     }
@@ -1494,6 +1522,7 @@ async fn unlock(
     // Anchors' relays come via invite/peer exchange; n0 (Settings, on by default) is the public fallback.
     // An anchor also keeps every blob for members who were offline when it was sent.
     let dir = spaces::dir(&root, &id);
+    st.settled(&id).await;
     let (node, mut rx) = Node::open(
         &dir,
         &pw,
@@ -3156,6 +3185,7 @@ async fn remove_space(app: AppHandle, st: State<'_, App>, id: String) -> R<()> {
     if st.1.lock().unwrap().as_ref().is_some_and(|o| o.id == id) {
         st.end_bg().await;
     }
+    st.settled(&id).await;
     let mut list = spaces::List::load(&root).map_err(|e| e.to_string())?;
     list.spaces.retain(|s| s.id != id);
     if list.last.as_deref() == Some(id.as_str()) {

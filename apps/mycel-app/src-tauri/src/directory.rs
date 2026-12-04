@@ -177,6 +177,7 @@ async fn other_space(app: &AppHandle, st: &App, id: &str) -> R<Arc<Node>> {
         return Err("no such space".into());
     }
     let pw = vault::load(&root, id).unwrap_or(pw);
+    st.settled(id).await;
     let (n, _rx) = Node::open(&spaces::dir(&root, id), &pw, &opts)
         .await
         .map_err(|e| format!("Не удалось открыть группу (другой пароль?): {}", err(e)))?;
