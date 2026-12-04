@@ -69,6 +69,11 @@ impl Drop for Relay {
 #[cfg(not(target_os = "android"))]
 static RELAY: Mutex<Option<Relay>> = Mutex::new(None);
 
+/// The old relay's port being unmapped in the background: a relay started meanwhile on the same
+/// port waits for it, or the late removal would drop the new mapping.
+#[cfg(not(target_os = "android"))]
+static UNMAP: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
+
 /// Starts the anchor's relay at `url` (kept if it already runs there); returns whether the
 /// router opened the port.
 #[cfg(not(target_os = "android"))]
@@ -77,6 +82,10 @@ async fn start_relay(url: &str, root: &std::path::Path) -> bool {
         return r.mapped.load(Ordering::Relaxed);
     }
     drop(RELAY.lock().unwrap().take());
+    let unmap = UNMAP.lock().unwrap().take();
+    if let Some(t) = unmap {
+        let _ = t.await;
+    }
     let port = port_of(url);
     let mapped = Arc::new(AtomicBool::new(upnp(port, true).await.is_ok()));
     let up = Arc::new(AtomicBool::new(false));
@@ -656,7 +665,9 @@ extern "system" fn Java_org_mycel_app_Push_act<'l>(
                     if event_chat != c
                         || !matches!(
                             ev.body.msg(),
-                            EventBody::Text { .. } | EventBody::Media { .. }
+                            EventBody::Text { .. }
+                                | EventBody::Media { .. }
+                                | EventBody::Poll { .. }
                         )
                     {
                         return None;
@@ -1509,9 +1520,9 @@ async fn unlock(
             if let Some(r) = old {
                 let port = port_of(&r.url);
                 drop(r);
-                tauri::async_runtime::spawn(async move {
+                *UNMAP.lock().unwrap() = Some(tauri::async_runtime::spawn(async move {
                     let _ = upnp(port, false).await;
-                });
+                }));
             }
         }
     }

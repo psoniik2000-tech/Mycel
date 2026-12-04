@@ -2094,6 +2094,8 @@ impl Node {
                         reply_to: None,
                     }
                 }
+                // A poll is not forwarded (votes stay with the original); others in the batch are.
+                EventBody::Poll { .. } => continue,
                 _ => bail!("not a message"),
             };
             dst.send_msg(to, body, Some(fwd))?;
@@ -2116,11 +2118,9 @@ impl Node {
                 if let Some(b) = st.store.take_event(id)? {
                     st.store
                         .set_meta(&format!("removed-event:{}", hex(id)), &[])?;
-                    // The voice transcript goes with its message (empty = none, see `transcript`).
-                    let stt = format!("stt:{}", hex(id));
-                    if st.store.meta(&stt)?.is_some() {
-                        st.store.set_meta(&stt, &[])?;
-                    }
+                    // The voice transcript goes with its message. Deleted, not emptied: an empty
+                    // one means «no speech» and must not be recognised again.
+                    st.store.take_meta(&format!("stt:{}", hex(id)))?;
                     gone.push(postcard::from_bytes::<Event>(&b)?);
                 }
             }
@@ -3343,8 +3343,7 @@ impl Node {
     /// The voice message's text recognised on this device; local only, never sent.
     pub fn transcript(&self, id: &str) -> Result<Option<String>> {
         let v = self.st.lock().unwrap().store.meta(&format!("stt:{id}"))?;
-        Ok(v.filter(|b| !b.is_empty())
-            .map(|b| String::from_utf8_lossy(&b).into_owned()))
+        Ok(v.map(|b| String::from_utf8_lossy(&b).into_owned()))
     }
 
     pub fn set_transcript(&self, id: &str, text: &str) -> Result<()> {
@@ -4447,6 +4446,12 @@ mod tests {
             st.store.envelopes().unwrap().iter().any(|(e, _)| *e == id)
         };
         assert!(stored(&a) && stored(&b));
+        a.set_transcript("silence", "").unwrap();
+        assert_eq!(
+            a.transcript("silence").unwrap().as_deref(),
+            Some(""),
+            "no speech is a result, not a missing one"
+        );
         a.set_transcript(&hex(&m.id), "hi").unwrap();
         a.delete(m.id, true).unwrap();
         assert!(!stored(&a));

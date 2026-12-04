@@ -1,5 +1,5 @@
 // Polls: the bubble with live results and the «Создать опрос» dialog.
-import { createSignal, For, Index, Show } from "solid-js";
+import { createSignal, Index, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { Check } from "lucide-solid";
 
@@ -61,9 +61,10 @@ export function PollDialog(p: { onClose: () => void; onSend: (question: string, 
       <div class="card dialog" onClick={(e) => e.stopPropagation()}>
         <h3>Создать опрос</h3>
         <input placeholder="Вопрос" aria-label="Вопрос" maxLength={300} value={question()} onInput={(e) => setQuestion(e.currentTarget.value)} />
-        <For each={options()}>
-          {(o, i) => <input placeholder={`Вариант ${i() + 1}`} maxLength={100} value={o} onInput={(e) => edit(i(), e.currentTarget.value)} />}
-        </For>
+        {/* Index, not For: For keys by the string, so each keystroke made a new field and lost focus. */}
+        <Index each={options()}>
+          {(o, i) => <input placeholder={`Вариант ${i + 1}`} maxLength={100} value={o()} onInput={(e) => edit(i, e.currentTarget.value)} />}
+        </Index>
         <label class="check"><input type="checkbox" checked={multi()} onChange={(e) => setMulti(e.currentTarget.checked)} /> Несколько ответов</label>
         <label class="check"><input type="checkbox" checked={anonymous()} onChange={(e) => setAnonymous(e.currentTarget.checked)} /> Анонимный</label>
         <button class="primary" disabled={!ok()} onClick={() => p.onSend(question().trim(), filled(), multi(), anonymous())}>Отправить</button>

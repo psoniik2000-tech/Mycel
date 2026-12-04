@@ -143,8 +143,9 @@ pub async fn stt_download(app: AppHandle, model: String) -> R<()> {
     Ok(())
 }
 
-/// Settings: frees the disk space (all models).
-#[tauri::command]
+/// Settings: frees the disk space (all models). Off the main thread: it waits for a running
+/// recognition to let go of the model.
+#[tauri::command(async)]
 pub fn stt_delete(app: AppHandle) -> R<()> {
     #[cfg(any(windows, target_arch = "aarch64"))]
     {
@@ -165,7 +166,7 @@ pub fn transcript(st: State<'_, App>, id: String) -> R<Option<String>> {
 }
 
 /// The decrypted media file (`…/view/…`) as raw bytes for decoding: no asset-protocol/CORS in the way.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_media(path: String) -> R<tauri::ipc::Response> {
     let p = Path::new(&path);
     if p.parent().and_then(|d| d.file_name()) != Some("view".as_ref()) {
