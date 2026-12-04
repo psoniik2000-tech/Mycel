@@ -134,12 +134,12 @@ export function MediaView(p: { id: string; m: Media; onView: () => void; tile?: 
         </Match>
         <Match when={p.m.kind === "voice"}>
           <Voice src={src()} wave={p.m.wave ?? []} ms={p.m.duration_ms ?? 0} ready={!!path()} busy={busy()} pct={pct()} fetch={fetch} />
-          <Show when={path()}><Transcript id={p.id} src={src()} /></Show>
+          <Show when={path()}><Transcript id={p.id} path={path()!} /></Show>
         </Match>
         <Match when={p.m.kind === "videonote"}>
           <Show when={path()} fallback={<div class="circle empty">{waiting()}</div>}>
             <Circle src={src()} />
-            <Transcript id={p.id} src={src()} />
+            <Transcript id={p.id} path={path()!} />
           </Show>
         </Match>
         <Match when={p.m.kind === "file"}>
@@ -251,20 +251,22 @@ const [sttLive, setSttLive] = createSignal<{ id: string; text: string; pct: numb
 listen<{ id: string; text: string; pct: number }>("stt-segment", (e) => setSttLive(e.payload));
 
 /** The file decoded and resampled by the WebView: 16 kHz mono, what whisper wants. */
-async function pcm16k(src: string) {
-  const data = await (await fetch(src)).arrayBuffer();
-  const a = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(data);
+async function pcm16k(path: string) {
+  const data = await invoke<ArrayBuffer>("read_media", { path });
+  const a = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(data).catch(() => {
+    throw "Не удалось разобрать звук: формат не поддерживается этим устройством";
+  });
   return a.getChannelData(0);
 }
 
-function Transcript(p: { id: string; src: string }) {
+function Transcript(p: { id: string; path: string }) {
   const [text, setText] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [err, setErr] = createSignal("");
   const [open, setOpen] = createSignal(false);
   const recognize = async () => {
     setBusy(true);
-    const pcm = await pcm16k(p.src);
+    const pcm = await pcm16k(p.path);
     try {
       setText(await invoke<string>("transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers: { id: p.id, model: sttKind() } }));
     } finally {
@@ -302,6 +304,7 @@ function Transcript(p: { id: string; src: string }) {
   };
   return (
     <Show when={sttMode() !== "off"}>
+      <Show when={err() && !busy()}><p class="muted">{err()}</p></Show>
       <Show when={text() === null} fallback={
         <p class="transcript" classList={{ short: sttView() === "short" && !open() }} onClick={(e) => sttView() === "short" && (e.stopPropagation(), setOpen(!open()))}>
           {text() || <span class="muted">Речь не распознана</span>}

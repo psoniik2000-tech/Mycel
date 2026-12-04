@@ -3738,6 +3738,7 @@ pub fn run() {
             stt::stt_delete,
             stt::transcript,
             stt::transcribe,
+            stt::read_media,
             ptt_key,
             save_download,
             vibrate,

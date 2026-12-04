@@ -112,6 +112,16 @@ pub fn transcript(st: State<'_, App>, id: String) -> R<Option<String>> {
     st.node()?.transcript(&id).map_err(err)
 }
 
+/// The decrypted media file (`…/view/…`) as raw bytes for decoding: no asset-protocol/CORS in the way.
+#[tauri::command]
+pub fn read_media(path: String) -> R<tauri::ipc::Response> {
+    let p = Path::new(&path);
+    if p.parent().and_then(|d| d.file_name()) != Some("view".as_ref()) {
+        return Err("not a media file".into());
+    }
+    Ok(tauri::ipc::Response::new(std::fs::read(p).map_err(es)?))
+}
+
 /// Raw body: 16 kHz mono f32 little-endian PCM; headers `id`: the message, `model`: see [`MODELS`].
 /// Emits `stt-segment` (text so far) while it runs; saves and returns the text.
 #[tauri::command]
