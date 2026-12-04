@@ -25,6 +25,8 @@ const KEY_GAP: Duration = Duration::from_millis(400);
 const MAX_FRAME: usize = 4 << 20;
 const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const SOLO_LIMIT: Duration = Duration::from_secs(180);
+/// After an epoch switch, frames under the old call secret are accepted this long (peers apply the commit later).
+const PREV_WINDOW: Duration = Duration::from_secs(30);
 
 /// A decrypted frame from a call participant.
 #[derive(Debug, Clone)]
@@ -42,6 +44,10 @@ pub(crate) struct Call {
     /// Frame keys derive from it per sender; an invite carries it to someone outside the chat.
     secret: [u8; 32],
     key: [u8; 32],
+    /// The secret before the last epoch switch, still accepted until the given time.
+    prev: Option<([u8; 32], Instant)>,
+    /// The secret follows the MLS epoch; off once an invite fixed it (outsiders cannot follow the group).
+    rotate: bool,
     video: bool,
     seq: u64,
     /// When we last sent a key frame request / last let one reach the encoder.
@@ -78,11 +84,34 @@ impl Call {
         }
     }
 
+    /// Switches to a new secret, keeping the old one valid for `PREV_WINDOW`.
+    fn set_secret(&mut self, secret: [u8; 32], me: &[u8; 32]) {
+        if secret != self.secret {
+            self.prev = Some((self.secret, Instant::now() + PREV_WINDOW));
+            self.secret = secret;
+            self.key = frame_key(&secret, me);
+        }
+    }
+
+    /// Keys a frame from `sender` may be sealed with: current secret, then the previous one in its window.
+    fn keys_for(&self, sender: &[u8; 32]) -> Vec<[u8; 32]> {
+        let mut keys = vec![frame_key(&self.secret, sender)];
+        if let Some((s, until)) = self.prev
+            && Instant::now() < until
+        {
+            keys.push(frame_key(&s, sender));
+        }
+        keys
+    }
+
     fn waiting(&self, now: Instant) -> Option<Duration> {
         self.solo_since
             .map(|since| SOLO_LIMIT.saturating_sub(now.saturating_duration_since(since)))
     }
 }
+
+/// Secret, video, invited peers, whether the secret follows the epoch (not from an invite).
+type CallSecret = ([u8; 32], bool, Vec<Vec<u8>>, bool);
 
 /// Connection, its ordered video queue and (sent, lost) packets at the last `call_stats`.
 type CallConn = (Connection, mpsc::Sender<Vec<u8>>, (u64, u64));
@@ -438,8 +467,12 @@ impl Node {
                 }
             }
             // A fresh list from the inviter: dial whoever joined since (they do not know us).
-            CallAction::Invite { peers, .. } => {
+            CallAction::Invite { peers, secret, .. } => {
                 let me = self.device_id();
+                // We joined by invite: the inviter re-sends it with the new secret after an epoch switch.
+                if !c.rotate {
+                    c.set_secret(*secret, &me);
+                }
                 let new: Vec<_> = peers
                     .iter()
                     .filter_map(|a| crate::peer_addr(a))
@@ -461,8 +494,7 @@ impl Node {
     }
 
     /// The call's secret: from an invite to it, else the MLS exporter of the chat's group (current epoch) over the call id.
-    // shortcut: secret from the epoch at join time; a commit mid-call desyncs it only if it lands between two peers' joins.
-    fn call_secret(&self, id: [u8; 16], chat: &Chat) -> Result<([u8; 32], bool, Vec<Vec<u8>>)> {
+    fn call_secret(&self, id: [u8; 16], chat: &Chat) -> Result<CallSecret> {
         let mut video = false;
         let mut invite = None;
         for (_, e) in self.all_events()? {
@@ -483,12 +515,46 @@ impl Node {
                 _ => {}
             }
         }
-        if let Some(invite) = invite {
-            return Ok(invite);
+        if let Some((secret, video, peers)) = invite {
+            return Ok((secret, video, peers, false));
         }
+        Ok((self.epoch_secret(id, chat)?, video, vec![], true))
+    }
+
+    /// The MLS exporter of the chat's group (current epoch) over the call id.
+    fn epoch_secret(&self, id: [u8; 16], chat: &Chat) -> Result<[u8; 32]> {
         let st = self.st.lock().unwrap();
         let k = st.mls.export(&st.gid(chat)?, "mycel call", &id, 32)?;
-        Ok((k.try_into().expect("32 bytes"), video, vec![]))
+        Ok(k.try_into().expect("32 bytes"))
+    }
+
+    /// A commit moved the chat's epoch: switch the call secret and re-send it to those we invited.
+    fn follow_epoch(&self, joined_at: Instant) -> Result<()> {
+        let Some((id, chat)) = self
+            .call
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.joined_at == joined_at && c.rotate)
+            .map(|c| (c.id, c.chat))
+        else {
+            return Ok(());
+        };
+        let secret = self.epoch_secret(id, &chat)?;
+        let me = self.device_id();
+        let changed = {
+            let mut g = self.call.lock().unwrap();
+            let Some(c) = g.as_mut().filter(|c| c.joined_at == joined_at) else {
+                return Ok(());
+            };
+            let changed = secret != c.secret;
+            c.set_secret(secret, &me);
+            changed
+        };
+        if changed {
+            self.reinvite(id)?;
+        }
+        Ok(())
     }
 
     fn enter_call(
@@ -501,7 +567,7 @@ impl Node {
         let mut seq = [0u8; 8];
         // Random start: rejoining the same call must not reuse nonces.
         getrandom::fill(&mut seq)?;
-        let (secret, video, invited) = self.call_secret(id, &chat)?;
+        let (secret, video, invited, rotate) = self.call_secret(id, &chat)?;
         let video = match action {
             CallAction::Offer { video } => *video,
             _ => video,
@@ -516,6 +582,8 @@ impl Node {
             chat,
             secret,
             key: frame_key(&secret, &me),
+            prev: None,
+            rotate,
             video,
             seq: u64::from_be_bytes(seq) >> 2,
             asked_at: None,
@@ -543,6 +611,9 @@ impl Node {
                         eprintln!("mycel: failed to end idle call: {e}");
                     }
                     break;
+                }
+                if let Err(e) = n.follow_epoch(joined_at) {
+                    eprintln!("mycel: call rekey failed: {e}");
                 }
             }
         });
@@ -591,14 +662,13 @@ impl Node {
         let peer = conn.remote_id();
         let from = *peer.as_bytes();
         let (vtx, mut vrx) = mpsc::channel::<Vec<u8>>(60);
-        let key = {
+        {
             let mut current = self.call.lock().unwrap();
             let call = current.as_mut().context("not in a call")?;
             ensure!(id.is_none_or(|i| i == call.id), "call ended");
             call.conns.insert(peer, (conn.clone(), vtx, (0, 0)));
             call.update_solo();
-            frame_key(&call.secret, &from)
-        };
+        }
         // Video frames in order, one uni stream each (the receiver reads streams in order).
         let c = conn.clone();
         tokio::spawn(async move {
@@ -613,7 +683,7 @@ impl Node {
         let c = conn.clone();
         tokio::spawn(async move {
             while let Ok(d) = c.read_datagram().await {
-                n.deliver(&key, from, &d).await;
+                n.deliver(from, &d).await;
             }
             // Closed: someone outside our chat leaves without an End we would see.
             let mut g = n.call.lock().unwrap();
@@ -631,15 +701,22 @@ impl Node {
         tokio::spawn(async move {
             while let Ok(mut s) = conn.accept_uni().await {
                 if let Ok(d) = s.read_to_end(MAX_FRAME).await {
-                    n.deliver(&key, from, &d).await;
+                    n.deliver(from, &d).await;
                 }
             }
         });
         Ok(())
     }
 
-    async fn deliver(&self, key: &[u8; 32], from: [u8; 32], pkt: &[u8]) {
-        let Ok((kind, seq, data)) = mycel_media::open_frame(key, pkt) else {
+    async fn deliver(&self, from: [u8; 32], pkt: &[u8]) {
+        let keys = match self.call.lock().unwrap().as_ref() {
+            Some(c) => c.keys_for(&from),
+            None => return,
+        };
+        let Some((kind, seq, data)) = keys
+            .iter()
+            .find_map(|k| mycel_media::open_frame(k, pkt).ok())
+        else {
             eprintln!("mycel: undecryptable call frame from {}", hex(&from[..4]));
             return;
         };
@@ -693,6 +770,29 @@ mod tests {
         .await
         .unwrap();
         assert!(node.call_session().is_none());
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn epoch_switch_keeps_old_key_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, _events) = Node::open(dir.path(), "test", &crate::Opts::default())
+            .await
+            .unwrap();
+        node.create_space().unwrap();
+        node.call_offer(&None, false).unwrap();
+        let me = node.device_id();
+        {
+            let mut g = node.call.lock().unwrap();
+            let c = g.as_mut().unwrap();
+            assert!(c.rotate);
+            let old = frame_key(&c.secret, &me);
+            c.set_secret([7; 32], &me);
+            assert_eq!(c.key, frame_key(&[7; 32], &me));
+            assert_eq!(c.keys_for(&me), vec![c.key, old]);
+            c.prev.as_mut().unwrap().1 = Instant::now();
+            assert_eq!(c.keys_for(&me), vec![c.key]);
+        }
         node.close().await;
     }
 }
