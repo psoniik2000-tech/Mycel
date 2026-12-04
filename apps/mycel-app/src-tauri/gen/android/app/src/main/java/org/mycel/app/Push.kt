@@ -77,7 +77,7 @@ object Push {
     GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(c) == ConnectionResult.SUCCESS
 
   // These shells drop silent pushes to a closed app; the mailbox sends them a visible one instead.
-  private val dropsSilentPush = setOf("xiaomi", "redmi", "poco", "huawei", "honor", "oppo", "realme",
+  val dropsSilentPush = setOf("xiaomi", "redmi", "poco", "huawei", "honor", "oppo", "realme",
     "oneplus", "vivo", "iqoo", "meizu", "zte", "nubia", "lenovo", "motorola", "tecno", "infinix", "itel")
 
   fun fetchToken(c: Context) {

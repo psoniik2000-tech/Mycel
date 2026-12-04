@@ -2696,7 +2696,10 @@ fn android_notification_settings(action: String) -> R<String> {
     return vault::with_class("org.mycel.app.NotificationSettings", |env, class, ctx| {
         use jni::objects::{JString, JValue};
         let args = [JValue::Object(ctx)];
-        if !matches!(action.as_str(), "test" | "backgroundStatus") {
+        if !matches!(
+            action.as_str(),
+            "test" | "backgroundStatus" | "vendorStatus" | "autostart" | "battery"
+        ) {
             let method = if action == "floating" {
                 "openFloating"
             } else {

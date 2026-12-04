@@ -1030,7 +1030,9 @@ function AppSettings() {
   if (android) backgroundMode(null);
   const [sttModel, setSttModel] = createSignal(false);
   invoke<boolean>("stt_model").then(setSttModel, () => {});
-  const notificationSettings = async (action: "system" | "test" | "floating") => {
+  const [vendorStatus, setVendorStatus] = createSignal("");
+  if (android) invoke<string>("android_notification_settings", { action: "vendorStatus" }).then(setVendorStatus, () => {});
+  const notificationSettings = async (action: "system" | "test" | "floating" | "autostart" | "battery") => {
     try {
       setNotificationHint(await invoke<string>("android_notification_settings", { action }));
     } catch (e) {
@@ -1064,6 +1066,11 @@ function AppSettings() {
         <button onClick={() => notificationSettings("system")}>Настройки уведомлений и баннеров</button>
         <p class="muted">На Xiaomi: Настройки → Уведомления и строка состояния (или Центр управления) → Всплывающие уведомления → Mycel.</p>
         <Show when={backgroundStatus()}><p class="muted">{backgroundStatus()}</p></Show>
+        <Show when={vendorStatus()}>
+          <p class="muted">{vendorStatus()}</p>
+          <button onClick={() => notificationSettings("autostart")}>Разрешить автозапуск</button>
+          <button onClick={() => notificationSettings("battery")}>Батарея: без ограничений</button>
+        </Show>
         <label class="check">
           <input type="checkbox" checked={continuousBackground()} onChange={(e) => backgroundMode(e.currentTarget.checked)} />
           Постоянная связь в фоне
@@ -1533,6 +1540,12 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   const [arch, setArch] = createSignal(false); // the chats tab shows the archive
   const openArch = () => (history.pushState(null, ""), setArch(true));
   const [sub, setSub] = createSignal(""); // open settings page, "" = the list
+  // Xiaomi-like shells: one hint toward «Автозапуск» (Settings → Приложение has the buttons).
+  const [vendorHint, setVendorHint] = createSignal(false);
+  if (android && localStorage.getItem("vendor_hint") !== "1") {
+    invoke<string>("android_notification_settings", { action: "vendorStatus" }).then((t) => setVendorHint(!!t), () => {});
+  }
+  const hideVendorHint = () => { localStorage.setItem("vendor_hint", "1"); setVendorHint(false); };
   const openSub = (s: string) => (history.pushState(null, ""), setSub(s));
   // The open chat: "" = the space chat, else the 1:1 partner's id.
   const [chat, setChat] = createSignal("");
@@ -1905,6 +1918,13 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
       </nav>
 
       <section class="panel">
+        <Show when={vendorHint()}>
+          <div class="update-banner">
+            <span class="grow">Чтобы уведомления приходили при закрытом Mycel, разрешите автозапуск</span>
+            <button onClick={() => { hideVendorHint(); setTab("settings"); openSub("Приложение"); }}>Настроить</button>
+            <button class="icon" onClick={hideVendorHint} title="Позже"><X size={18} /></button>
+          </div>
+        </Show>
         <Show when={release()}>
           {(r) => (
             <div class="update-banner">

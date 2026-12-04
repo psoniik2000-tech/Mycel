@@ -2,7 +2,9 @@ package org.mycel.app
 
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
+import android.os.PowerManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -18,6 +20,47 @@ object NotificationSettings {
   private val testToken = Any()
 
   @JvmStatic fun openFloating(context: Context) = FloatingMessage.openSettings(context)
+
+  private fun vendorShell() = Build.MANUFACTURER.lowercase() in Push.dropsSilentPush
+
+  /** Xiaomi, Huawei, Oppo, Vivo…: a closed app without «Autostart» gets no push at all. */
+  @JvmStatic fun vendorStatus(context: Context): String =
+    if (!vendorShell()) ""
+    else "На этом телефоне (${Build.MANUFACTURER}) система не будит закрытый Mycel, пока ему не разрешён «Автозапуск». " +
+      "Включите его и выберите для батареи «Без ограничений» — иначе уведомления придут только при открытом приложении."
+
+  // Each shell hides the switch in its own screen; the first that opens wins.
+  private val autostartScreens = listOf(
+    "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
+    "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+    "com.huawei.systemmanager" to "com.huawei.systemmanager.optimize.process.ProtectActivity",
+    "com.hihonor.systemmanager" to "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+    "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+    "com.coloros.safecenter" to "com.coloros.safecenter.startupapp.StartupAppListActivity",
+    "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity",
+    "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+    "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
+    "com.meizu.safe" to "com.meizu.safe.permission.SmartBGActivity",
+  )
+
+  @JvmStatic fun autostart(context: Context): String {
+    handler.post {
+      val opened = autostartScreens.any { (pkg, cls) -> start(context, Intent().setComponent(ComponentName(pkg, cls))) }
+      if (!opened) start(context, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
+    }
+    return "Найдите Mycel и включите «Автозапуск». Если экран не открылся — О приложении → Автозапуск."
+  }
+
+  @JvmStatic fun battery(context: Context): String {
+    handler.post {
+      val pm = context.getSystemService(PowerManager::class.java)
+      val asked = !pm.isIgnoringBatteryOptimizations(context.packageName) &&
+        start(context, Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.fromParts("package", context.packageName, null)))
+      // Xiaomi keeps its own «Контроль активности» in the app details as well.
+      if (!asked || vendorShell()) start(context, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
+    }
+    return "Разрешите работу в фоне. На Xiaomi: О приложении → Контроль активности (Батарея) → Нет ограничений."
+  }
 
   @JvmStatic fun backgroundStatus(context: Context): String =
     if (!Push.needsBackgroundPull(context)) ""

@@ -586,6 +586,8 @@ impl State {
         } else {
             self.add_dm(env.group_id, peer)?;
         }
+        // The meta now lists the group: its MLS state must be on disk too, or reopening fails.
+        self.save_mls()?;
         let mut out = vec![];
         for (_, data) in self.store.envelopes()? {
             let e: Envelope = postcard::from_bytes(&data)?;

@@ -82,9 +82,14 @@ impl Mls {
         };
         let mut groups = HashMap::new();
         for id in group_ids {
-            let g = MlsGroup::load(&provider.storage, &GroupId::from_slice(id))?
-                .context("MLS group missing from state")?;
-            groups.insert(id.clone(), g);
+            // A group whose state never reached the disk (closed mid-write) must not lock the
+            // whole space: skip it, the rest opens.
+            match MlsGroup::load(&provider.storage, &GroupId::from_slice(id))? {
+                Some(g) => {
+                    groups.insert(id.clone(), g);
+                }
+                None => eprintln!("mycel: MLS group missing from state, skipped"),
+            }
         }
         Ok(Self {
             provider,
