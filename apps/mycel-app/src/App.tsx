@@ -8,9 +8,10 @@ import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import {
   ArrowLeft, Bell, BellOff, EllipsisVertical, Camera, Check, CheckCheck, ChevronDown, ChevronUp, CircleCheck, Clock, Contact, Copy, Forward, Hash, Link, Lock as LockIcon, LogOut, MessageCircle, Mic, MicOff, Paperclip, Pencil, Phone, PhoneMissed, PhoneOff, Pin, PinOff, Plus, Reply, Search, Send,
   Settings, ShieldAlert, Smile, ShieldCheck, Trash2, UserMinus, UserPlus, ScreenShare, ScreenShareOff, Users, Video, VideoOff, X, ChevronRight, Database, Layers, Monitor, Palette, Wifi, Archive, ArchiveRestore, Smartphone, Timer, SwitchCamera,
-  EyeOff,
+  EyeOff, ChartBar,
 } from "lucide-solid";
 import { useFolders } from "./folders";
+import { type Poll, PollCard, PollDialog } from "./poll";
 import logo from "../app-icon.svg";
 import { Toast, toast } from "./toast";
 import { label, Media, MediaView, setSttKind, setSttMode, setSttView, sttKind, sttMb, sttMode, sttView } from "./media";
@@ -38,7 +39,7 @@ type Msg = { id: string; author: string; authorName?: string | null; mine: boole
   // ttl: seconds after ts it disappears (0 = never); fwd: «Переслано от …»; service: a line like «X включил(а) автоудаление».
   ttl: number; fwd: string | null; service: boolean;
   // The page's card, fetched by the sender; image = WebP bytes.
-  link?: { url: string; title: string; desc: string; image: number[] | null } | null };
+  link?: { url: string; title: string; desc: string; image: number[] | null } | null; poll?: Poll | null };
 type CallView = { id: string; video: boolean; author: string; chat: string; mine: boolean; ts: number; duration_ms: number | null; missed: boolean; active: boolean };
 // chat: "" = the space chat (group call), else the 1:1 partner's id.
 type CallSignal = { id: string; space: string; action: "offer" | "accept" | "reject" | "end"; video: boolean; own: boolean; ring: boolean; author: string; name: string; device: string; chat: string; ts: number };
@@ -2751,6 +2752,8 @@ function Chat(p: {
   const shots = createMemo(() => p.msgs.filter((m) => m.media?.kind === "photo" || m.media?.kind === "video") as Shot[]);
   // Files waiting in the "send" window (like Telegram's): photos compressed unless unticked.
   const [toSend, setToSend] = createSignal<string[]>([]);
+  const [attachAt, setAttachAt] = createSignal<{ x: number; y: number }>(); // the 📎 menu
+  const [pollDlg, setPollDlg] = createSignal(false);
   const [caption, setCaption] = createSignal("");
   const [compress, setCompress] = createSignal(localStorage.getItem("compress") !== "0");
   const [drag, setDrag] = createSignal(false);
@@ -3240,7 +3243,10 @@ function Chat(p: {
                           <Album items={items()} onView={openView} />
                         </Show>
                         <Show when={head().sticker}>{(id) => <Sticker id={id()} emoji={head().text} />}</Show>
-                        <Show when={!head().sticker && head().text}>
+                        <Show when={head().poll}>
+                          {(q) => <PollCard id={head().id} text={head().text} poll={q()} author={m.mine} readOnly={p.readOnly} name={name} act={act} />}
+                        </Show>
+                        <Show when={!head().sticker && head().text && !head().poll}>
                           <span class="text" style={big() ? { "font-size": `${112 - 16 * big()}px` } : undefined}>
                             {re() ? head().text.split(re()!).map((s, i) => (i % 2 ? <mark>{richLinks(s)}</mark> : richLinks(s)))
                               : big() ? <LargeEmoji text={head().text} canReplay={() => !sel().length && !held} />
@@ -3307,7 +3313,7 @@ function Chat(p: {
                 </For>
               </div>
               <button onClick={() => startReply(head())}><Reply size={16} /> Ответить</button>
-              <Show when={mn().m.mine && !head().sticker}><button onClick={() => startEdit(head())}><Pencil size={16} /> Редактировать</button></Show>
+              <Show when={mn().m.mine && !head().sticker && !head().poll}><button onClick={() => startEdit(head())}><Pencil size={16} /> Редактировать</button></Show>
               <button onClick={() => act(invoke("pin", { id: (pinnedOne() ?? head()).id, pinned: !pinnedOne() }))}>
                 {pinnedOne() ? <PinOff size={16} /> : <Pin size={16} />} {pinnedOne() ? "Открепить" : "Закрепить"}
               </button>
@@ -3316,7 +3322,7 @@ function Chat(p: {
               <Show when={head().media?.kind === "voice" || head().media?.kind === "videonote"}>
                 <button onClick={() => invoke<string | null>("transcript", { id: head().id }).then((t) => (t ? navigator.clipboard.writeText(t).then(() => toast("Текст скопирован")) : toast("Текст ещё не расшифрован")), (e) => toast(errText(e)))}><Copy size={16} /> Копировать текст речи</button>
               </Show>
-              <button onClick={() => setDlg({ kind: "forward", ids: ids() })}><Forward size={16} /> Переслать</button>
+              <Show when={!head().poll}><button onClick={() => setDlg({ kind: "forward", ids: ids() })}><Forward size={16} /> Переслать</button></Show>
               <button onClick={() => setSel(ids())}><CircleCheck size={16} /> Выделить</button>
               <button class="del" onClick={() => setDlg({ kind: "delete", ids: ids() })}><Trash2 size={16} /> Удалить</button>
             </div>
@@ -3410,7 +3416,21 @@ function Chat(p: {
       <Show when={!p.readOnly}>
       <input ref={picker} type="file" multiple hidden onChange={pick} />
       <div ref={composer} class="composer">
-        <button class="icon" onClick={attach} title="Прикрепить файл (или перетащите в окно)"><Paperclip size={22} /></button>
+        <button class="icon" onClick={(e) => setAttachAt({ x: e.clientX, y: e.clientY - 110 })} title="Прикрепить файл (или перетащите в окно)"><Paperclip size={22} /></button>
+        <Show when={attachAt()}>
+          {(pt) => (
+            <div class="overlay" onClick={() => setAttachAt()}>
+              <div class="menu" style={at(pt(), 220, 110)}>
+                <button onClick={attach}><Paperclip size={18} /> Файл</button>
+                <button onClick={() => setPollDlg(true)}><ChartBar size={18} /> Создать опрос</button>
+              </div>
+            </div>
+          )}
+        </Show>
+        <Show when={pollDlg()}>
+          <PollDialog onClose={() => setPollDlg(false)} onSend={(question, options, multi, anonymous) =>
+            (setPollDlg(false), act(invoke("send_poll", { chat: p.chat, question, options, multi, anonymous })))} />
+        </Show>
         <Show when={rec() && !locked()}>
           <div class="lock-tip" style={{ transform: `translate(${slide()}px, ${-lift()}px)` }}><LockIcon size={18} /><ChevronUp size={16} /></div>
         </Show>

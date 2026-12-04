@@ -1901,7 +1901,12 @@ impl Node {
     pub fn edit(&self, target: EventId, text: &str) -> Result<Event> {
         let (chat, t) = self.event(&target)?;
         ensure!(
-            t.author_device == self.device_id() && is_msg(&t.body) && t.body.sticker().is_none(),
+            t.author_device == self.device_id()
+                && matches!(
+                    t.body.msg(),
+                    EventBody::Text { .. } | EventBody::Media { .. }
+                )
+                && t.body.sticker().is_none(),
             "only own messages can be edited"
         );
         self.send_event(
@@ -1973,6 +1978,47 @@ impl Node {
                 remove,
             },
         )
+    }
+
+    /// Starts a poll in `chat`.
+    pub fn send_poll(
+        &self,
+        chat: &Chat,
+        question: &str,
+        options: Vec<String>,
+        multi: bool,
+        anonymous: bool,
+    ) -> Result<Event> {
+        ensure!(
+            (2..=10).contains(&options.len()),
+            "a poll has 2 to 10 options"
+        );
+        let question = question.into();
+        self.send_event(
+            chat,
+            EventBody::Poll {
+                question,
+                options,
+                multi,
+                anonymous,
+            },
+        )
+    }
+
+    /// Own choices in `poll` (option indexes), replacing the earlier ones; empty takes them back.
+    pub fn vote(&self, poll: EventId, choices: Vec<u8>) -> Result<Event> {
+        let chat = self.event(&poll)?.0;
+        self.send_event(&chat, EventBody::Vote { poll, choices })
+    }
+
+    /// Stops the voting in own `poll`.
+    pub fn close_poll(&self, poll: EventId) -> Result<Event> {
+        let (chat, p) = self.event(&poll)?;
+        ensure!(
+            p.author_device == self.device_id(),
+            "only the author closes a poll"
+        );
+        self.send_event(&chat, EventBody::PollClose { poll })
     }
 
     /// Sends copies of text or media messages as new own messages to chat `to`. Albums among them
@@ -3693,8 +3739,77 @@ pub fn reactions(hist: &[Event]) -> HashMap<EventId, Reactions> {
     out
 }
 
+/// A poll as its history makes it.
+pub struct PollState {
+    pub question: String,
+    pub options: Vec<String>,
+    pub multi: bool,
+    pub anonymous: bool,
+    /// Who chose each option (devices): each one's latest vote wins.
+    pub votes: Vec<Vec<DeviceId>>,
+    pub closed: bool,
+}
+
+/// Polls over a history. Votes after the author closed a poll, and malformed ones, don't count.
+pub fn polls(hist: &[Event]) -> HashMap<EventId, PollState> {
+    let mut out: HashMap<EventId, (DeviceId, PollState)> = HashMap::new();
+    for e in hist {
+        match &e.body {
+            // Sizes are capped: the data comes from a peer.
+            EventBody::Poll {
+                question,
+                options,
+                multi,
+                anonymous,
+            } if (2..=10).contains(&options.len())
+                && question.len() <= 1000
+                && options.iter().all(|o| o.len() <= 300) =>
+            {
+                let p = PollState {
+                    question: question.clone(),
+                    options: options.clone(),
+                    multi: *multi,
+                    anonymous: *anonymous,
+                    votes: vec![vec![]; options.len()],
+                    closed: false,
+                };
+                out.insert(e.id, (e.author_device, p));
+            }
+            EventBody::Vote { poll, choices } => {
+                let Some((_, p)) = out.get_mut(poll) else {
+                    continue;
+                };
+                if p.closed
+                    || (!p.multi && choices.len() > 1)
+                    || choices.iter().any(|&c| c as usize >= p.options.len())
+                {
+                    continue;
+                }
+                for (i, who) in p.votes.iter_mut().enumerate() {
+                    who.retain(|d| *d != e.author_device);
+                    if choices.contains(&(i as u8)) {
+                        who.push(e.author_device);
+                    }
+                }
+            }
+            EventBody::PollClose { poll } => {
+                if let Some((author, p)) = out.get_mut(poll)
+                    && *author == e.author_device
+                {
+                    p.closed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.into_iter().map(|(id, (_, p))| (id, p)).collect()
+}
+
 fn is_msg(b: &EventBody) -> bool {
-    matches!(b.msg(), EventBody::Text { .. } | EventBody::Media { .. })
+    matches!(
+        b.msg(),
+        EventBody::Text { .. } | EventBody::Media { .. } | EventBody::Poll { .. }
+    )
 }
 
 /// What counts as unread from someone else: a message or a call.
@@ -4176,6 +4291,46 @@ impl hyper::service::Service<hyper::Request<hyper::body::Incoming>> for BoxSvc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_counts_latest_votes_until_closed() {
+        let ev = |id: u8, dev: u8, body| Event {
+            id: [id; 32],
+            author_device: [dev; 32],
+            parents: vec![],
+            lamport: id as u64,
+            timestamp_ms: 0,
+            body,
+            signature: vec![],
+        };
+        let poll = [1; 32];
+        let vote = |id, dev, choices| ev(id, dev, EventBody::Vote { poll, choices });
+        let hist = vec![
+            ev(
+                1,
+                7,
+                EventBody::Poll {
+                    question: "Куда?".into(),
+                    options: vec!["Лес".into(), "Море".into()],
+                    multi: false,
+                    anonymous: false,
+                },
+            ),
+            vote(2, 8, vec![0]),
+            vote(3, 9, vec![1]),
+            // Two choices in a single-choice poll: ignored.
+            vote(4, 9, vec![0, 1]),
+            // A changed vote replaces the earlier one.
+            vote(5, 8, vec![1]),
+            // Only the author closes it.
+            ev(6, 8, EventBody::PollClose { poll }),
+            ev(7, 7, EventBody::PollClose { poll }),
+            vote(8, 9, vec![0]),
+        ];
+        let p = &polls(&hist)[&poll];
+        assert!(p.closed);
+        assert_eq!(p.votes, [vec![], vec![[9; 32], [8; 32]]]);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn awaits_receipt_until_it_arrives() {

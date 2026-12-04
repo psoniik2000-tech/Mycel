@@ -170,6 +170,23 @@ pub enum EventBody {
     Invite {
         secret_hash: [u8; 32],
     },
+    /// A poll: 2–10 options, one or several choices; `anonymous` hides who voted. Older
+    /// clients skip it (and the Vote / PollClose that follow).
+    Poll {
+        question: String,
+        options: Vec<String>,
+        multi: bool,
+        anonymous: bool,
+    },
+    /// A member's choices in `poll` (option indexes); their latest Vote wins, empty = retracted.
+    Vote {
+        poll: EventId,
+        choices: Vec<u8>,
+    },
+    /// The poll's author stops the voting.
+    PollClose {
+        poll: EventId,
+    },
 }
 
 /// A sticker is a `Text` whose text is its emoji and whose first mention is this tag plus the id

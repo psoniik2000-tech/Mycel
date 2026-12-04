@@ -267,6 +267,7 @@ fn note(n: &Node, ev: &Event, chat: &Chat) -> Option<(String, String)> {
         EventBody::Text { text, .. } if ev.body.sticker().is_some() => format!("{text} Стикер"),
         EventBody::Text { text, .. } => text.clone(),
         EventBody::Media { kind, caption, .. } => notification_media(*kind, caption.as_deref()),
+        EventBody::Poll { question, .. } => format!("📊 {question}"),
         _ => return None,
     };
     if chat.is_none() {
@@ -701,6 +702,23 @@ struct Msg {
     service: bool,
     /// The link preview the sender attached.
     link: Option<LinkView>,
+    poll: Option<PollView>,
+}
+
+#[derive(Serialize, Clone)]
+struct PollView {
+    options: Vec<String>,
+    multi: bool,
+    anonymous: bool,
+    closed: bool,
+    /// Votes per option.
+    counts: Vec<usize>,
+    /// Own choices.
+    mine: Vec<u8>,
+    /// Short ids of who chose each option (empty when anonymous).
+    voters: Vec<Vec<String>>,
+    /// How many voted.
+    total: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -727,6 +745,7 @@ struct Ctx<'a> {
     pins: Vec<EventId>,
     reactions: HashMap<EventId, mycel_core::Reactions>,
     links: HashMap<EventId, mycel_core::LinkPreview>,
+    polls: HashMap<EventId, mycel_core::PollState>,
     by_id: HashMap<EventId, &'a Event>,
     profiles: &'a HashMap<[u8; 32], mycel_core::Profile>,
 }
@@ -745,6 +764,7 @@ impl<'a> Ctx<'a> {
             pins,
             reactions: reactions(hist),
             links: mycel_core::links(hist),
+            polls: mycel_core::polls(hist),
             by_id: hist.iter().map(|e| (e.id, e)).collect(),
             profiles,
         }
@@ -758,6 +778,7 @@ impl<'a> Ctx<'a> {
         match ev.body.msg() {
             EventBody::Text { text, .. } => text.clone(),
             EventBody::Media { caption, .. } => caption.clone().unwrap_or_default(),
+            EventBody::Poll { question, .. } => format!("📊 {question}"),
             _ => String::new(),
         }
     }
@@ -974,6 +995,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             fwd: None,
             service: false,
             link: None,
+            poll: None,
         });
     }
     if let EventBody::ChatMeta {
@@ -1004,6 +1026,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             fwd: None,
             service: true,
             link: None,
+            poll: None,
         });
     }
     let (mv, reply_to) = match ev.body.msg() {
@@ -1014,6 +1037,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             reply_to,
             ..
         } => (Some(media_view(n, *kind, blob)), reply_to),
+        EventBody::Poll { .. } => (None, &None),
         _ => return None,
     };
     let reply = reply_to.map(|r| match cx.by_id.get(&r) {
@@ -1062,6 +1086,31 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             title: l.title.clone(),
             desc: l.desc.clone(),
             image: l.image.clone(),
+        }),
+        poll: cx.polls.get(&ev.id).map(|p| {
+            let me = n.device_id();
+            let mut all: Vec<_> = p.votes.iter().flatten().collect();
+            all.sort();
+            all.dedup();
+            PollView {
+                options: p.options.clone(),
+                multi: p.multi,
+                anonymous: p.anonymous,
+                closed: p.closed,
+                counts: p.votes.iter().map(Vec::len).collect(),
+                mine: (0..p.votes.len() as u8)
+                    .filter(|&i| p.votes[i as usize].contains(&me))
+                    .collect(),
+                voters: p
+                    .votes
+                    .iter()
+                    .map(|v| match p.anonymous {
+                        true => vec![],
+                        false => v.iter().map(|d| who(n, d)).collect(),
+                    })
+                    .collect(),
+                total: all.len(),
+            }
         }),
     })
 }
@@ -1609,7 +1658,7 @@ async fn unlock(
             }
             // The UI reloads on `message` / `changed` (payload: the chat); receipts only move the ticks.
             let _ = match ev.body.msg() {
-                EventBody::Text { .. } | EventBody::Media { .. } => {
+                EventBody::Text { .. } | EventBody::Media { .. } | EventBody::Poll { .. } => {
                     app.emit("message", chat_id(&chat))
                 }
                 EventBody::Receipt { .. } => app.emit("status", statuses(&node, &chat)),
@@ -2302,6 +2351,35 @@ async fn set_timer(st: State<'_, App>, chat: String, secs: u32) -> R<()> {
 #[tauri::command]
 async fn pin(st: State<'_, App>, id: String, pinned: bool) -> R<()> {
     st.node()?.pin(unhex(&id)?, pinned).map_err(err)?;
+    Ok(())
+}
+
+/// Starts a poll; returns its id.
+#[tauri::command]
+async fn send_poll(
+    st: State<'_, App>,
+    chat: String,
+    question: String,
+    options: Vec<String>,
+    multi: bool,
+    anonymous: bool,
+) -> R<String> {
+    let n = &st.node()?;
+    let chat = chat_of(n, &chat)?;
+    let ev = n.send_poll(&chat, &question, options, multi, anonymous);
+    Ok(hex(&ev.map_err(err)?.id))
+}
+
+/// Own choices in a poll (empty takes the vote back).
+#[tauri::command]
+async fn vote(st: State<'_, App>, id: String, choices: Vec<u8>) -> R<()> {
+    st.node()?.vote(unhex(&id)?, choices).map_err(err)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn close_poll(st: State<'_, App>, id: String) -> R<()> {
+    st.node()?.close_poll(unhex(&id)?).map_err(err)?;
     Ok(())
 }
 
@@ -3692,6 +3770,9 @@ pub fn run() {
             set_timer,
             pin,
             react,
+            send_poll,
+            vote,
+            close_poll,
             send_files,
             send_rec,
             fetch_media,
