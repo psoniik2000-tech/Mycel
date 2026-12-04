@@ -14,6 +14,7 @@ use tauri_plugin_notification::NotificationExt;
 
 mod directory;
 mod spaces;
+mod stt;
 mod update;
 mod vault;
 #[cfg(windows)]
@@ -3621,6 +3622,11 @@ pub fn run() {
         .manage(App::default())
         .manage(Visible(AtomicBool::new(true)))
         .invoke_handler(tauri::generate_handler![
+            stt::stt_model,
+            stt::stt_download,
+            stt::stt_delete,
+            stt::transcript,
+            stt::transcribe,
             ptt_key,
             save_download,
             vibrate,

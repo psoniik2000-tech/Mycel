@@ -3259,6 +3259,17 @@ impl Node {
         self.stored.1.subscribe()
     }
 
+    /// The voice message's text recognised on this device; local only, never sent.
+    pub fn transcript(&self, id: &str) -> Result<Option<String>> {
+        let v = self.st.lock().unwrap().store.meta(&format!("stt:{id}"))?;
+        Ok(v.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    }
+
+    pub fn set_transcript(&self, id: &str, text: &str) -> Result<()> {
+        let st = self.st.lock().unwrap();
+        st.store.set_meta(&format!("stt:{id}"), text.as_bytes())
+    }
+
     pub fn typing_events(&self) -> mpsc::Receiver<Typing> {
         let (tx, rx) = mpsc::channel(64);
         *self.typing_tx.lock().unwrap() = Some(tx);

@@ -1,3 +1,8 @@
 # Faster linking than MSVC link.exe (ships with rustup).
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
+
+# whisper.cpp (voice → text): portable CPU code (AVX2 level), not tuned to the build PC.
+# Its bindings are made by bindgen, which needs libclang (LLVM) on Windows.
+[env]
+GGML_NATIVE = "OFF"

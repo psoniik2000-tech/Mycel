@@ -1028,6 +1028,8 @@ function AppSettings() {
   const backgroundMode = (enabled: boolean | null) =>
     invoke<boolean>("android_background_mode", { enabled }).then(setContinuousBackground, (e) => setNotificationHint(errText(e)));
   if (android) backgroundMode(null);
+  const [sttModel, setSttModel] = createSignal(false);
+  invoke<boolean>("stt_model").then(setSttModel, () => {});
   const notificationSettings = async (action: "system" | "test" | "floating") => {
     try {
       setNotificationHint(await invoke<string>("android_notification_settings", { action }));
@@ -1054,6 +1056,9 @@ function AppSettings() {
         Предпросмотр ссылок
       </label>
       <p class="muted small">Страницу по ссылке загружаете только вы при отправке; получатель в сеть не ходит.</p>
+      <Show when={sttModel()}>
+        <button onClick={() => invoke("stt_delete").then(() => setSttModel(false), (e) => setMsg(errText(e)))}>Удалить модель расшифровки голосовых (190 МБ)</button>
+      </Show>
       <Show when={android}>
         <h3>Уведомления Android</h3>
         <button onClick={() => notificationSettings("system")}>Настройки уведомлений и баннеров</button>

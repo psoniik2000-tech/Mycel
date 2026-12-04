@@ -2,7 +2,7 @@
 import { createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { save } from "@tauri-apps/plugin-dialog";
+import { ask, save } from "@tauri-apps/plugin-dialog";
 import { decode } from "blurhash";
 import { Download, ExternalLink, FileText, Pause, Play, Save } from "lucide-solid";
 
@@ -133,10 +133,12 @@ export function MediaView(p: { id: string; m: Media; onView: () => void; tile?: 
         </Match>
         <Match when={p.m.kind === "voice"}>
           <Voice src={src()} wave={p.m.wave ?? []} ms={p.m.duration_ms ?? 0} ready={!!path()} busy={busy()} pct={pct()} fetch={fetch} />
+          <Show when={path()}><Transcript id={p.id} src={src()} /></Show>
         </Match>
         <Match when={p.m.kind === "videonote"}>
           <Show when={path()} fallback={<div class="circle empty">{waiting()}</div>}>
             <Circle src={src()} />
+            <Transcript id={p.id} src={src()} />
           </Show>
         </Match>
         <Match when={p.m.kind === "file"}>
@@ -225,6 +227,52 @@ function Voice(p: { src: string; wave: number[]; ms: number; ready: boolean; bus
         onDurationChange={() => isFinite(audio.duration) && setDur(audio.duration * 1000)}
         onTimeUpdate={() => !audio.paused && setPos(audio.currentTime * 1000)} />
     </div>
+  );
+}
+
+// Voice → text on this device (whisper.cpp, stt.rs): the model is downloaded once, the text stays local.
+const STT_MB = 190;
+const [sttPct, setSttPct] = createSignal<number | null>(null);
+listen<{ done: number; total: number }>("stt-progress", (e) => setSttPct(Math.round((e.payload.done / Math.max(1, e.payload.total || STT_MB << 20)) * 100)));
+
+/** The file decoded and resampled by the WebView: 16 kHz mono, what whisper wants. */
+async function pcm16k(src: string) {
+  const data = await (await fetch(src)).arrayBuffer();
+  const a = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(data);
+  return a.getChannelData(0);
+}
+
+function Transcript(p: { id: string; src: string }) {
+  const [text, setText] = createSignal<string | null>(null);
+  const [busy, setBusy] = createSignal(false);
+  const [err, setErr] = createSignal("");
+  onMount(() => invoke<string | null>("transcript", { id: p.id }).then(setText, () => {}));
+  const run = async () => {
+    if (busy()) return;
+    setErr("");
+    try {
+      if (!(await invoke<boolean>("stt_model"))) {
+        const q = `Скачать модель распознавания речи (${STT_MB} МБ)? Звук расшифровывается на этом устройстве и никуда не отправляется.`;
+        if (!(await ask(q, { title: "Расшифровка", okLabel: "Скачать", cancelLabel: "Отмена" }))) return;
+        setBusy(true);
+        setSttPct(0);
+        await invoke("stt_download").finally(() => setSttPct(null));
+      }
+      setBusy(true);
+      const pcm = await pcm16k(p.src);
+      setText(await invoke<string>("transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers: { id: p.id } }));
+    } catch (e) {
+      setErr(String(e));
+    }
+    setBusy(false);
+  };
+  return (
+    <Show when={text() === null} fallback={<p class="transcript">{text() || "Речь не распознана"}</p>}>
+      <button class="link small transcribe" onClick={run} disabled={busy()} title="Расшифровать в текст">
+        {busy() ? (sttPct() !== null ? `Модель: ${sttPct()}%` : "Распознаю…") : "Аа Расшифровать"}
+      </button>
+      <Show when={err()}><p class="error small">{err()}</p></Show>
+    </Show>
   );
 }
 
