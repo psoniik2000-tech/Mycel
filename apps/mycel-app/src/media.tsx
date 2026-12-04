@@ -4,7 +4,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ask, save } from "@tauri-apps/plugin-dialog";
 import { decode } from "blurhash";
-import { Download, ExternalLink, FileText, Pause, Play, Save } from "lucide-solid";
+import { Captions, Download, ExternalLink, FileText, LoaderCircle, Pause, Play, RotateCw, Save } from "lucide-solid";
 
 export type Media = {
   kind: "file" | "photo" | "video" | "voice" | "videonote";
@@ -267,11 +267,12 @@ function Transcript(p: { id: string; src: string }) {
     setBusy(false);
   };
   return (
-    <Show when={text() === null} fallback={<p class="transcript">{text() || "Речь не распознана"}</p>}>
-      <button class="link small transcribe" onClick={run} disabled={busy()} title="Расшифровать в текст">
-        {busy() ? (sttPct() !== null ? `Модель: ${sttPct()}%` : "Распознаю…") : "Аа Расшифровать"}
+    <Show when={text() === null} fallback={<p class="transcript">{text() || <span class="muted">Речь не распознана</span>}</p>}>
+      <button class="chip transcribe" classList={{ fail: !!err() }} onClick={(e) => (e.stopPropagation(), run())} disabled={busy()} title={err() || "Расшифровать в текст"}>
+        <Show when={busy()} fallback={err() ? <RotateCw size={14} /> : <Captions size={14} />}><LoaderCircle size={14} class="spin" /></Show>
+        {busy() ? (sttPct() !== null ? `Модель ${sttPct()}%` : "Распознаю…") : err() ? "Не вышло, ещё раз" : "В текст"}
+        <Show when={busy() && sttPct() !== null}><i style={{ width: `${sttPct()}%` }} /></Show>
       </button>
-      <Show when={err()}><p class="error small">{err()}</p></Show>
     </Show>
   );
 }
