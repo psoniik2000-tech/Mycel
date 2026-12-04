@@ -2573,6 +2573,29 @@ function Chat(p: {
   const [pending, setPending] = createSignal<(Msg & { real?: string })[]>([]);
   const [reply, setReply] = createSignal<Msg>();
   const [editing, setEditing] = createSignal<Msg>();
+  // «Отправить позже»: kept by the node, sent from Rust once due.
+  type Later = { id: number; text: string; at: number };
+  const [later, setLater] = createSignal<Later[]>([]);
+  const [laterMenu, setLaterMenu] = createSignal(false), [laterList, setLaterList] = createSignal(false);
+  const loadLater = () => invoke<Later[]>("scheduled", { chat: p.chat }).then(setLater, () => {});
+  const fmtAt = (at: number) => new Date(at).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const laterPresets = (): [string, number][] => {
+    const day = (h: number, d: number) => { const x = new Date(); x.setDate(x.getDate() + d); x.setHours(h, 0, 0, 0); return +x; };
+    return [["Через час", Date.now() + 3600e3], ...(new Date().getHours() < 20 ? [["Сегодня вечером, 20:00", day(20, 0)] as [string, number]] : []), ["Завтра, 9:00", day(9, 1)]];
+  };
+  onMount(() => {
+    loadLater();
+    let un: (() => void) | undefined;
+    listen("scheduled-changed", loadLater).then((u) => (un = u));
+    onCleanup(() => un?.());
+  });
+  let laterTimer = 0, laterHeld = false, customAt!: HTMLInputElement;
+  const laterStart = () => {
+    laterHeld = false;
+    clearTimeout(laterTimer);
+    laterTimer = window.setTimeout(() => (laterHeld = true, setLaterMenu(true)), 500);
+  };
+  const laterEnd = () => clearTimeout(laterTimer);
   const [menu, setMenu] = createSignal<{ m: Msg; x: number; y: number }>();
   const [more, setMore] = createSignal(false); // the chat header's ⋮ menu
   const [menuShown, menuLeaving] = lingering(menu), [moreShown, moreLeaving] = lingering(more);
@@ -3074,6 +3097,21 @@ function Chat(p: {
       // The chat may be closed by now: keep the unsent text as its draft unless a newer one exists.
       () => (getDraft(key) || setDraft(key, t), setText(t), setReply(r), queueMicrotask(grow)));
   };
+  const sendLater = (at: number) => {
+    const t = text().trim();
+    if (!t || editing()) return;
+    if (at <= Date.now()) return toast("Это время уже прошло");
+    const r = reply();
+    setLaterMenu(false);
+    setEmo(undefined);
+    setText("");
+    setReply(undefined);
+    queueMicrotask(grow);
+    const mentions = p.chat ? [] : mentionIds(t, people());
+    invoke("schedule_send", { chat: p.chat, text: t, replyTo: r?.id ?? null, mentions, at }).then(
+      () => (loadLater(), toast(`Отправим ${fmtAt(at)}`)),
+      (e) => (setText(t), setReply(r), toast(errText(e))));
+  };
   // One tap sends; the typed text stays in the field.
   const sendSticker = (sticker: string, emoji: string) => {
     const r = reply();
@@ -3415,6 +3453,38 @@ function Chat(p: {
           <button class="icon" onClick={cancelCompose} title="Отмена (Esc)"><X size={18} /></button>
         </div>
       </Show>
+      <Show when={later().length}>
+        <div class="laterbar">
+          <div class="row" onClick={() => setLaterList(!laterList())}>
+            <Clock size={16} /> <span class="grow">Отложено: {later().length}</span>
+            {laterList() ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+          </div>
+          <Show when={laterList()}>
+            <For each={later()}>
+              {(l) => (
+                <div class="row item">
+                  <span class="when">{fmtAt(l.at)}</span>
+                  <span class="grow ellipsis small">{l.text}</span>
+                  <button onClick={() => invoke("send_scheduled_now", { id: l.id }).then(loadLater, (e) => toast(errText(e)))}>Сейчас</button>
+                  <button class="icon" title="Отменить" onClick={() => invoke("cancel_scheduled", { id: l.id }).then(loadLater, (e) => toast(errText(e)))}><X size={16} /></button>
+                </div>
+              )}
+            </For>
+          </Show>
+        </div>
+      </Show>
+      <Show when={laterMenu()}>
+        <div class="overlay" onClick={() => setLaterMenu(false)} onContextMenu={(e) => (e.preventDefault(), setLaterMenu(false))}>
+          <div class="menu later-menu" onClick={(e) => e.stopPropagation()}>
+            <b class="head">Отправить позже</b>
+            <For each={laterPresets()}>{([label, at]) => <button onClick={() => sendLater(at)}><Clock size={16} /> {label}</button>}</For>
+            <div class="custom">
+              <input type="datetime-local" ref={(el) => (customAt = el)} />
+              <button class="primary" onClick={() => customAt.value ? sendLater(new Date(customAt.value).getTime()) : toast("Выберите дату и время")}>Своё время</button>
+            </div>
+          </div>
+        </div>
+      </Show>
       <Show when={!p.readOnly}>
       <input ref={picker} type="file" multiple hidden onChange={pick} />
       <div ref={composer} class="composer">
@@ -3500,7 +3570,9 @@ function Chat(p: {
             {locked() ? <Send size={22} /> : video() ? <Video size={22} /> : <Mic size={22} />}
           </button>
         }>
-          <button class="icon send" disabled={!text().trim()} onPointerDown={keepInputFocus} onClick={send} title={editing() ? "Сохранить" : "Отправить"}>
+          <button class="icon send" disabled={!text().trim()} onPointerDown={(e) => (keepInputFocus(e), editing() || laterStart())} onPointerUp={laterEnd} onPointerLeave={laterEnd} onPointerCancel={laterEnd}
+            onClick={() => (laterHeld ? (laterHeld = false) : send())} onContextMenu={(e) => (e.preventDefault(), editing() || !text().trim() || setLaterMenu(true))}
+            title={editing() ? "Сохранить" : "Отправить (удерживайте — отправить позже)"}>
             {editing() ? <Check size={22} /> : <Send size={22} />}
           </button>
         </Show>

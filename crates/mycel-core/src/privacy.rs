@@ -253,6 +253,25 @@ impl Node {
         self.st.lock().unwrap().setting(key).ok().flatten()
     }
 
+    /// A value kept only in this device's database (not synced): the app's scheduled messages.
+    pub fn local_get(&self, k: &str) -> Option<Vec<u8>> {
+        self.st
+            .lock()
+            .unwrap()
+            .store
+            .meta(&format!("local:{k}"))
+            .ok()
+            .flatten()
+    }
+
+    pub fn local_set(&self, k: &str, v: &[u8]) -> Result<()> {
+        self.st
+            .lock()
+            .unwrap()
+            .store
+            .set_meta(&format!("local:{k}"), v)
+    }
+
     /// The app is on screen (`true`) or went away: peers learn it now and with every sync.
     pub fn set_active(&self, active: bool) {
         if self.active.swap(active, Ordering::Relaxed) == active {

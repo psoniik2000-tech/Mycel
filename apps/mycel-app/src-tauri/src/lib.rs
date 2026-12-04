@@ -2,7 +2,7 @@
 
 use mycel_core::mycel_proto::{BlobRef, CallAction, Event, EventBody, EventId, MediaKind, Preview};
 use mycel_core::{Chat, Node, Opts, Privacy, edits_and_pins, media, reactions};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1589,6 +1589,11 @@ async fn unlock(
         relays,
         mailbox,
     });
+    tauri::async_runtime::spawn(scheduled_loop(
+        app.clone(),
+        Arc::downgrade(&node),
+        space.clone(),
+    ));
     let (mut stored, app2, node2) = (node.stored_events(), app.clone(), node.clone());
     tauri::async_runtime::spawn(async move {
         while stored.changed().await.is_ok() {
@@ -2284,7 +2289,27 @@ async fn send(
     sticker: Option<String>,
     preview: Option<bool>,
 ) -> R<String> {
-    let n = &st.node()?;
+    do_send(
+        &st.node()?,
+        chat,
+        text,
+        reply_to,
+        mentions,
+        sticker,
+        preview,
+    )
+    .await
+}
+
+async fn do_send(
+    n: &Arc<Node>,
+    chat: String,
+    text: String,
+    reply_to: Option<String>,
+    mentions: Option<Vec<String>>,
+    sticker: Option<String>,
+    preview: Option<bool>,
+) -> R<String> {
     let r = reply_to.map(|r| unhex(&r)).transpose()?;
     let chat = chat_of(n, &chat)?;
     if let Some(id) = sticker {
@@ -2308,6 +2333,138 @@ async fn send(
         });
     }
     Ok(hex(&ev.id))
+}
+
+/// «Отправить позже»: kept in this device's database, sent by `scheduled_loop` once due.
+#[derive(Serialize, Deserialize, Clone)]
+struct Sched {
+    id: u64,
+    chat: String,
+    text: String,
+    reply_to: Option<String>,
+    mentions: Option<Vec<String>>,
+    /// Unix milliseconds.
+    at: u64,
+}
+
+static SCHED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Read-modify-write of the list under a lock; `f` returns what to hand back.
+fn sched_edit<T>(n: &Node, f: impl FnOnce(&mut Vec<Sched>) -> T) -> R<T> {
+    let _g = SCHED.lock().unwrap();
+    let mut v: Vec<Sched> = n
+        .local_get("scheduled")
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let r = f(&mut v);
+    n.local_set(
+        "scheduled",
+        &serde_json::to_vec(&v).map_err(|e| e.to_string())?,
+    )
+    .map_err(err)?;
+    Ok(r)
+}
+
+async fn send_sched(n: &Arc<Node>, s: Sched) -> R<()> {
+    do_send(n, s.chat, s.text, s.reply_to, s.mentions, None, None)
+        .await
+        .map(|_| ())
+}
+
+/// Sends what is due (at start: what came due while the app was closed), then every 20 s.
+async fn scheduled_loop(app: AppHandle, node: std::sync::Weak<Node>, space: String) {
+    loop {
+        let Some(n) = node.upgrade() else { return };
+        if !app.state::<App>().is_open(&space) {
+            return;
+        }
+        let now = now_ms();
+        let due = sched_edit(&n, |v| {
+            let (due, rest) = v.drain(..).partition(|s| s.at <= now);
+            *v = rest;
+            due
+        })
+        .unwrap_or_default();
+        let mut failed = vec![];
+        for s in due {
+            if send_sched(&n, s.clone()).await.is_err() {
+                failed.push(s);
+            }
+        }
+        if !failed.is_empty() {
+            // Not lost: the chat may be gone or the node closing; retried on the next round.
+            let _ = sched_edit(&n, |v| v.extend(failed));
+        }
+        let _ = app.emit("scheduled-changed", ());
+        drop(n);
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    }
+}
+
+#[tauri::command]
+fn schedule_send(
+    st: State<App>,
+    chat: String,
+    text: String,
+    reply_to: Option<String>,
+    mentions: Option<Vec<String>>,
+    at: u64,
+) -> R<()> {
+    let n = st.node()?;
+    sched_edit(&n, |v| {
+        let mut id = now_ms();
+        while v.iter().any(|s| s.id == id) {
+            id += 1;
+        }
+        v.push(Sched {
+            id,
+            chat,
+            text,
+            reply_to,
+            mentions,
+            at,
+        });
+    })
+}
+
+#[tauri::command]
+fn scheduled(st: State<App>, chat: String) -> R<Vec<Sched>> {
+    let n = st.node()?;
+    let mut l = sched_edit(&n, |v| {
+        v.iter()
+            .filter(|s| s.chat == chat)
+            .cloned()
+            .collect::<Vec<_>>()
+    })?;
+    l.sort_by_key(|s| s.at);
+    Ok(l)
+}
+
+#[tauri::command]
+fn cancel_scheduled(st: State<App>, id: u64) -> R<()> {
+    let n = st.node()?;
+    sched_edit(&n, |v| v.retain(|s| s.id != id))
+}
+
+#[tauri::command]
+async fn send_scheduled_now(st: State<'_, App>, id: u64) -> R<()> {
+    let n = st.node()?;
+    let s = sched_edit(&n, |v| {
+        v.iter().position(|s| s.id == id).map(|i| v.remove(i))
+    })?;
+    if let Some(s) = s
+        && let Err(e) = send_sched(&n, s.clone()).await
+    {
+        let _ = sched_edit(&n, |v| v.push(s));
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn first_url(text: &str) -> Option<String> {
@@ -3810,6 +3967,10 @@ pub fn run() {
             forward,
             timer,
             set_timer,
+            schedule_send,
+            scheduled,
+            cancel_scheduled,
+            send_scheduled_now,
             pin,
             react,
             send_poll,

@@ -964,3 +964,12 @@ input:not([type="checkbox"], [type="radio"], [type="range"]):focus-visible, text
 .poll-opt > :not(.poll-bar) { position: relative; }
 .poll-bar { position: absolute; inset: 0 auto 0 0; background: color-mix(in srgb, var(--accent) 18%, transparent); transition: width .3s ease; }
 .poll-foot { display: flex; align-items: center; gap: 8px; }
+
+.laterbar { background: var(--panel); border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.laterbar .row { display: flex; align-items: center; gap: 8px; padding: 6px 16px; cursor: pointer; }
+.laterbar .item { cursor: default; }
+.laterbar .when { color: var(--accent); white-space: nowrap; }
+.laterbar button { padding: 2px 8px; }
+.later-menu { right: 12px; bottom: 70px; left: auto; top: auto; transform-origin: 100% 100%; }
+.later-menu .head { padding: 6px 16px; color: var(--muted); font-size: 13px; }
+.later-menu .custom { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 4px; border-top: 1px solid var(--line); margin-top: 6px; }
