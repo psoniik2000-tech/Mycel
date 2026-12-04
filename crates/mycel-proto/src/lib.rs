@@ -161,6 +161,11 @@ pub enum EventBody {
         desc: String,
         image: Option<Vec<u8>>,
     },
+    /// The space owner (creator, the only MLS committer) names its co-admins (accounts); the
+    /// latest list wins. Co-admins invite (the owner admits the joiner) and delete for all.
+    Admins { admins: Vec<UserId> },
+    /// A co-admin's one-time invite: BLAKE3 of its secret, so the owner admits its holder.
+    Invite { secret_hash: [u8; 32] },
 }
 
 /// A sticker is a `Text` whose text is its emoji and whose first mention is this tag plus the id

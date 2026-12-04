@@ -319,7 +319,7 @@ impl Mls {
                 data: a.into_bytes(),
             }),
             ProcessedMessageContent::StagedCommitMessage(c) => {
-                // shortcut: single admin (space creator), so no epoch conflicts; add smaller-hash-wins (§5) with multiple admins.
+                // shortcut: one committer (the space owner; co-admins do not commit), so no epoch conflicts; add smaller-hash-wins (§5) if others ever commit.
                 ensure!(admin.is_none_or(|a| *a == sender), "commit not from admin");
                 g.merge_staged_commit(&self.provider, *c)?;
                 Ok(Incoming::Commit)

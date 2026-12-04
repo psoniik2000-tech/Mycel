@@ -844,6 +844,8 @@ struct Member {
     id: String,
     me: bool,
     admin: bool,
+    /// The space creator: names the other admins.
+    owner: bool,
     /// From the member's profile; None until they set one.
     name: Option<String>,
     avatar: String,
@@ -2139,6 +2141,14 @@ async fn delete_chat(app: AppHandle, st: State<'_, App>, chat: String, contact: 
     .map_err(|e| e.to_string())
 }
 
+/// Space owner: makes a member an admin or takes it back.
+#[tauri::command]
+async fn set_admin(st: State<'_, App>, id: String, on: bool) -> R<()> {
+    let n = &st.node()?;
+    let m = chat_of(n, &id)?.ok_or("no such member")?;
+    n.set_admin(m, on).map_err(err)
+}
+
 #[tauri::command]
 async fn open_dm(app: AppHandle, st: State<'_, App>, peer: String) -> R<()> {
     let (n, space) = &st.open()?;
@@ -2981,7 +2991,8 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
     let (n, space) = &st.open()?;
     let list = spaces::List::load(&data_dir(&app)?).map_err(|e| e.to_string())?;
     let removed = list.space(space).map_or(&[][..], |s| &s.removed);
-    let (me, admin) = (n.account(), n.admin().ok());
+    let (me, owner) = (n.account(), n.admin().ok());
+    let admins = n.admins().unwrap_or_default();
     let mut prof = n.profiles().map_err(err)?;
     // Space members, then contacts added by link (§4.2).
     let mut all = n.members();
@@ -3013,7 +3024,8 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
                 removed: removed.contains(&short(m)),
                 id: short(m),
                 me: *m == me,
-                admin: Some(if *m == me { n.device_id() } else { *m }) == admin,
+                admin: admins.contains(m) || (*m == me && admins.contains(&n.device_id())),
+                owner: Some(if *m == me { n.device_id() } else { *m }) == owner,
                 avatar: p.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
                 color: p.as_ref().map(|p| p.2),
                 name: p.map(|p| p.0).or_else(|| n.directory_contact_name(m)),
@@ -3648,6 +3660,7 @@ pub fn run() {
             search_all,
             chats,
             open_dm,
+            set_admin,
             delete_chat,
             set_profile,
             send,

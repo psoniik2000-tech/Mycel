@@ -328,6 +328,42 @@ impl State {
         a.try_into().ok().context("bad admin id")
     }
 
+    /// The owner (`admin`, the only one who commits, so no epoch conflicts) and the co-admins
+    /// of its latest `Admins` event.
+    fn admins(&self) -> Result<Vec<[u8; 32]>> {
+        let owner = self.admin()?;
+        let mut out = vec![owner];
+        for b in self.store.events(chat_key(&None))?.iter().rev() {
+            if let Ok(e) = postcard::from_bytes::<Event>(b)
+                && e.author_device == owner
+                && let EventBody::Admins { admins } = e.body
+            {
+                out.extend(admins);
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn is_admin(&self, dev: &[u8; 32]) -> Result<bool> {
+        let a = self.admins()?;
+        Ok(a.contains(dev) || a.contains(&self.account_of(dev)?))
+    }
+
+    /// A co-admin's `Invite` for this secret (one-time: the owner records its use as for its own).
+    fn co_invite(&self, secret: &[u8; 16]) -> Result<bool> {
+        let hash = *blake3::hash(secret).as_bytes();
+        for b in self.store.events(chat_key(&None))? {
+            if let Ok(e) = postcard::from_bytes::<Event>(&b)
+                && matches!(e.body, EventBody::Invite { secret_hash } if secret_hash == hash)
+                && self.is_admin(&e.author_device)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Relay URLs learned from invites and peer exchange.
     fn relays(&self) -> Result<Vec<String>> {
         let r = self.store.meta("relays")?;
@@ -983,17 +1019,56 @@ impl Node {
 
     /// One-time invite link: base32(space id, one-time secret, admin ticket, relay URLs).
     /// The ticket's id is the admin key.
+    /// A co-admin's link names the owner, who admits the joiner once its `Invite` event is there.
     pub async fn invite(&self) -> Result<String> {
-        let ticket = self.ticket().await;
+        let mut ticket = self.ticket().await;
         let relays = self.relays();
         let mut secret = [0u8; 16];
         getrandom::fill(&mut secret)?;
-        let st = self.st.lock().unwrap();
-        ensure!(st.admin()? == self.device_id(), "only the admin can invite");
-        st.store
-            .set_meta(&format!("invite:{}", hex(&secret)), &[])?;
-        let bytes = postcard::to_allocvec(&(st.group()?, secret, ticket, relays))?;
+        let me = self.device_id();
+        let (gid, owner) = {
+            let st = self.st.lock().unwrap();
+            let owner = st.admin()? == me;
+            if owner {
+                st.store
+                    .set_meta(&format!("invite:{}", hex(&secret)), &[])?;
+            } else {
+                ensure!(st.is_admin(&me)?, "only an admin can invite");
+                let addr = peer_addr(&st.store.peer(&st.admin()?)?).context("owner unknown")?;
+                ticket = EndpointTicket::new(addr).to_string();
+            }
+            (st.group()?, owner)
+        };
+        if !owner {
+            let secret_hash = *blake3::hash(&secret).as_bytes();
+            self.send_event(&None, EventBody::Invite { secret_hash })?;
+        }
+        let bytes = postcard::to_allocvec(&(gid, secret, ticket, relays))?;
         Ok(format!("{LINK}{}", BASE32_NOPAD.encode(&bytes)))
+    }
+
+    /// The owner and its co-admins (§5).
+    pub fn admins(&self) -> Result<Vec<[u8; 32]>> {
+        self.st.lock().unwrap().admins()
+    }
+
+    /// Owner only: makes the account `who` a co-admin or takes that back.
+    pub fn set_admin(&self, who: [u8; 32], on: bool) -> Result<()> {
+        let who = self.account_of(&who);
+        let mut admins = {
+            let st = self.st.lock().unwrap();
+            ensure!(
+                st.admin()? == self.device_id(),
+                "only the owner names admins"
+            );
+            st.admins()?.split_off(1)
+        };
+        admins.retain(|a| *a != who);
+        if on {
+            admins.push(who);
+        }
+        self.send_event(&None, EventBody::Admins { admins })?;
+        Ok(())
     }
 
     /// One-time contact link (§4.2): base32(one-time secret, our ticket, relay URLs). Anyone may
@@ -1864,8 +1939,8 @@ impl Node {
             let (chat, t) = self.event(&target)?;
             let me = self.device_id();
             ensure!(
-                t.author_device == me || self.admin()? == me,
-                "only the author or the admin can delete for everyone"
+                t.author_device == me || self.st.lock().unwrap().is_admin(&me)?,
+                "only the author or an admin can delete for everyone"
             );
             self.send_event(&chat, EventBody::Delete { target })?;
         }
@@ -2038,7 +2113,8 @@ impl Node {
     fn apply_deletes(&self) -> Result<HashSet<EventId>> {
         let hist: Vec<_> = self.all_events()?.into_iter().map(|(_, e)| e).collect();
         let now = now_ms()?;
-        let admin = self.admin()?;
+        let admins = self.admins()?;
+        let admin = |d: &[u8; 32]| admins.contains(d) || admins.contains(&self.account_of(d));
         let author: HashMap<_, _> = hist.iter().map(|e| (e.id, e.author_device)).collect();
         let ids: HashSet<_> = hist
             .iter()
@@ -2046,7 +2122,7 @@ impl Node {
                 EventBody::Delete { target }
                     if author
                         .get(&target)
-                        .is_some_and(|a| *a == e.author_device || e.author_device == admin) =>
+                        .is_some_and(|a| *a == e.author_device || admin(&e.author_device)) =>
                 {
                     Some(target)
                 }
@@ -3406,6 +3482,9 @@ impl Node {
         // `invite:` is empty while unused, else holds the joiner's device, its answer and the time:
         // that same device may ask again within INVITE_RETRY (a dropped last step).
         let key = format!("invite:{}", hex(&req.secret));
+        if st.store.meta(&key)?.is_none() && st.co_invite(&req.secret)? {
+            st.store.set_meta(&key, &[])?;
+        }
         match st.store.meta(&key)? {
             None => bail!("unknown or used invite"),
             Some(v) if !v.is_empty() => {

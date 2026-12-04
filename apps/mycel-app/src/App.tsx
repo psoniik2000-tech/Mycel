@@ -43,7 +43,7 @@ type CallSignal = { id: string; space: string; action: "offer" | "accept" | "rej
 type CallSession = { id: string; waiting_ms: number | null };
 const CALL_WAIT_MS = 180_000;
 type Active = { id: string; space: string; video: boolean; started: number; peers: string[]; chat: string; rejectedInvite?: CallSignal };
-type Member = { id: string; me: boolean; admin: boolean; name: string | null; avatar: string; color: number | null; link: "direct" | "relay" | null; online: boolean; seen: number | null; hidden: boolean; removed: boolean };
+type Member = { id: string; me: boolean; admin: boolean; owner: boolean; name: string | null; avatar: string; color: number | null; link: "direct" | "relay" | null; online: boolean; seen: number | null; hidden: boolean; removed: boolean };
 type ChatRow = { id: string; name?: string | null; readOnly?: boolean; last: Msg | null; unread: number; muted: boolean; mention: boolean; pin: number | null; archived: boolean };
 type Space = { id: string; name: string; remembered: boolean; archiveOnly?: boolean };
 type MessageNotification = { space: string; chat: string; message: string };
@@ -2245,6 +2245,7 @@ function People(p: { members: Member[]; simple: boolean; onWrite: (id: string) =
   const [err, setErr] = createSignal("");
   const [copied, setCopied] = createSignal(false);
   const amAdmin = () => p.members.some((m) => m.me && m.admin);
+  const amOwner = () => p.members.some((m) => m.me && m.owner);
   const shown = () => p.members.filter((m) => !m.removed);
   // Verified members on this device: name (or short id) -> safety code; "!" = the key changed since.
   const vKey = `verified:${spaceId}`;
@@ -2338,6 +2339,9 @@ function People(p: { members: Member[]; simple: boolean; onWrite: (id: string) =
         <Show when={!p.simple && !amAdmin()}>
           <p class="muted small">Приглашать может только администратор</p>
         </Show>
+        <Show when={!p.simple && amAdmin() && !amOwner()}>
+          <p class="muted small">Вступление по вашей ссылке подтверждает создатель группы — он должен быть в сети</p>
+        </Show>
         <Show when={p.simple && !inv()}>
           <p class="muted small">Покажите QR или отправьте ссылку человеку — когда он её примет, вы появитесь друг у друга в контактах</p>
           <div class="row">
@@ -2381,6 +2385,16 @@ function People(p: { members: Member[]; simple: boolean; onWrite: (id: string) =
                 <Show when={status(m) === "ok"}> · проверен</Show></div>
               <Show when={status(m) === "changed"}><div class="error">Ключ сменился (новое устройство?) — проверьте код безопасности заново</div></Show>
             </div>
+            <Show when={!m.me && amOwner() && !p.simple}>
+              <button class="small" onClick={async (e) => {
+                e.stopPropagation();
+                try {
+                  await invoke("set_admin", { id: m.id, on: !m.admin });
+                } catch (x) {
+                  setErr(errText(x));
+                }
+              }}>{m.admin ? "Снять админа" : "Сделать админом"}</button>
+            </Show>
             <Show when={!m.me}>
               <button class="icon" onClick={(e) => (e.stopPropagation(), openSafe(m), e.currentTarget.closest(".scroll")?.scrollTo({ top: 0, behavior: motionEnabled() ? "smooth" : "auto" }))} title="Код безопасности">
                 {status(m) === "changed" ? <ShieldAlert size={20} /> : <ShieldCheck size={20} />}
