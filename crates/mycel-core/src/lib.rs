@@ -118,12 +118,17 @@ fn chat_from(k: &[u8]) -> Chat {
 // (a space member's, or a contact's: a pair group with its own space id, §4.2).
 struct State {
     history_changed: bool,
+    /// Set by `close`: a message still queued then must not write MLS rows over a reopened node's.
+    closed: bool,
     store: Store,
     mls: Mls,
 }
 
 impl State {
     fn save_mls(&self) -> Result<()> {
+        if self.closed {
+            bail!("node closed");
+        }
         self.mls.persist(|put, del| self.store.mls_write(put, del))
     }
 
@@ -699,6 +704,7 @@ impl Node {
         };
         let st = State {
             history_changed: false,
+            closed: false,
             mls: Mls::new(&key, vec![], &[])?,
             store,
         };
@@ -2648,6 +2654,7 @@ impl Node {
     }
 
     pub async fn close(&self) {
+        self.st.lock().unwrap().closed = true;
         let _ = std::fs::remove_dir_all(self.dir.join("view"));
         self.net.close().await;
         // Releases the blob database lock, so the same folder can be opened again.
