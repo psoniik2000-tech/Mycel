@@ -82,6 +82,9 @@ jobs:
           export RANLIB_armv7_linux_androideabi="$RANLIB_aarch64_linux_android"
           # whisper-rs: its bundled bindings fit 64-bit Linux/Android, so no libclang is needed.
           export WHISPER_DONT_GENERATE_BINDINGS=1
+          # GGML_NATIVE=OFF alone leaves plain ARMv8 (no dot product / fp16): several times slower.
+          # ARMv8.2 = phones from ~2018 on (Snapdragon 845+); whisper is not built for 32-bit ARM.
+          export GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
           npx tauri android build --apk --target aarch64 armv7
       - uses: actions/upload-artifact@v4
         with:

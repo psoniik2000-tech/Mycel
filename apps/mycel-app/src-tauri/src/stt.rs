@@ -142,9 +142,17 @@ mod whisper {
             .create_state()
             .map_err(|e| e.to_string())?;
         let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        p.set_language(Some("auto"));
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        // "auto" runs the encoder twice (detect, then transcribe): the app's speech is Russian.
+        p.set_language(Some("ru"));
+        // Phones: only the big cores help, the little ones slow the whole step down.
+        let max = if cfg!(target_os = "android") { 4 } else { 8 };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(max));
         p.set_n_threads(threads as i32);
+        // A short note needs a short window: the encoder costs ~ its length (1500 = 30 s).
+        let secs = pcm.len() / 16000;
+        if secs < 28 {
+            p.set_audio_ctx(((secs + 2) * 50) as i32);
+        }
         p.set_print_progress(false);
         p.set_print_realtime(false);
         p.set_print_special(false);
