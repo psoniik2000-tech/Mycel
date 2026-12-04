@@ -3243,6 +3243,10 @@ impl Node {
                 .await?
                 .text()
                 .await?;
+            // Closed meanwhile (reopened elsewhere): leave the seq, the next open pulls these again.
+            if self.st.lock().unwrap().closed {
+                bail!("node closed");
+            }
             // One envelope per line: "<seq> <base64 postcard>".
             let mut envs = vec![];
             let mut n = 0;
@@ -3275,11 +3279,12 @@ impl Node {
             } else if !envs.is_empty() {
                 tx.send(envs).await?;
             }
-            self.st
-                .lock()
-                .unwrap()
-                .store
-                .set_meta(key, &seq.to_le_bytes())?;
+            let st = self.st.lock().unwrap();
+            if st.closed {
+                bail!("node closed");
+            }
+            st.store.set_meta(key, &seq.to_le_bytes())?;
+            drop(st);
             if n < BOX_PAGE {
                 break;
             }
