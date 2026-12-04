@@ -2171,12 +2171,13 @@ impl Node {
         Ok(ids)
     }
 
-    /// Status of own messages (§7.4): 0 ⏱ nobody confirmed yet, 1 ✓ some other member device has it
+    /// Status of own messages (§7.4): 0 ⏱ nobody confirmed yet (only messages sent from this device;
+    /// one from my other device already left it, so it is at least ✓), 1 ✓ some other member device has it
     /// (Delivered receipt), 2 ✓✓ some other member device has read it (Read receipt). In a group chat ✓✓
     /// means "read by at least one", like 1:1.
     // shortcut: "has it" = a receipt up to an event with lamport >= ours; use per-author clocks if concurrent sends mislead it.
     pub fn statuses(&self, chat: &Chat) -> Result<Vec<(EventId, u8)>> {
-        let mine = self.mine();
+        let (me, mine) = (self.device_id(), self.mine());
         let hist = self.history(chat)?;
         let lamport: HashMap<_, _> = hist.iter().map(|e| (e.id, e.lamport)).collect();
         let hidden = self.hides_reads(chat);
@@ -2202,7 +2203,7 @@ impl Node {
                 let has = |s: Option<u64>| s.is_some_and(|l| l >= e.lamport);
                 let s = if has(read) {
                     2
-                } else if has(delivered) || self.was_stored(&e.id) {
+                } else if has(delivered) || e.author_device != me || self.was_stored(&e.id) {
                     1
                 } else {
                     0

@@ -111,3 +111,24 @@ async fn two_devices_one_contact() {
         n.close().await;
     }
 }
+
+/// A message written on my other device is not «unsent» here: it already left that device.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_message_from_other_device_is_sent() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = vec![];
+    for (i, d) in dirs.iter().enumerate() {
+        nodes.push(
+            Node::open(d.path(), &format!("p{i}"), &Opts::default())
+                .await
+                .unwrap()
+                .0,
+        );
+    }
+    let (a, b) = (&nodes[0], &nodes[1]);
+    a.create_space().unwrap();
+    b.join(&a.device_invite().await.unwrap()).await.unwrap();
+    let m = a.send_text(&None, "с телефона", None).unwrap();
+    until("synced", || texts(b, &None) == ["с телефона"]).await;
+    assert!(b.statuses(&None).unwrap().contains(&(m.id, 1)));
+}
