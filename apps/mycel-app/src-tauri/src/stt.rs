@@ -26,7 +26,7 @@ const BASE: File = (
     "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
     59707625,
 );
-/// Stored as `gigaam/model.int8.onnx` + `gigaam/vocab.txt`: the names transcribe-rs looks for.
+/// Stored as `gigaam/model.int8.onnx` + `gigaam/vocab.txt`.
 const GIGA_FILES: [(&str, &str, &str, u64); 2] = [
     (
         "v3_e2e_ctc.int8.onnx",
@@ -203,12 +203,17 @@ use whisper::run;
 mod whisper {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
-    use transcribe_rs::onnx::{Quantization, gigaam};
     use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
     /// Loaded once (a second or two), dropped when the model is deleted or another one is chosen.
     pub static CTX: Mutex<Option<(PathBuf, WhisperContext)>> = Mutex::new(None);
-    pub static GIGA: Mutex<Option<gigaam::GigaAMModel>> = Mutex::new(None);
+    pub static GIGA: Mutex<Option<Giga>> = Mutex::new(None);
+
+    // Phones: only the big cores help, the little ones slow the whole step down.
+    fn threads() -> usize {
+        let max = if cfg!(target_os = "android") { 4 } else { 8 };
+        std::thread::available_parallelism().map_or(4, |n| n.get().min(max))
+    }
 
     pub fn run(
         dir: &Path,
@@ -243,10 +248,7 @@ mod whisper {
         let lang = if auto { "en" } else { "ru" };
         let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         p.set_language(Some(lang));
-        // Phones: only the big cores help, the little ones slow the whole step down.
-        let max = if cfg!(target_os = "android") { 4 } else { 8 };
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(max));
-        p.set_n_threads(threads as i32);
+        p.set_n_threads(threads() as i32);
         // A short note needs a short window: the encoder costs ~ its length (1500 = 30 s).
         let secs = pcm.len() / 16000;
         if secs < 28 {
@@ -287,7 +289,7 @@ mod whisper {
     ) -> Result<Option<String>, String> {
         let mut g = GIGA.lock().unwrap();
         if g.is_none() {
-            let m = gigaam::GigaAMModel::load(&dir.join("gigaam"), &Quantization::Int8)
+            let m = Giga::load(&dir.join("gigaam"))
                 .map_err(|e| format!("Модель не загрузилась: {e}"))?;
             *g = Some(m);
         }
@@ -306,10 +308,8 @@ mod whisper {
                     .unwrap()
                     + S / 20
             };
-            let r = g
-                .transcribe_with(&pcm[at..end], &gigaam::GigaAMParams::default())
-                .map_err(|e| e.to_string())?;
-            let t = r.text.trim();
+            let t = g.text(&pcm[at..end]).map_err(|e| e.to_string())?;
+            let t = t.trim();
             if at == 0 {
                 let n = |f: fn(&char) -> bool| t.chars().filter(f).count();
                 if n(char::is_ascii_alphabetic) > n(|c| c.is_alphabetic() && !c.is_ascii()) {
@@ -326,6 +326,105 @@ mod whisper {
             progress(&text, (at * 100 / pcm.len()) as i32);
         }
         Ok(Some(text))
+    }
+
+    const N_FFT: usize = 320;
+    const BINS: usize = N_FFT / 2 + 1;
+    const MELS: usize = 64;
+
+    /// GigaAM v3 e2e CTC: log-mel features as gigaam.preprocess makes them (64 HTK mels up to
+    /// 8 kHz, 320-sample periodic Hann window, hop 160, no centering), greedy CTC over the vocab.
+    pub struct Giga {
+        session: ort::session::Session,
+        vocab: Vec<String>,
+        fb: Vec<[f32; BINS]>,
+        cos: Vec<f32>,
+    }
+
+    impl Giga {
+        fn load(dir: &Path) -> Result<Self, String> {
+            let es = |e: ort::Error| e.to_string();
+            let session = ort::session::Session::builder()
+                .map_err(es)?
+                .with_intra_threads(threads())
+                .map_err(|e| e.to_string())?
+                .commit_from_file(dir.join("model.int8.onnx"))
+                .map_err(es)?;
+            let vocab = std::fs::read_to_string(dir.join("vocab.txt"))
+                .map_err(|e| e.to_string())?
+                .lines()
+                .map(|l| l.rsplit_once(' ').map_or(l, |(t, _)| t).replace('▁', " "))
+                .collect();
+            let mel = |f: f32| 2595.0 * (1.0 + f / 700.0).log10();
+            let hz = |m: f32| 700.0 * (10f32.powf(m / 2595.0) - 1.0);
+            let pts: Vec<f32> = (0..MELS + 2)
+                .map(|i| hz(mel(8000.0) * i as f32 / (MELS + 1) as f32))
+                .collect();
+            let fb = (0..MELS)
+                .map(|m| {
+                    std::array::from_fn(|k| {
+                        let f = k as f32 * 8000.0 / (BINS - 1) as f32;
+                        let down = (f - pts[m]) / (pts[m + 1] - pts[m]);
+                        let up = (pts[m + 2] - f) / (pts[m + 2] - pts[m + 1]);
+                        down.min(up).max(0.0)
+                    })
+                })
+                .collect();
+            let cos = (0..N_FFT)
+                .map(|i| (std::f32::consts::TAU * i as f32 / N_FFT as f32).cos())
+                .collect();
+            Ok(Self {
+                session,
+                vocab,
+                fb,
+                cos,
+            })
+        }
+
+        fn text(&mut self, pcm: &[f32]) -> ort::Result<String> {
+            if pcm.len() < N_FFT {
+                return Ok(String::new());
+            }
+            let t = (pcm.len() - N_FFT) / 160 + 1;
+            let mut x = vec![0f32; MELS * t];
+            let (mut w, mut pw) = ([0f32; N_FFT], [0f32; BINS]);
+            for f in 0..t {
+                for (n, w) in w.iter_mut().enumerate() {
+                    *w = pcm[f * 160 + n] * (0.5 - 0.5 * self.cos[n]);
+                }
+                for (k, p) in pw.iter_mut().enumerate() {
+                    let (mut re, mut im) = (0f32, 0f32);
+                    for (n, v) in w.iter().enumerate() {
+                        let i = k * n % N_FFT;
+                        re += v * self.cos[i];
+                        im += v * self.cos[(i + N_FFT * 3 / 4) % N_FFT];
+                    }
+                    *p = re * re + im * im;
+                }
+                for (m, fb) in self.fb.iter().enumerate() {
+                    let e: f32 = fb.iter().zip(&pw).map(|(a, b)| a * b).sum();
+                    x[m * t + f] = e.clamp(1e-9, 1e9).ln();
+                }
+            }
+            use ort::value::Tensor;
+            let out = self.session.run(ort::inputs![
+                "features" => Tensor::from_array(([1, MELS, t], x))?,
+                "feature_lengths" => Tensor::from_array(([1], vec![t as i64]))?,
+            ])?;
+            let (shape, lp) = out[0].try_extract_tensor::<f32>()?;
+            let (mut s, mut prev) = (String::new(), usize::MAX);
+            for row in lp.chunks(shape[2] as usize) {
+                let i = (0..row.len())
+                    .max_by(|&a, &b| row[a].total_cmp(&row[b]))
+                    .unwrap();
+                // 0 is <unk>, the last one <blk>.
+                if i != prev && i != 0 && i + 1 != row.len() {
+                    s.push_str(&self.vocab[i]);
+                }
+                prev = i;
+            }
+            Ok(s)
+        }
     }
 }
 

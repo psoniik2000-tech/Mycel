@@ -30,9 +30,8 @@ tokio.workspace = true
 # Voice → text (whisper.cpp, built by cmake; GigaAM on prebuilt ONNX Runtime). Not on 32-bit ARM phones.
 [target.'cfg(any(windows, target_arch = "aarch64"))'.dependencies]
 whisper-rs = "0.16"
-transcribe-rs = { version = "0.3.12", default-features = false, features = ["onnx"] }
-# transcribe-rs 0.3.12 does not build with ort rc.13+.
-ort = "=2.0.0-rc.12"
+# Without default "copy-dylibs": its build step fails with cargo's new build-dir layout.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
