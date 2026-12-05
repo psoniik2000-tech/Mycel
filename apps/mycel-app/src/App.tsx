@@ -3355,15 +3355,30 @@ function Chat(p: {
         {(mn) => {
           const head = () => headOf(mn().m), ids = () => itemsOf(mn().m).map((x) => x.id);
           const pinnedOne = () => itemsOf(mn().m).find((x) => x.pinned);
+          const [allEmo, setAllEmo] = createSignal(false);
+          const react = (e: string) => (useEmoji(e), act(invoke("react", { id: head().id, emoji: e })));
           return (
           <div class="overlay" classList={{ leaving: menuLeaving() }} onClick={() => setMenu(undefined)} onContextMenu={(e) => (e.preventDefault(), setMenu(undefined))}>
             <div class="menu" style={at(mn(), 210, 350)}>
               <Show when={!p.readOnly}>
               <div class="emojis">
                 <For each={["👍", "❤️", "😂", "😮", "😢", "🔥"]}>
-                  {(e) => <button onClick={() => act(invoke("react", { id: head().id, emoji: e }))}><Emoji e={e} /></button>}
+                  {(e) => <button onClick={() => react(e)}><Emoji e={e} /></button>}
                 </For>
+                <button title="Все эмодзи" onClick={(e) => (e.stopPropagation(), setAllEmo(!allEmo()))}><Plus size={18} /></button>
               </div>
+              <Show when={allEmo()}>
+                <div class="emoji-grid react-grid">
+                  <For each={[...new Set([...recentEmoji(), ...EMOJI.flatMap(([, l]) => l.split(" "))])]}>
+                    {(e) => <button onClick={() => react(e)}><Emoji e={e} /></button>}
+                  </For>
+                </div>
+              </Show>
+              <Show when={reactionsOf(mn().m).length}>
+                <div class="reactors">
+                  <For each={reactionsOf(mn().m)}>{([e, { who }]) => <div><Emoji e={e} /> {who.map(name).join(", ")}</div>}</For>
+                </div>
+              </Show>
               <button onClick={() => startReply(head())}><Reply size={16} /> Ответить</button>
               <Show when={mn().m.mine && !head().sticker && !head().poll}><button onClick={() => startEdit(head())}><Pencil size={16} /> Редактировать</button></Show>
               <button onClick={() => act(invoke("pin", { id: (pinnedOne() ?? head()).id, pinned: !pinnedOne() }))}>

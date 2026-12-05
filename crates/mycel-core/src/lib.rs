@@ -1909,7 +1909,7 @@ impl Node {
     pub fn edit(&self, target: EventId, text: &str) -> Result<Event> {
         let (chat, t) = self.event(&target)?;
         ensure!(
-            t.author_device == self.device_id()
+            self.account_of(&t.author_device) == self.account()
                 && matches!(
                     t.body.msg(),
                     EventBody::Text { .. } | EventBody::Media { .. }
@@ -1932,7 +1932,8 @@ impl Node {
             let (chat, t) = self.event(&target)?;
             let me = self.device_id();
             ensure!(
-                t.author_device == me || self.st.lock().unwrap().is_admin(&me)?,
+                self.account_of(&t.author_device) == self.account()
+                    || self.st.lock().unwrap().is_admin(&me)?,
                 "only the author or an admin can delete for everyone"
             );
             self.send_event(&chat, EventBody::Delete { target })?;
@@ -1973,8 +1974,8 @@ impl Node {
     /// Toggles own reaction `emoji` on a message: the same one again takes it back.
     pub fn react(&self, target: EventId, emoji: &str) -> Result<Event> {
         let chat = self.event(&target)?.0;
-        let me = self.device_id();
-        let remove = reactions(&self.history(&chat)?)
+        let me = self.account();
+        let remove = reactions(&self.history(&chat)?, |d| self.account_of(d))
             .get(&target)
             .is_some_and(|r| r.iter().any(|(e, who)| e == emoji && who.contains(&me)));
         let emoji = emoji.into();
@@ -2159,9 +2160,11 @@ impl Node {
             .iter()
             .filter_map(|e| match e.body {
                 EventBody::Delete { target }
-                    if author
-                        .get(&target)
-                        .is_some_and(|a| *a == e.author_device || admin(&e.author_device)) =>
+                    if author.get(&target).is_some_and(|a| {
+                        *a == e.author_device
+                            || admin(&e.author_device)
+                            || self.account_of(a) == self.account_of(&e.author_device)
+                    }) =>
                 {
                     Some(target)
                 }
@@ -3660,14 +3663,20 @@ fn peer_addr(p: &[u8]) -> Option<EndpointAddr> {
 
 /// A chat message shown to the user (has delivery ticks and receipts).
 /// What edits and pins say over a history: the latest text of each edited message (its
-/// author's edits only) and the pinned messages, oldest pin first.
-pub fn edits_and_pins(hist: &[Event]) -> (HashMap<EventId, String>, Vec<EventId>) {
+/// author's edits only, from any device of its account per `owner`) and the pinned messages,
+/// oldest pin first.
+pub fn edits_and_pins(
+    hist: &[Event],
+    owner: impl Fn(&DeviceId) -> DeviceId,
+) -> (HashMap<EventId, String>, Vec<EventId>) {
     let author: HashMap<_, _> = hist.iter().map(|e| (e.id, e.author_device)).collect();
     let (mut edits, mut pins) = (HashMap::new(), vec![]);
     for e in hist {
         match &e.body {
             EventBody::Edit { target, new_text }
-                if author.get(target) == Some(&e.author_device) =>
+                if author
+                    .get(target)
+                    .is_some_and(|a| owner(a) == owner(&e.author_device)) =>
             {
                 edits.insert(*target, new_text.clone());
             }
@@ -3722,11 +3731,15 @@ pub fn links(hist: &[Event]) -> HashMap<EventId, LinkPreview> {
     out
 }
 
-/// The reactions on one message: each emoji (in the order first set) with who set it.
+/// The reactions on one message: each emoji (in the order first set) with who set it (accounts).
 pub type Reactions = Vec<(String, Vec<DeviceId>)>;
 
-/// Reactions over a history, per message.
-pub fn reactions(hist: &[Event]) -> HashMap<EventId, Reactions> {
+/// Reactions over a history, per message; `owner` maps a device to its account, so a person's
+/// devices count once and either takes the reaction back.
+pub fn reactions(
+    hist: &[Event],
+    owner: impl Fn(&DeviceId) -> DeviceId,
+) -> HashMap<EventId, Reactions> {
     let known: HashSet<_> = hist.iter().map(|e| e.id).collect();
     let mut out: HashMap<EventId, Reactions> = HashMap::new();
     for e in hist {
@@ -3750,10 +3763,10 @@ pub fn reactions(hist: &[Event]) -> HashMap<EventId, Reactions> {
                 slots.len() - 1
             }
         };
-        let who = &mut slots[i].1;
-        who.retain(|d| *d != e.author_device);
+        let (who, me) = (&mut slots[i].1, owner(&e.author_device));
+        who.retain(|d| *d != me);
         if !remove {
-            who.push(e.author_device);
+            who.push(me);
         }
     }
     for slots in out.values_mut() {

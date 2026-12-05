@@ -410,6 +410,10 @@ button.del { color: var(--danger); }
 .menu button.del svg { color: inherit; }
 .menu .emojis { display: flex; justify-content: space-between; padding: 0 6px 4px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
 .menu .emojis button { padding: 6px; font-size: 18px; }
+.menu .emoji-grid.react-grid { height: 180px; grid-template-columns: repeat(auto-fill, minmax(34px, 1fr)); border-bottom: 1px solid var(--line); margin-bottom: 6px; }
+.menu .react-grid button { justify-content: center; padding: 4px; font-size: 20px; height: 34px; border-radius: 8px; }
+.menu .reactors { padding: 0 16px 6px; border-bottom: 1px solid var(--line); margin-bottom: 6px; font-size: 13px; color: var(--muted); max-height: 96px; overflow-y: auto; }
+.menu .reactors div { padding: 2px 0; }
 .reacts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .reacts button { padding: 1px 8px; border-radius: 12px; font-size: 13px; border: 1px solid var(--line); background: none; }
 .reacts button.on { border-color: var(--accent); }

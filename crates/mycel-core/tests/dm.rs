@@ -100,7 +100,10 @@ async fn names_and_private_chat_closed_to_third() {
     until(|| texts(a, &kb).len() == 2).await;
     a.edit(hi.id, "тайна для Бори").unwrap();
     until(|| {
-        edits_and_pins(&b.history(&ka).unwrap()).0.get(&hi.id) == Some(&"тайна для Бори".into())
+        edits_and_pins(&b.history(&ka).unwrap(), |d| *d)
+            .0
+            .get(&hi.id)
+            == Some(&"тайна для Бори".into())
     })
     .await;
     let open = a.send_text(&None, "всем", None).unwrap();

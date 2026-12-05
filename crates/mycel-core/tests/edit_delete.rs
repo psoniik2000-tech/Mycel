@@ -25,18 +25,27 @@ async fn edit_delete_pin_between_two_nodes() {
     let m = a.send_text(&None, "helo", None).unwrap();
     until(|| has(&b, m.id)).await;
     a.edit(m.id, "hello").unwrap();
-    until(|| edits_and_pins(&b.history(&None).unwrap()).0.get(&m.id) == Some(&"hello".into()))
-        .await;
+    until(|| {
+        edits_and_pins(&b.history(&None).unwrap(), |d| *d)
+            .0
+            .get(&m.id)
+            == Some(&"hello".into())
+    })
+    .await;
     assert!(b.edit(m.id, "hijack").is_err());
     let r = b.send_text(&None, "re", Some(m.id)).unwrap();
     until(|| has(&a, r.id)).await;
 
     // Pin.
     b.pin(m.id, true).unwrap();
-    until(|| edits_and_pins(&a.history(&None).unwrap()).1 == vec![m.id]).await;
+    until(|| edits_and_pins(&a.history(&None).unwrap(), |d| *d).1 == vec![m.id]).await;
 
     // Reaction; the same one again takes it back.
-    let r_of = |n: &Node| reactions(&n.history(&None).unwrap()).get(&m.id).cloned();
+    let r_of = |n: &Node| {
+        reactions(&n.history(&None).unwrap(), |d| *d)
+            .get(&m.id)
+            .cloned()
+    };
     b.react(m.id, "👍").unwrap();
     until(|| r_of(&a) == Some(vec![("👍".into(), vec![b.device_id()])])).await;
     b.react(m.id, "👍").unwrap();

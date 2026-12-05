@@ -792,12 +792,12 @@ impl<'a> Ctx<'a> {
         chat: &str,
         profiles: &'a HashMap<[u8; 32], mycel_core::Profile>,
     ) -> Self {
-        let (edits, pins) = edits_and_pins(hist);
+        let (edits, pins) = edits_and_pins(hist, |d| n.account_of(d));
         Ctx {
             calls: calls(n, hist, chat),
             edits,
             pins,
-            reactions: reactions(hist),
+            reactions: reactions(hist, |d| n.account_of(d)),
             links: mycel_core::links(hist),
             polls: mycel_core::polls(hist),
             by_id: hist.iter().map(|e| (e.id, e)).collect(),

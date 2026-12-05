@@ -1,5 +1,5 @@
 use mycel_core::mycel_proto::EventBody;
-use mycel_core::{Node, Opts};
+use mycel_core::{Node, Opts, edits_and_pins, reactions};
 use std::time::Duration;
 
 async fn until(what: &str, cond: impl Fn() -> bool) {
@@ -70,10 +70,10 @@ async fn two_devices_one_contact() {
     .await;
 
     // From B into the same chat; C's answer reaches both devices.
-    b.send_text(&kc, "с компьютера", None).unwrap();
+    let pc = b.send_text(&kc, "с компьютера", None).unwrap();
     until("5", || texts(c, &ka) == ["до привязки", "с компьютера"]).await;
     until("6", || texts(a, &kc) == ["до привязки", "с компьютера"]).await;
-    c.send_text(&ka, "вижу", None).unwrap();
+    let seen = c.send_text(&ka, "вижу", None).unwrap();
     until("7", || {
         texts(a, &kc).last().map(String::as_str) == Some("вижу")
     })
@@ -82,6 +82,28 @@ async fn two_devices_one_contact() {
         texts(b, &kc).last().map(String::as_str) == Some("вижу")
     })
     .await;
+
+    // A edits and deletes what B wrote; a reaction from B is taken back on A: one person.
+    a.edit(pc.id, "с ноутбука").unwrap();
+    until("edit", || {
+        edits_and_pins(&c.history(&ka).unwrap(), |d| c.account_of(d))
+            .0
+            .get(&pc.id)
+            == Some(&"с ноутбука".into())
+    })
+    .await;
+    let r_of =
+        |n: &Node, k| reactions(&n.history(k).unwrap(), |d| n.account_of(d)).remove(&seen.id);
+    b.react(seen.id, "👍").unwrap();
+    until("react", || {
+        r_of(c, &ka) == Some(vec![("👍".into(), vec![a.device_id()])])
+    })
+    .await;
+    until("react on a", || r_of(a, &kc).is_some()).await;
+    a.react(seen.id, "👍").unwrap();
+    until("unreact", || r_of(c, &ka).is_none()).await;
+    a.delete(pc.id, true).unwrap();
+    until("delete", || texts(c, &ka) == ["до привязки", "вижу"]).await;
 
     // Read on B clears the unread on A.
     until("9", || !a.unread(&kc).unwrap().is_empty()).await;
