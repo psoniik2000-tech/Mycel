@@ -3,7 +3,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { ask, message, open, save } from "@tauri-apps/plugin-dialog";
+import { ask, message, open, save, save as saveFile } from "@tauri-apps/plugin-dialog";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import {
   ArrowLeft, Bell, BellOff, EllipsisVertical, Camera, Check, CheckCheck, ChevronDown, ChevronUp, CircleCheck, Clock, Contact, Copy, Forward, Hash, Link, Lock as LockIcon, LogOut, MessageCircle, Mic, MicOff, Paperclip, Pencil, Phone, PhoneMissed, PhoneOff, Pin, PinOff, Plus, Reply, Search, Send,
@@ -903,6 +903,24 @@ function RelaySettings(p: { space: Space }) {
     setUrl("");
     save([...list(), u]);
   };
+  const [packMsg, setPackMsg] = createSignal("");
+  let packPicker!: HTMLInputElement;
+  const exportPack = async () => {
+    const to = android ? null : await saveFile({ defaultPath: "mycel.mycelpack", filters: [{ name: "mycelpack", extensions: ["mycelpack"] }] });
+    if (!to && !android) return;
+    invoke<string>("export_pack", { to }).then((path) => setPackMsg(`Сохранено: ${path}`), (e) => setPackMsg(errText(e)));
+  };
+  const importPack = async () => {
+    const f = packPicker.files?.[0];
+    packPicker.value = "";
+    if (!f) return;
+    try {
+      const n = await invoke<number>("import_pack", new Uint8Array(await f.arrayBuffer()));
+      setPackMsg(`Пакет принят (${n} шт.): новые сообщения появятся в чатах`);
+    } catch (e) {
+      setPackMsg(errText(e));
+    }
+  };
   return (
     <>
       <h3>Резервные серверы</h3>
@@ -949,6 +967,14 @@ function RelaySettings(p: { space: Space }) {
         <button class="primary" disabled={checking() || !targets().length} onClick={check}>{checking() ? "Проверяю…" : "Проверить серверы"}</button>
         <button onClick={() => save(DEFAULT_RELAYS)}>Вернуть список по умолчанию</button>
       </div>
+      <h3>Без сети</h3>
+      <p class="muted">Офлайн-пакет: сообщения этого {simple() ? "аккаунта" : "пространства"} одним файлом, зашифрованные как обычно. Передайте его флешкой или через другой мессенджер — получатель нажмёт «Импорт», и ему дойдёт то, что адресовано ему.</p>
+      <div class="actions">
+        <button onClick={exportPack}>Экспорт пакета</button>
+        <button onClick={() => packPicker.click()}>Импорт пакета</button>
+        <input ref={packPicker} type="file" hidden onChange={importPack} />
+      </div>
+      <Show when={packMsg()}><p class="muted">{packMsg()}</p></Show>
     </>
   );
 }

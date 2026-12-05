@@ -3829,6 +3829,24 @@ fn esc(s: &str) -> String {
 
 /// A chat as a readable HTML page, unencrypted, its downloaded media in `<name>_files` beside it.
 /// Returns the page's path.
+/// Offline packet (DESIGN §6, T7): the open space's stored envelopes (ciphertext) as a file to carry
+/// to a device without a network.
+#[tauri::command]
+async fn export_pack(st: State<'_, App>, to: Option<String>) -> R<String> {
+    let data = st.node()?.export_pack().map_err(err)?;
+    let given = to.is_some();
+    let out = out_path(to, &format!("mycel-{}.mycelpack", spaces::new_id()));
+    std::fs::write(&out, data).map_err(|e| e.to_string())?;
+    finish(&out, None, given)
+}
+
+/// An offline packet read in the WebView (raw body): new messages arrive as usual; returns the envelope count.
+#[tauri::command]
+async fn import_pack(st: State<'_, App>, request: tauri::ipc::Request<'_>) -> R<usize> {
+    let n = st.node()?;
+    n.import_pack(&body(&request)?).await.map_err(err)
+}
+
 #[tauri::command]
 async fn export_chat(st: State<'_, App>, chat: String, to: Option<String>) -> R<String> {
     let n = &st.node()?;
@@ -4041,6 +4059,8 @@ pub fn run() {
             has_phrase,
             phrase_words,
             export_chat,
+            export_pack,
+            import_pack,
             public_ip,
             anchor_check,
             anchor_port_free,

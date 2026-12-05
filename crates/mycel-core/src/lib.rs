@@ -82,6 +82,9 @@ pub struct Opts {
     pub mailbox: Option<String>,
 }
 
+/// First bytes of an offline packet file (`export_pack`).
+const PACK_MAGIC: &[u8] = b"MYCELPK1";
+
 /// A chat: `None` is the space chat, `Some(device)` the 1:1 chat with that member (§17).
 pub type Chat = Option<[u8; 32]>;
 
@@ -2982,6 +2985,39 @@ impl Node {
             }
         }
         out
+    }
+
+    /// Offline packet (§6, T7): every stored envelope, MLS ciphertext as on the wire, in one file to
+    /// carry to a device that has no network. Its owner takes what is theirs with `import_pack`.
+    // shortcut: all stored envelopes, not only unconfirmed ones; filter by receipts if files get big.
+    pub fn export_pack(&self) -> Result<Vec<u8>> {
+        let mut envs = vec![];
+        for (_, data) in self.st.lock().unwrap().store.envelopes()? {
+            envs.push(postcard::from_bytes::<Envelope>(&data)?);
+        }
+        let mut out = PACK_MAGIC.to_vec();
+        out.extend(postcard::to_allocvec(&envs)?);
+        Ok(out)
+    }
+
+    /// Takes an offline packet like a mailbox pull: new messages arrive as events, the rest is skipped.
+    /// Returns how many envelopes the file held.
+    pub async fn import_pack(&self, data: &[u8]) -> Result<usize> {
+        let body = data
+            .strip_prefix(PACK_MAGIC)
+            .context("not a Mycel offline packet")?;
+        let mut envs: Vec<Envelope> = postcard::from_bytes(body)?;
+        envs.sort_by_key(|e| e.epoch);
+        let n = envs.len();
+        // One batch per queue slot: a big packet does not hold the queue for long.
+        for chunk in envs.chunks(64) {
+            self.box_tx
+                .send(chunk.to_vec())
+                .await
+                .ok()
+                .context("node closed")?;
+        }
+        Ok(n)
     }
 
     /// Envelopes pulled from the mailbox (MLS authenticates them; no peer to check).
