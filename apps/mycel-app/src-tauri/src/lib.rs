@@ -3903,6 +3903,9 @@ pub fn run() {
                 shown(w.app_handle(), false);
             }
         });
+    // Signed updates (`latest.json` of the newest release, update.rs).
+    #[cfg(windows)]
+    let b = b.plugin(tauri_plugin_updater::Builder::new().build());
     b.plugin(tauri_plugin_dialog::init())
         // mycel://join/… links; a second launch hands them over through single-instance.
         .plugin(tauri_plugin_deep_link::init())

@@ -76,7 +76,11 @@ jobs:
           echo "$KEY" | base64 -d > $RUNNER_TEMP/mycel.jks
           printf 'storeFile=%s\nkeyAlias=%s\npassword=%s\n' "$RUNNER_TEMP/mycel.jks" "$ALIAS" "$PASS" > src-tauri/gen/android/keystore.properties
       # openssl-src (vendored, for sqlcipher) calls <target>-ranlib, which the NDK no longer ships.
-      - run: |
+      # Signing key: bundle.createUpdaterArtifacts is set for the Windows updater.
+      - env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           export RANLIB_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib"
           export RANLIB_armv7_linux_androideabi="$RANLIB_aarch64_linux_android"

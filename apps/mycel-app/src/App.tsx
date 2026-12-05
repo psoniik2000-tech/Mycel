@@ -530,7 +530,10 @@ export default function App() {
     if (status()?.current === c.space) void invoke("call_reject", { id: c.id, space: c.space }).catch(() => {});
   };
   onMount(() => {
-    checkUpdate().then(setRelease, () => {});
+    const autoCheck = () => { if (autoUpdate()) checkUpdate().then(setRelease, () => {}); };
+    autoCheck();
+    const daily = setInterval(autoCheck, 86_400_000);
+    onCleanup(() => clearInterval(daily));
     const ready = start();
     const subscribed = onOpenUrl((urls) => ready.then(() => invited(urls)));
     onCleanup(() => void subscribed.then((unlisten) => unlisten()).catch(() => {}));
@@ -1010,6 +1013,9 @@ type Release = { version: string; url: string };
 const [release, setRelease] = createSignal<Release | null>(null);
 const [progress, setProgress] = createSignal<number | null>(null); // % while the installer downloads
 const checkUpdate = () => invoke<Release | null>("update_check");
+// «Проверять обновления»: at start and once a day.
+const [autoUpdate, setAutoUpdateSig] = createSignal(localStorage.getItem("update_auto") !== "0");
+const setAutoUpdate = (on: boolean) => { localStorage.setItem("update_auto", on ? "1" : "0"); setAutoUpdateSig(on); };
 const installUpdate = async (r: Release) => {
   setProgress(0);
   const off = await listen<{ done: number; total: number }>("update-progress", (e) =>
@@ -1175,7 +1181,11 @@ function AppSettings() {
         </label>
         <p class="muted">Закрытие окна сворачивает Mycel в трей (значок у часов): сообщения и звонки продолжают приходить, уведомления показываются. Выйти полностью: правой кнопкой по значку → «Выйти». Когда Mycel полностью закрыт, новые сообщения придут при следующем запуске — {simple() ? "от отправителя или с сервера" : "от отправителя или от якоря"}.</p>
       </Show>
-      <Show when={release()} fallback={<button onClick={check}>Проверить обновления</button>}>
+      <label class="check">
+        <input type="checkbox" checked={autoUpdate()} onChange={(e) => setAutoUpdate(e.currentTarget.checked)} />
+        Проверять обновления
+      </label>
+      <Show when={release()} fallback={<button onClick={check}>Проверить сейчас</button>}>
         {(r) => (
           <button class="primary" disabled={progress() !== null} onClick={() => installUpdate(r())}>
             {progress() === null ? `Обновить до ${r().version}` : `Загрузка… ${progress()}%`}
