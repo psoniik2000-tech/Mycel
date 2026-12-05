@@ -66,7 +66,7 @@
 
 Обновление внутри приложения (`update.rs`, при запуске и раз в сутки, выключается в Настройках): Windows читает `latest.json` последнего релиза и проверяет подпись установщика ключом из `tauri.conf.json`; Android скачивает `Mycel-X.Y.Z-android.apk` и открывает системный установщик. Ключ подписи — `%USERPROFILE%\.mycel-updater-key` (копия в secrets `TAURI_SIGNING_PRIVATE_KEY[_PASSWORD]`); без него `tauri build` падает. При релизе:
 1. `$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw $HOME\.mycel-updater-key\mycel.key; $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = Get-Content -Raw $HOME\.mycel-updater-key\password.txt`, потом `npx tauri build`.
-2. `scripts\latest-json.ps1 X.Y.Z` → `latest.json` (параметр `-Target`, если cargo target не в корне репо).
+2. `powershell -ExecutionPolicy Bypass -File scripts\latest-json.ps1 X.Y.Z -Target <cargo target>` (из bash — прямые слэши: `C:/Mycel/target`) → `latest.json` в текущей папке; поле `notes` добавить вручную (по-русски). Ассет установщика — копия `Mycel_X.Y.Z_x64-setup.exe` под именем `Mycel-X.Y.Z-windows-setup.exe`. Для сборки нужны Strawberry perl в PATH и LLVM/INCLUDE (память local-installer-build).
 3. В релиз ассетами: `Mycel-X.Y.Z-windows-setup.exe` и `latest.json` — без него Windows-версии обновление не увидят.
 
 ### Android: как поставить на телефон
