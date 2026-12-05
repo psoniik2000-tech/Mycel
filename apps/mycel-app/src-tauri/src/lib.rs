@@ -44,6 +44,8 @@ struct Open {
     n0: bool,
     relays: Vec<String>,
     mailbox: Option<String>,
+    /// «Скрывать IP через Tor» was on when it opened.
+    tor: bool,
 }
 
 /// The anchor's relay server. Lives apart from the open space: a reopen (settings change, space
@@ -555,6 +557,7 @@ async fn open_bg(
         n0: list.n0,
         extra_relays: list.relays.clone(),
         mailbox: list.mailbox.clone(),
+        tor: tor_dir(root),
         ..Default::default()
     };
     let (node, rx) = tokio::time::timeout_at(end, Node::open(&spaces::dir(root, id), pw, &opts))
@@ -1451,6 +1454,7 @@ async fn unlock(
             .map_err(|_| format!("неверный адрес сервера: {r}"))?;
     }
     let root = data_dir(&app)?;
+    let tor = tor_dir(&root).is_some();
     let mut list = spaces::List::load(&root).map_err(|e| e.to_string())?;
     let id = match id {
         Some(id) => id,
@@ -1478,7 +1482,11 @@ async fn unlock(
             .map(|o| {
                 (
                     o.password.clone(),
-                    o.anchor == anchor && o.n0 == n0 && o.relays == relays && o.mailbox == mailbox,
+                    o.anchor == anchor
+                        && o.n0 == n0
+                        && o.relays == relays
+                        && o.mailbox == mailbox
+                        && o.tor == tor,
                     o.anchor.clone(),
                 )
             });
@@ -1499,7 +1507,12 @@ async fn unlock(
     // Back to the space whose call runs in the background: its node is still open.
     let bg = st.1.lock().unwrap().take_if(|o| o.id == id);
     if let Some(o) = bg {
-        if o.anchor == anchor && o.n0 == n0 && o.relays == relays && o.mailbox == mailbox {
+        if o.anchor == anchor
+            && o.n0 == n0
+            && o.relays == relays
+            && o.mailbox == mailbox
+            && o.tor == tor
+        {
             let admin = o.node.admin().is_ok();
             let archive = archive_only(&root, &id, &o.node)?;
             *st.0.lock().unwrap() = Some(o);
@@ -1544,6 +1557,7 @@ async fn unlock(
             keep_blobs: anchor.is_some(),
             extra_relays: relays.clone(),
             mailbox: mailbox.clone(),
+            tor: tor_dir(&root),
             ..Default::default()
         },
     )
@@ -1589,6 +1603,7 @@ async fn unlock(
         n0,
         relays,
         mailbox,
+        tor,
     });
     tauri::async_runtime::spawn(scheduled_loop(
         app.clone(),
@@ -2798,6 +2813,23 @@ fn set_open_chat(app: AppHandle, chat: String) {
 #[tauri::command]
 fn set_visible(app: AppHandle, v: bool) {
     shown(&app, v);
+}
+
+/// The Tor client's folder while «Скрывать IP через Tor» is on (off by default).
+fn tor_dir(root: &Path) -> Option<PathBuf> {
+    root.join("tor_on").exists().then(|| root.join("tor"))
+}
+
+/// Turns Tor on or off (`on` None: just tells); the UI then reopens the space to apply it.
+#[tauri::command]
+fn tor(app: AppHandle, on: Option<bool>) -> R<bool> {
+    let f = data_dir(&app)?.join("tor_on");
+    match on {
+        Some(true) => std::fs::write(&f, b"").map_err(|e| e.to_string())?,
+        Some(false) if f.exists() => std::fs::remove_file(&f).map_err(|e| e.to_string())?,
+        _ => {}
+    }
+    Ok(f.exists())
 }
 
 /// Settings → «Конфиденциальность».
@@ -4036,6 +4068,7 @@ pub fn run() {
         .manage(Visible(AtomicBool::new(true)))
         .manage(OpenChat(Mutex::default()))
         .invoke_handler(tauri::generate_handler![
+            tor,
             stt::stt_model,
             stt::stt_download,
             stt::stt_delete,

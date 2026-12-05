@@ -24,10 +24,25 @@ export function lastSeen(seen: number | null, hidden: boolean, now = Date.now())
 type Who = "everyone" | "contacts" | "nobody";
 type Privacy = { last_seen: Who; calls: Who; read_receipts: boolean; findable: boolean };
 
-export function PrivacySettings(p: { space: string }) {
+export function PrivacySettings(p: { space: string; reopen: () => Promise<unknown> }) {
   const [cur, setCur] = createSignal<Privacy>();
   const [err, setErr] = createSignal("");
+  const [tor, setTor] = createSignal<boolean>();
+  const [torBusy, setTorBusy] = createSignal(false);
   invoke<Privacy>("privacy").then(setCur, (e) => setErr(String(e)));
+  invoke<boolean>("tor", { on: null }).then(setTor, () => {});
+  const switchTor = async (on: boolean) => {
+    setErr("");
+    setTorBusy(true);
+    try {
+      setTor(await invoke<boolean>("tor", { on }));
+      await p.reopen();
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setTorBusy(false);
+    }
+  };
   const save = async (patch: Partial<Privacy>) => {
     const next = { ...cur()!, ...patch };
     setErr("");
@@ -69,6 +84,18 @@ export function PrivacySettings(p: { space: string }) {
           </For>
         </div>
         <p class="muted small">«Никто» — вас нет в поиске по имени. Добавить вас тогда можно по ссылке-приглашению. Собеседники со старой версией могут ещё находить вас.</p>
+      </Show>
+      <Show when={tor() !== undefined}>
+        <h3>Скрывать IP через Tor</h3>
+        <label class="check">
+          <input type="checkbox" checked={tor()} disabled={torBusy()} onChange={(e) => switchTor(e.currentTarget.checked)} />
+          {torBusy() ? "Переподключаюсь…" : "Весь трафик через Tor"}
+        </label>
+        <p class="muted small">
+          Собеседники и серверы не увидят ваш IP-адрес: связь идёт только через серверы-посредники по сети Tor, прямых соединений нет.
+          Цена — всё заметно медленнее: сообщения и файлы доходят дольше, звонки и видео могут заикаться или не соединяться, первое подключение — до минуты.
+          Если провайдер блокирует Tor (так бывает в России), связи не будет совсем — тогда выключите. Уведомления на Android и проверка обновлений идут как обычно. Выключите — всё вернётся как было.
+        </p>
       </Show>
       <Show when={err()}><p class="error">{err()}</p></Show>
     </>

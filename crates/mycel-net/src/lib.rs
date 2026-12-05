@@ -68,7 +68,19 @@ impl Net {
         relays: &[String],
         n0: bool,
     ) -> Result<(Self, Inbox, JoinInbox, ConnInbox)> {
-        let mut b = if n0 {
+        Self::bind_via(key, port, relays, n0, None).await
+    }
+
+    /// `bind`, with `proxy` (Tor, §6.4): relays only, reached through this HTTP proxy; no direct
+    /// UDP paths, address lookup or mDNS, so peers never learn our IP.
+    pub async fn bind_via(
+        key: SecretKey,
+        port: u16,
+        relays: &[String],
+        n0: bool,
+        proxy: Option<&str>,
+    ) -> Result<(Self, Inbox, JoinInbox, ConnInbox)> {
+        let mut b = if n0 && proxy.is_none() {
             Endpoint::builder(presets::N0)
         } else {
             Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(RelayMap::empty()))
@@ -81,7 +93,12 @@ impl Net {
             CALL_STATUS_ALPN.to_vec(),
             DIR_ALPN.to_vec(),
         ]);
-        if port != 0 {
+        if let Some(p) = proxy {
+            b = b
+                .clear_ip_transports()
+                .clear_address_lookup()
+                .proxy_url(p.parse::<RelayUrl>()?.into());
+        } else if port != 0 {
             b = b
                 .clear_ip_transports()
                 .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))?;
@@ -89,10 +106,11 @@ impl Net {
         let ep = b.bind().await?;
         // LAN peers found over mDNS (DESIGN.md §6.2): direct Wi-Fi path without internet or relay.
         // Best effort: no multicast (locked-down Wi-Fi) just means no LAN discovery.
-        match iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+        let mdns = iroh_mdns_address_lookup::MdnsAddressLookup::builder()
             .service_name("mycel")
-            .build(ep.id())
-        {
+            .build(ep.id());
+        match mdns {
+            _ if proxy.is_some() => {}
             Ok(mdns) => ep.address_lookup()?.add(mdns),
             Err(e) => eprintln!("mycel: mDNS off: {e}"),
         }

@@ -2316,7 +2316,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                     <AppSettings />
                   </Match>
                   <Match when={sub() === "Конфиденциальность"}>
-                    <PrivacySettings space={p.space.id} />
+                    <PrivacySettings space={p.space.id} reopen={() => reopen(p.space.id)} />
                   </Match>
                   <Match when={sub() === "Вход"}>
                     <LoginSettings space={p.space} refresh={p.refresh} />

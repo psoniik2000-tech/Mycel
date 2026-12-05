@@ -36,6 +36,7 @@ mod fcm;
 pub mod preview;
 mod privacy;
 mod serverbox;
+mod tor;
 pub use call::{AUDIO, Frame, KEY_REQUEST, LinkStats, VIDEO_DELTA, VIDEO_KEY};
 pub use mycel_crypto::safety_code;
 pub use mycel_net::RelayUrl;
@@ -80,6 +81,9 @@ pub struct Opts {
     /// several separated by spaces (the user's one first, then the main server's, §4.6):
     /// every envelope goes to each, each is pulled.
     pub mailbox: Option<String>,
+    /// «Скрывать IP через Tor»: the Tor client's folder; all traffic goes through Tor and
+    /// relays, no direct connections (§6.4). `None` = off.
+    pub tor: Option<std::path::PathBuf>,
 }
 
 /// First bytes of an offline packet file (`export_pack`).
@@ -660,10 +664,13 @@ fn tls_client(timeout: std::time::Duration) -> Result<reqwest::Client> {
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    Ok(reqwest::Client::builder()
+    let mut b = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
-        .timeout(timeout)
-        .build()?)
+        .timeout(timeout);
+    if let Some(p) = tor::proxy() {
+        b = b.proxy(reqwest::Proxy::all(p)?);
+    }
+    Ok(b.build()?)
 }
 
 impl Mailbox {
@@ -744,13 +751,16 @@ impl Node {
         let mut relays = st.relays()?;
         relays.extend(opts.own_relay.clone());
         relays.extend(opts.extra_relays.iter().cloned());
+        // Before the mailboxes' clients are made: they take the proxy then.
+        let proxy = tor::set(opts.tor.as_deref()).await?;
         let mailbox = opts
             .mailbox
             .iter()
             .flat_map(|m| m.split_whitespace())
             .map(Mailbox::new)
             .collect::<Result<Vec<_>>>()?;
-        let (net, mut inbox, joins, conns) = Net::bind(key, opts.port, &relays, opts.n0).await?;
+        let (net, mut inbox, joins, conns) =
+            Net::bind_via(key, opts.port, &relays, opts.n0, proxy.as_deref()).await?;
         let mut bopts = Options::new(&dir.join("blobs"));
         bopts.gc = Some(GcConfig {
             interval: std::time::Duration::from_secs(3600),
@@ -4825,6 +4835,81 @@ mod tests {
         net.online().await;
         assert!(net.relay_up());
         net.close().await;
+    }
+
+    /// Tor mode: relays only, dialed through the proxy (a relay on this PC directly, as Tor exits
+    /// do not reach it); no IP address of ours to hand out. Off: no proxy again.
+    #[tokio::test]
+    async fn tor_mode_reaches_peers_through_the_proxy_relay_only() {
+        use mycel_net::{Net, SecretKey};
+        let mut cfg = iroh_relay::server::ServerConfig::default();
+        cfg.relay = Some(iroh_relay::server::RelayConfig::new(([127, 0, 0, 1], 0)));
+        let relay = iroh_relay::server::Server::spawn(cfg).await.unwrap();
+        let url = format!("http://{}", relay.http_addr().unwrap());
+        let relays = std::slice::from_ref(&url);
+        let wait = std::time::Duration::from_secs(10);
+
+        // The relay is dialed through the proxy: a dead one keeps it offline.
+        let (dead, ..) = Net::bind_via(
+            SecretKey::generate(),
+            0,
+            relays,
+            false,
+            Some("http://127.0.0.1:1"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), dead.online())
+                .await
+                .is_err()
+        );
+        dead.close().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = tor::set(Some(dir.path())).await.unwrap().unwrap();
+        assert_eq!(tor::proxy().as_deref(), Some(proxy.as_str()));
+        let (a, ..) = Net::bind_via(SecretKey::generate(), 0, relays, false, Some(&proxy))
+            .await
+            .unwrap();
+        let (b, mut inbox, ..) =
+            Net::bind_via(SecretKey::generate(), 0, relays, false, Some(&proxy))
+                .await
+                .unwrap();
+        tokio::time::timeout(wait, b.online()).await.unwrap();
+        assert_eq!(b.addr().ip_addrs().count(), 0);
+        let msg = SyncMsg::Have {
+            ids: vec![],
+            reply: false,
+        };
+        a.send(b.addr(), &msg).await.unwrap();
+        let (from, _) = tokio::time::timeout(wait, inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, a.id());
+
+        assert_eq!(tor::set(None).await.unwrap(), None);
+        assert_eq!(tor::proxy(), None);
+        a.close().await;
+        b.close().await;
+    }
+
+    /// The real Tor network (needs internet where Tor is not blocked, ~1 min): `cargo test -p mycel-core -- --ignored tor_exit`.
+    #[tokio::test]
+    #[ignore]
+    async fn tor_exit_hides_the_ip() {
+        let dir = tempfile::tempdir().unwrap();
+        tor::set(Some(dir.path())).await.unwrap();
+        let r = tls_client(std::time::Duration::from_secs(120))
+            .unwrap()
+            .get("https://check.torproject.org/api/ip")
+            .send()
+            .await
+            .unwrap();
+        let body = r.text().await.unwrap();
+        assert!(body.contains("\"IsTor\":true"), "{body}");
+        tor::set(None).await.unwrap();
     }
 
     #[tokio::test]
