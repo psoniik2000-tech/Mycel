@@ -1,11 +1,16 @@
 use std::cell::{Cell, RefCell};
 use tauri::{AppHandle, Emitter};
+use tauri_plugin_notification::NotificationExt;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::GetDpiForWindow,
+            Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState},
+            WindowsAndMessaging::*,
+        },
     },
     core::{Error, Result, w},
 };
@@ -32,6 +37,12 @@ pub(super) fn show(
     title: &str,
     body: &str,
 ) {
+    // A full-screen game or presentation: our topmost banner would knock it out of full screen.
+    // A system toast instead; Windows holds it quietly in the notification center.
+    if unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s != QUNS_ACCEPTS_NOTIFICATIONS) {
+        let _ = app.notification().builder().title(title).body(body).show();
+        return;
+    }
     let app_handle = app.clone();
     let route = message_route(space, chat, message);
     let title = title.to_owned();

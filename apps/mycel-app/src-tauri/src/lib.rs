@@ -326,19 +326,20 @@ fn fresh_call(ev: &Event) -> bool {
 
 /// `space`, `chat`: Android groups a chat's messages and adds Reply / Read buttons (Push.kt).
 fn notify(app: &AppHandle, space: &str, chat: &str, ev: &Event, title: String, body: String) {
-    #[cfg(windows)]
-    if app
-        .get_webview_window("main")
-        .is_some_and(|w| w.is_minimized().unwrap_or(false) || !w.is_visible().unwrap_or(true))
+    // PC: silent only while the window has the focus and shows this very chat.
+    #[cfg(desktop)]
+    if *app.state::<OpenChat>().0.lock().unwrap() == format!("{space}/{chat}")
+        && app
+            .get_webview_window("main")
+            .is_some_and(|w| w.is_focused().unwrap_or(false))
     {
-        windows_notifications::show(app, space, chat, &hex(&ev.id), &title, &body);
+        return;
     }
+    #[cfg(windows)]
+    windows_notifications::show(app, space, chat, &hex(&ev.id), &title, &body);
     #[cfg(not(any(windows, target_os = "android")))]
     {
         let _ = (space, chat, ev);
-        if app.state::<Visible>().0.load(Ordering::Relaxed) {
-            return;
-        }
         let _ = app.notification().builder().title(title).body(body).show();
     }
     #[cfg(target_os = "android")]
@@ -2750,6 +2751,14 @@ fn body<'a>(request: &'a tauri::ipc::Request<'_>) -> R<std::borrow::Cow<'a, [u8]
     }
 }
 
+/// PC: `space/chat` the user looks at (focused window, chat on screen); empty when none.
+struct OpenChat(Mutex<String>);
+
+#[tauri::command]
+fn set_open_chat(app: AppHandle, chat: String) {
+    *app.state::<OpenChat>().0.lock().unwrap() = chat;
+}
+
 #[tauri::command]
 fn set_visible(app: AppHandle, v: bool) {
     shown(&app, v);
@@ -3900,6 +3909,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(App::default())
         .manage(Visible(AtomicBool::new(true)))
+        .manage(OpenChat(Mutex::default()))
         .invoke_handler(tauri::generate_handler![
             stt::stt_model,
             stt::stt_download,
@@ -4000,6 +4010,7 @@ pub fn run() {
             members,
             peers,
             set_visible,
+            set_open_chat,
             set_present,
             privacy,
             set_privacy,

@@ -1657,6 +1657,8 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   const toggleMute = (on: boolean) =>
     invoke("set_muted", { chat: chat(), on }).then(loadChats, (e) => setCallErr("Не удалось изменить уведомления: " + errText(e)));
   createEffect(() => chatVisible() && msgs() && untrack(markRead));
+  // PC: no notification only for the chat the user is looking at.
+  if (!android) createEffect(() => invoke("set_open_chat", { chat: chatVisible() && !archiveOnly() ? `${p.space.id}/${chat()}` : "" }).catch(() => {}));
   const sum = (rs: ChatRow[]) => rs.reduce((n, r) => n + r.unread, 0);
   const archived = () => rows().filter((r) => r.archived);
   const unread = () => sum(rows().filter((r) => !r.archived));
