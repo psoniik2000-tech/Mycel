@@ -104,6 +104,37 @@ pub fn photo(src: &Path) -> Result<Photo> {
     })
 }
 
+/// GIF or animated WebP: sent as it is, since re-encoding keeps only the first frame.
+pub fn animated(head: &[u8]) -> bool {
+    head.starts_with(b"GIF8")
+        || (head.len() > 20
+            && &head[..4] == b"RIFF"
+            && &head[12..16] == b"VP8X"
+            && head[20] & 2 != 0)
+}
+
+/// Size and blurhash of a picture sent as it is (an animation's first frame).
+pub fn still(src: &Path) -> Result<((u32, u32), String)> {
+    let img = ImageReader::open(src)?.with_guessed_format()?.decode()?;
+    Ok(((img.width(), img.height()), blurhash_of(&img)?))
+}
+
+/// A still sticker of one's own: at most 512 px, WebP that keeps transparency.
+pub fn sticker(src: &Path) -> Result<Vec<u8>> {
+    let img = ImageReader::open(src)?.with_guessed_format()?.decode()?;
+    let img = if img.width().max(img.height()) > 512 {
+        img.resize(512, 512, FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    Ok(
+        webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
+            .encode(90.0)
+            .to_vec(),
+    )
+}
+
 /// A 128 px WebP thumbnail of any picture (a link preview's image).
 pub fn thumb(bytes: &[u8]) -> Result<Vec<u8>> {
     let img = image::load_from_memory(bytes)?
@@ -211,5 +242,20 @@ mod tests {
         assert_eq!(&ph.webp[..4], b"RIFF");
         assert_eq!(&ph.webp[8..12], b"WEBP");
         assert!(!ph.blurhash.is_empty());
+    }
+
+    #[test]
+    fn gifs_stay_and_stickers_shrink() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("x.gif");
+        image::RgbaImage::from_fn(800, 400, |x, _| image::Rgba([(x % 256) as u8, 0, 0, 128]))
+            .save(&src)
+            .unwrap();
+        assert!(animated(&std::fs::read(&src).unwrap()));
+        assert_eq!(still(&src).unwrap().0, (800, 400));
+        let st = sticker(&src).unwrap();
+        assert!(!animated(&st));
+        assert_eq!(image::load_from_memory(&st).unwrap().width(), 512);
+        assert!(!animated(&photo(&src).unwrap().webp));
     }
 }

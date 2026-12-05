@@ -49,7 +49,7 @@ export const size = (n: number) =>
   n < 1024 ? `${n} Б` : n < 1 << 20 ? `${(n / 1024).toFixed(0)} КБ` : n < 1 << 30 ? `${(n / (1 << 20)).toFixed(1)} МБ` : `${(n / (1 << 30)).toFixed(2)} ГБ`;
 const clock = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 export const label = (m: Media) =>
-  ({ file: `📎 ${m.name ?? "Файл"}`, photo: "🖼 Фото", video: "🎬 Видео", voice: "🎤 Голосовое", videonote: "📹 Видеосообщение" })[m.kind];
+  ({ file: `📎 ${m.name ?? "Файл"}`, photo: m.mime.endsWith(";sticker") ? "Стикер" : m.mime.startsWith("image/gif") ? "🖼 GIF" : "🖼 Фото", video: "🎬 Видео", voice: "🎤 Голосовое", videonote: "📹 Видеосообщение" })[m.kind];
 
 function blurUrl(hash: string, w: number, h: number) {
   const cw = 32, ch = Math.max(1, Math.round((32 * h) / w));

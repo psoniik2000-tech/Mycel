@@ -2036,10 +2036,15 @@ struct Hit {
     ts: u64,
 }
 
+/// Search ignores case and ё/е.
+fn fold(s: &str) -> String {
+    s.to_lowercase().replace('ё', "е")
+}
+
 /// Messages of every chat whose text holds `q` (newest first, at most 50): the chat list's search.
 #[tauri::command]
 async fn search_all(st: State<'_, App>, q: String) -> R<Vec<Hit>> {
-    let q = q.trim().to_lowercase();
+    let q = fold(q.trim());
     if q.is_empty() {
         return Ok(vec![]);
     }
@@ -2050,7 +2055,7 @@ async fn search_all(st: State<'_, App>, q: String) -> R<Vec<Hit>> {
     let mut hits = vec![];
     for c in &list {
         for m in chat_msgs(n, c, &profiles)? {
-            if !m.service && m.call.is_none() && m.text.to_lowercase().contains(&q) {
+            if !m.service && m.call.is_none() && fold(&m.text).contains(&q) {
                 hits.push(Hit {
                     chat: chat_id(c),
                     id: m.id,
@@ -2606,6 +2611,31 @@ async fn prepare(n: &Node, path: String, original: bool) -> R<Prepared> {
         .unwrap_or_default();
     let mime = mime_of(&ext);
     n.check_size(&src).map_err(err)?;
+    // GIF / animated WebP: as they are, shown as a picture that moves.
+    let head = {
+        use std::io::Read;
+        let mut h = [0u8; 21];
+        let got = std::fs::File::open(&src)
+            .and_then(|f| f.take(21).read(&mut h))
+            .unwrap_or(0);
+        h[..got].to_vec()
+    };
+    if !original && matches!(ext.as_str(), "gif" | "webp") && mycel_media::animated(&head) {
+        let s = src.clone();
+        let (dims, hash) = tauri::async_runtime::spawn_blocking(move || mycel_media::still(&s))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(err)?;
+        let mut meta = blob_meta(mime, name);
+        meta.preview = Some(Preview::Blurhash(hash));
+        meta.dims = Some(dims);
+        return Ok(Prepared {
+            kind: MediaKind::Photo,
+            src,
+            meta,
+            tmp: false,
+        });
+    }
     if !original && matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
         let s = src.clone();
         let ph = tauri::async_runtime::spawn_blocking(move || mycel_media::photo(&s))
@@ -2706,6 +2736,7 @@ async fn send_files(
     paths: Vec<String>,
     original: bool,
     caption: String,
+    sticker: Option<bool>,
 ) -> R<String> {
     let n = &st.node()?;
     let chat = &chat_of(n, &chat)?;
@@ -2713,7 +2744,12 @@ async fn send_files(
     let sent = async {
         // Everything is prepared before anything goes out: an unreadable file sends nothing.
         for p in paths {
-            files.push(prepare(n, p, original).await?);
+            let mut f = prepare(n, p, original).await?;
+            // One's own sticker: a picture with this mime parameter, shown without a bubble.
+            if sticker == Some(true) && f.kind == MediaKind::Photo {
+                f.meta.mime.push_str(";sticker");
+            }
+            files.push(f);
         }
         // Stable: the picked order stays within the media and within the files.
         files.sort_by_key(|f| f.kind == MediaKind::File);
@@ -2787,6 +2823,72 @@ fn stash(request: tauri::ipc::Request<'_>) -> R<String> {
     let p = std::env::temp_dir().join(name);
     std::fs::write(&p, data).map_err(|e| e.to_string())?;
     Ok(p.display().to_string())
+}
+
+/// One's own stickers (pictures added in the sticker panel), on this device only.
+fn my_stickers_dir(app: &AppHandle) -> R<PathBuf> {
+    let d = std::path::absolute(data_dir(app)?.join("my-stickers")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    let _ = app.asset_protocol_scope().allow_directory(&d, false);
+    Ok(d)
+}
+
+/// Their files, oldest first.
+#[tauri::command]
+fn my_stickers(app: AppHandle) -> R<Vec<String>> {
+    let mut l: Vec<_> = std::fs::read_dir(my_stickers_dir(&app)?)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    l.sort();
+    Ok(l.into_iter().map(|p| p.display().to_string()).collect())
+}
+
+/// A picture from the WebView (raw body): an animation is kept as it is, a still one becomes a 512 px WebP.
+#[tauri::command]
+async fn my_sticker_add(app: AppHandle, request: tauri::ipc::Request<'_>) -> R<String> {
+    let data = body(&request)?.into_owned();
+    if data.len() > 5 << 20 {
+        return Err("Стикер больше 5 МБ".into());
+    }
+    let dir = my_stickers_dir(&app)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let (to, bytes) = if mycel_media::animated(&data) {
+        let ext = if data.starts_with(b"GIF8") {
+            "gif"
+        } else {
+            "webp"
+        };
+        (dir.join(format!("{stamp}.{ext}")), data)
+    } else {
+        let tmp = tmp_file("img");
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        let t = tmp.clone();
+        let webp = tauri::async_runtime::spawn_blocking(move || mycel_media::sticker(&t))
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&tmp);
+        (
+            dir.join(format!("{stamp}.webp")),
+            webp.map_err(|_| "Это не картинка")?,
+        )
+    };
+    std::fs::write(&to, bytes).map_err(|e| e.to_string())?;
+    Ok(to.display().to_string())
+}
+
+#[tauri::command]
+fn my_sticker_remove(app: AppHandle, path: String) -> R<()> {
+    let p = Path::new(&path);
+    // Only a file of that folder: the path comes from the WebView.
+    if p.parent() != Some(my_stickers_dir(&app)?.as_path()) {
+        return Err("bad path".into());
+    }
+    std::fs::remove_file(p).map_err(|e| e.to_string())
 }
 
 /// A recording from the WebView (raw body); headers: chat, kind (voice|videonote), mime, duration, wave (csv).
@@ -3992,6 +4094,9 @@ pub fn run() {
             vote,
             close_poll,
             send_files,
+            my_stickers,
+            my_sticker_add,
+            my_sticker_remove,
             send_rec,
             fetch_media,
             save_media,

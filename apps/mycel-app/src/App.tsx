@@ -1008,6 +1008,19 @@ function MailboxSettings(p: { space: Space }) {
   );
 }
 
+// One's own sticker (stickers.tsx): a picture whose mime has `;sticker`.
+const ownSticker = (m: { media: Media | null }) => !!m.media?.mime.endsWith(";sticker");
+// Search ignores case and ё/е, like search_all in Rust.
+const fold = (s: string) => s.toLowerCase().replace(/ё/g, "е");
+// The capturing group makes split() keep the matches (odd items) for highlighting.
+const findRe = (q: string) => new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[её]/gi, "[её]")})`, "iu");
+// The found words in a one-line snippet: the text from a little before the first match.
+const snippet = (text: string, q: string) => {
+  const re = findRe(q), i = text.search(re);
+  const t = i > 24 ? `…${text.slice(i - 16)}` : text;
+  return t.split(re).map((x, k) => (k % 2 ? <mark>{x}</mark> : x));
+};
+
 // In-app update (update.rs): the newest release, when it is newer than this app.
 type Release = { version: string; url: string };
 const [release, setRelease] = createSignal<Release | null>(null);
@@ -1987,9 +2000,9 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   });
   const folders = useFolders(() => p.space.id, rows, (id) => chatName(id));
   const sortedRows = () => {
-    const q = find()?.trim().toLowerCase();
+    const q = fold(find()?.trim() ?? "");
     // A search looks everywhere, the archive included.
-    return rows().filter((r) => (q ? `${chatName(r.id)} ${preview(r)}`.toLowerCase().includes(q) : r.archived === arch() && (arch() || folders.match(r))))
+    return rows().filter((r) => (q ? fold(`${chatName(r.id)} ${preview(r)}`).includes(q) : r.archived === arch() && (arch() || folders.match(r))))
       .sort((a, b) => (a.pin ?? Infinity) - (b.pin ?? Infinity) || (b.last?.ts ?? 0) - (a.last?.ts ?? 0));
   };
   const chatName = (id: string) => {
@@ -2118,7 +2131,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                   <button class="row chat-row" onClick={() => { setFind(undefined); openChat(h.chat).then(() => setNotificationTarget({ space: p.space.id, chat: h.chat, message: h.id })); }}>
                     <div class="grow">
                       <div class="row-top"><b class="ellipsis">{chatName(h.chat)}</b><span class="muted small">{when(h.ts)}</span></div>
-                      <span class="muted ellipsis">{h.author ? `${h.author}: ` : ""}{h.text}</span>
+                      <span class="muted ellipsis">{h.author ? `${h.author}: ` : ""}{snippet(h.text, find()?.trim() ?? "")}</span>
                     </div>
                   </button>
                 )}</For>
@@ -2704,8 +2717,7 @@ function Chat(p: {
   const [cur, setCur] = createSignal("");
   const re = createMemo(() => {
     const q = query()?.trim();
-    // The capturing group makes split() keep the matches (odd items) for highlighting.
-    return q ? new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "iu") : undefined;
+    return q ? findRe(q) : undefined;
   });
   const hits = createMemo(() => {
     const r = re();
@@ -3140,6 +3152,12 @@ function Chat(p: {
       () => invoke<string>("send", { chat: p.chat, text: emoji, replyTo: r?.id ?? null, sticker }),
       () => reply() || setReply(r));
   };
+  const sendStickerFile = (path: string) => {
+    setEmo(undefined);
+    queue({ text: "Стикер" },
+      () => invoke<string>("send_files", { chat: p.chat, paths: [path], original: false, caption: "", sticker: true }),
+      () => void p.reload());
+  };
   // The message being replied to is part of the draft: it survives closing the chat and a restart.
   const replyKey = `${key}:reply`;
   let replyWanted: string | null = null;
@@ -3264,8 +3282,8 @@ function Chat(p: {
                     <div class="msg" data-id={items().map((x) => x.id).join(" ")}
                       classList={{ born, mine: m.mine, cont: same(prev(), m), tail: !same(m, next()), sel: sel().includes(m.id), found: items().some((x) => x.id === hit()),
                         // Photo/video alone: edge to edge with the time over it; a video note has no bubble at all.
-                        bare: items().length === 1 && !!m.media && (m.media.kind === "photo" || m.media.kind === "video") && !m.text && !m.reply && !m.fwd && !m.reactions.length,
-                        note: m.media?.kind === "videonote" && !m.text && !m.reply, big: !!big() || !!m.sticker, sticker: !!m.sticker }}
+                        bare: items().length === 1 && !!m.media && (m.media.kind === "photo" || m.media.kind === "video") && !m.text && !m.reply && !m.fwd && !m.reactions.length && !ownSticker(m),
+                        note: m.media?.kind === "videonote" && !m.text && !m.reply, big: !!big() || !!m.sticker || ownSticker(m), sticker: !!m.sticker || ownSticker(m) }}
                       onClick={(e) => clickMsg(e, m)} onMouseDown={(e) => (e.shiftKey || e.detail > 1) && e.preventDefault()} onContextMenu={(e) => openMenu(e, m)}
                       onPointerDown={(e) => press(e, m)} onPointerMove={(e) => swipeMove(e, m)} onPointerUp={(e) => unpress(e, m)} onPointerCancel={(e) => unpress(e, m)}
                       // Lifting the finger after a hold must not click the menu's backdrop and close it.
@@ -3579,7 +3597,7 @@ function Chat(p: {
           <div class="emoji-panel card" classList={{ leaving: emoLeaving() }} onPointerDown={(e) => {
             if (e.target instanceof Element && e.target.closest("button")) keepInputFocus(e);
           }}>
-            <Picker send={sendSticker}>
+            <Picker send={sendSticker} sendFile={sendStickerFile} error={(e) => toast(errText(e))}>
               <div class="emoji-tabs">
                 <Show when={recentEmoji().length}>
                   <button classList={{ active: emoShown() === -1 }} onClick={() => setEmo(-1)} title="Недавние"><Clock size={18} /></button>

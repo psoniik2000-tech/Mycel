@@ -8,7 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 chacha20poly1305 = { version = "0.10", features = ["stream"] }
 getrandom = "0.3"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 blurhash = "0.2"
 webp = { version = "0.3", default-features = false }
 
