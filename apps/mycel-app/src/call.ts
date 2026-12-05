@@ -173,6 +173,8 @@ export class CallMedia {
   private rx = new Map<string, Rx>();
   private stopped = false;
   private bitrate = 600_000;
+  private scale = 1; // camera picture size factor, follows the bitrate down on a bad link
+  private skip = 1; // encode every Nth camera frame (24 fps / skip)
   private venc?: VideoEncoder;
   private vcfg?: VideoEncoderConfig;
   private forceKey = false;
@@ -406,7 +408,9 @@ export class CallMedia {
     };
     const r = frames<VideoFrame>(track);
     let rot: OffscreenCanvasRenderingContext2D | undefined;
+    let small: OffscreenCanvasRenderingContext2D | undefined;
     let n = 0;
+    let seen = 0;
     while (!this.stopped) {
       const { value, done } = await r.read();
       if (done) break;
@@ -419,6 +423,16 @@ export class CallMedia {
         f = new VideoFrame(rot.canvas, { timestamp: value.timestamp });
         value.close();
       }
+      // Bad link: a smaller picture stays sharp where a big one turns to blocks (screen text keeps its size).
+      const s = this.screen ? 1 : this.scale;
+      if (s < 1) {
+        const w = Math.round((f.displayWidth * s) / 2) * 2, h = Math.round((f.displayHeight * s) / 2) * 2;
+        if (small?.canvas.width !== w || small.canvas.height !== h) small = new OffscreenCanvas(w, h).getContext("2d")!;
+        small.drawImage(f, 0, 0, w, h);
+        const g = new VideoFrame(small.canvas, { timestamp: f.timestamp });
+        f.close();
+        f = g;
+      }
       if (fails > 2) {
         f.close();
         continue; // no working encoder here: the call goes on without our video
@@ -426,7 +440,7 @@ export class CallMedia {
       if (!enc || enc.state === "closed" || this.vcfg?.width !== f.displayWidth || this.vcfg?.height !== f.displayHeight || (soft && this.vcfg.hardwareAcceleration !== "prefer-software"))
         open(f.displayWidth, f.displayHeight);
       // Busy encoder (slow PC): skip a frame rather than build up delay.
-      if ((this.cam || this.screen) && !this.weak() && enc!.state === "configured" && enc!.encodeQueueSize < 2) {
+      if ((this.cam || this.screen) && !this.weak() && enc!.state === "configured" && enc!.encodeQueueSize < 2 && seen++ % this.skip === 0) {
         enc!.encode(f, { keyFrame: this.forceKey || n++ % KEY_EVERY === 0 });
         this.forceKey = false;
       }
@@ -463,10 +477,13 @@ export class CallMedia {
     this.red = loss > 0.03 || (this.red && loss > 0.005);
     const k = loss > 0.1 ? Math.max(16, this.kbps * 0.75) : loss < 0.02 ? Math.min(this.v.kbps, this.kbps * 1.2) : this.kbps;
     if (Math.abs(k - this.kbps) >= 2) this.setKbps(Math.round(k));
-    // Video.
+    // Video: bitrate down on loss or a long delay (queues building up), up when clean; picture size
+    // and frame rate follow the bitrate (the encoder reopens at the new size with a key frame).
     if (!this.venc || !this.vcfg || this.venc.state !== "configured") return;
     const max = this.screen ? 2_000_000 : 1_200_000;
-    const b = loss > 0.05 ? Math.max(150_000, this.bitrate * 0.7) : loss < 0.01 ? Math.min(max, this.bitrate * 1.1) : this.bitrate;
+    const b = loss > 0.05 || rtt > 400 ? Math.max(150_000, this.bitrate * 0.7) : loss < 0.01 && rtt < 250 ? Math.min(max, this.bitrate * 1.1) : this.bitrate;
+    this.scale = b < 250_000 ? 0.5 : b < 450_000 ? 0.75 : 1;
+    this.skip = b < 250_000 ? 2 : 1;
     if (Math.abs(b - this.bitrate) < 20_000) return;
     this.bitrate = Math.round(b);
     this.venc.configure((this.vcfg = { ...this.vcfg, bitrate: this.bitrate }));
