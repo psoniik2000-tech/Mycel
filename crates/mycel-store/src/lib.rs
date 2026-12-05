@@ -4,6 +4,16 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+/// (table, key column, value column, key type) of the device state in a full backup.
+const STATE_TABLES: [(&str, &str, &str, &str); 3] = [
+    ("meta", "k", "v", "TEXT"),
+    ("mls", "k", "v", "BLOB"),
+    ("peers", "id", "addr", "BLOB"),
+];
+
+/// (table index, key, value) from [`Store::state_rows`].
+pub type StateRow = (u8, Vec<u8>, Vec<u8>);
+
 pub struct Store {
     db: Connection,
 }
@@ -100,6 +110,31 @@ impl Store {
     }
 
     /// Writes changed MLS rows and drops deleted ones, all or nothing.
+    /// Device state for a full backup: rows of `meta`, `mls` and `peers` (key, value), read in
+    /// one transaction so the MLS state matches the device key and group ids.
+    pub fn state_rows(&self) -> Result<Vec<StateRow>> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut out = vec![];
+        for (i, (t, kc, vc, _)) in STATE_TABLES.iter().enumerate() {
+            let mut st = tx.prepare(&format!("SELECT CAST({kc} AS BLOB), {vc} FROM {t}"))?;
+            let rows = st.query_map([], |r| Ok((i as u8, r.get(0)?, r.get(1)?)))?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Puts a row from [`Store::state_rows`] back.
+    pub fn put_state_row(&self, table: u8, k: &[u8], v: &[u8]) -> Result<()> {
+        let (t, kc, vc, kt) = STATE_TABLES.get(table as usize).context("bad table")?;
+        self.db.execute(
+            &format!("INSERT OR REPLACE INTO {t} ({kc}, {vc}) VALUES (CAST(?1 AS {kt}), ?2)"),
+            params![k, v],
+        )?;
+        Ok(())
+    }
+
     pub fn mls_write(&self, put: &[(&[u8], &[u8])], del: &[&[u8]]) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         for (k, v) in put {

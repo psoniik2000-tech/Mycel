@@ -1,6 +1,7 @@
 //! Encrypted backup file `.mycelbak` (DESIGN §10): the history and, optionally, the media of
-//! spaces, sealed by a password. No device key and no MLS state: a restored device is a new
-//! device that joins its groups again (reusing old ratchet keys would reuse AEAD nonces).
+//! spaces, sealed by a password. A full backup also has the device state (device key, MLS
+//! groups, peers, settings), so the restored device carries on as the same one; its first open
+//! skips ahead its sending ratchets (see `Node::open`), so it does not reuse the old keys.
 //!
 //! Format: `MAGIC | salt 16 | nonce prefix 19 | segments`, a segment `u32 LE len | ciphertext`
 //! of the STREAM construction (XChaCha20-Poly1305, Argon2id key), so reordering and truncation
@@ -21,10 +22,14 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 8] = b"MYCELBK1";
 const SEGMENT: usize = 1 << 20;
 const FILE_PART: usize = 256 << 10;
-/// Item tags: (SPACE, name, -), (EVENT, chat, postcard Event), (FILE, media file name, bytes).
+/// Item tags: (SPACE, name, [1] if full), (EVENT, chat, postcard Event),
+/// (FILE, media file name, bytes), (STATE, table byte ++ key, value).
 const SPACE: u8 = 0;
 const EVENT: u8 = 1;
 const FILE: u8 = 2;
+const STATE: u8 = 3;
+/// Meta key set by a full restore: the next `Node::open` skips ahead its sending ratchets.
+pub const RESTORED: &str = "restored";
 pub const BAD_PASSWORD: &str = "wrong password or damaged backup";
 pub const BAD_PHRASE: &str = "not a valid recovery phrase";
 
@@ -100,18 +105,20 @@ fn write_segment(out: &mut impl Write, ct: &[u8]) -> Result<()> {
 
 /// Writes a backup of `spaces` — (name, data folder, store password) — to `out`.
 /// `media`: also the media files this device has (blob ciphertext; the keys are in the events).
+/// `full`: also the device state, so the restore continues the chats.
 pub fn write(
     out: &Path,
     password: &str,
     spaces: &[(&str, &Path, &str)],
     media: bool,
+    full: bool,
 ) -> Result<()> {
-    write_file(out, password, spaces, media, false)
+    write_file(out, password, spaces, media, full, false)
 }
 
 /// Writes a server backup with text and the metadata needed to display it.
 pub fn write_text(out: &Path, phrase: &str, space: (&str, &Path, &str)) -> Result<()> {
-    write_file(out, phrase, &[space], false, true)
+    write_file(out, phrase, &[space], false, false, true)
 }
 
 fn write_file(
@@ -119,9 +126,10 @@ fn write_file(
     password: &str,
     spaces: &[(&str, &Path, &str)],
     media: bool,
+    full: bool,
     text_only: bool,
 ) -> Result<()> {
-    let res = write_inner(out, password, spaces, media, text_only);
+    let res = write_inner(out, password, spaces, media, full, text_only);
     if res.is_err() {
         let _ = std::fs::remove_file(out);
     }
@@ -133,6 +141,7 @@ fn write_inner(
     password: &str,
     spaces: &[(&str, &Path, &str)],
     media: bool,
+    full: bool,
     text_only: bool,
 ) -> Result<()> {
     let mut salt = [0u8; 16];
@@ -150,7 +159,12 @@ fn write_inner(
     };
     for (name, dir, pw) in spaces {
         let store = Store::open(dir, pw).with_context(|| format!("space «{name}»"))?;
-        s.item(SPACE, name.as_bytes(), &[])?;
+        s.item(SPACE, name.as_bytes(), if full { &[1] } else { &[] })?;
+        if full {
+            for (t, k, v) in store.state_rows()? {
+                s.item(STATE, &[&[t], k.as_slice()].concat(), &v)?;
+            }
+        }
         let events = store.all_events()?;
         if text_only {
             let parsed: Vec<Event> = events
@@ -216,14 +230,14 @@ fn write_inner(
     s.finish()
 }
 
-/// Restores a backup: for each space calls `space(name)` for an empty data folder and fills it,
-/// the store keyed by `store_password`. Returns the restored spaces' names.
+/// Restores a backup: for each space calls `space(name, full)` for an empty data folder and
+/// fills it, the store keyed by `store_password`. Returns the restored spaces' names.
 /// A wrong password fails before `space` is called.
 pub fn restore(
     file: &Path,
     password: &str,
     store_password: &str,
-    mut space: impl FnMut(&str) -> Result<PathBuf>,
+    mut space: impl FnMut(&str, bool) -> Result<PathBuf>,
 ) -> Result<Vec<String>> {
     let mut f = BufReader::new(std::fs::File::open(file)?);
     let mut head = [0u8; 8 + 16 + 19];
@@ -263,14 +277,24 @@ pub fn restore(
             match tag {
                 SPACE => {
                     let name = String::from_utf8(a)?;
-                    let dir = space(&name)?;
-                    cur = Some((Store::open(&dir, store_password)?, dir));
+                    let full = b == [1];
+                    let dir = space(&name, full)?;
+                    let store = Store::open(&dir, store_password)?;
+                    if full {
+                        store.set_meta(RESTORED, &[1])?;
+                    }
+                    cur = Some((store, dir));
                     names.push(name);
                 }
                 EVENT => {
                     let (store, _) = cur.as_ref().context("damaged backup")?;
                     let ev: Event = postcard::from_bytes(&b)?;
                     store.insert_event(&ev.id, &a, ev.lamport, ev.timestamp_ms, &b)?;
+                }
+                STATE => {
+                    let (store, _) = cur.as_ref().context("damaged backup")?;
+                    let (t, k) = a.split_first().context("damaged backup")?;
+                    store.put_state_row(*t, k, &b)?;
                 }
                 FILE => {
                     let (_, dir) = cur.as_ref().context("damaged backup")?;

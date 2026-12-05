@@ -1240,6 +1240,7 @@ function BackupSettings(p: { chats: string[] }) {
   const [pw, setPw] = createSignal("");
   const [pw2, setPw2] = createSignal("");
   const [media, setMedia] = createSignal(true);
+  const [full, setFull] = createSignal(true);
   const [chat, setChat] = createSignal("");
   const [msg, setMsg] = createSignal("");
   const [busy, setBusy] = createSignal(false);
@@ -1276,7 +1277,7 @@ function BackupSettings(p: { chats: string[] }) {
     setBusy(true);
     setMsg("Создаём копию…");
     try {
-      const [path, left] = await invoke<[string, string[]]>("backup", { to, password: pw(), media: media(), phrase: phrase() });
+      const [path, left] = await invoke<[string, string[]]>("backup", { to, password: pw(), media: media(), full: full(), phrase: phrase() });
       setPw("");
       setPw2("");
       setMsg(`Сохранено: ${path}` + (left.length ? `. Без пароля на этом устройстве не вошли: ${left.join(", ")}` : ""));
@@ -1318,7 +1319,7 @@ function BackupSettings(p: { chats: string[] }) {
   return (
     <>
       <h3>Резервная копия</h3>
-      <p class="muted">Один файл с историей и чатами для нового устройства или после переустановки. Ключи шифрования в копию не входят: после восстановления это новое устройство, в {simple() ? "группы" : "пространства"} и к контактам нужно войти заново по приглашению — история останется.</p>
+      <p class="muted">Один зашифрованный файл для нового телефона или после переустановки: история, контакты, настройки и, по выбору, вложения. С ключами переписка после восстановления продолжится; без них останется только история для чтения.</p>
       <form class="section" onSubmit={make}>
         <Show when={hasPhrase()}>
           <label class="check">
@@ -1334,6 +1335,11 @@ function BackupSettings(p: { chats: string[] }) {
           <input type="checkbox" checked={media()} onChange={(e) => setMedia(e.currentTarget.checked)} />
           С фото, видео и файлами (скачанными на это устройство)
         </label>
+        <label class="check">
+          <input type="checkbox" checked={full()} onChange={(e) => setFull(e.currentTarget.checked)} />
+          С ключами — продолжить переписку после восстановления
+        </label>
+        <Show when={full()}><p class="muted small">Восстанавливайте такую копию, только когда это устройство больше не используется (сменили телефон, переустановили). Чаты, где после копии менялся состав, могут не открыться — их контакты придётся добавить заново.</p></Show>
         <div class="actions">
           <button disabled={busy()}>Создать копию</button>
           <button type="button" onClick={() => setRestoring(true)}>Восстановить из копии</button>
@@ -1467,6 +1473,7 @@ function Restore(p: { onClose: () => void }) {
             <input type="checkbox" checked={byPhrase()} onChange={(e) => usePhrase(e.currentTarget.checked)} />
             По фразе из 24 слов
           </label>
+          <p class="muted small">Копия с ключами вернёт этот же аккаунт: на старом устройстве его потом не открывайте.</p>
         </>}>
           <input aria-label="Сервер копии" value={archiveServer()} onInput={(e) => setArchiveServer(e.currentTarget.value)} />
         </Show>

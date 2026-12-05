@@ -279,7 +279,7 @@ mod tests {
         assert!(download(&server, &backup::new_phrase()?).await.is_err());
         assert_eq!(download(&server, &phrase).await?, encrypted);
         let read = restored.path().join("imported");
-        backup::restore(&path, &phrase, "archive", |_| Ok(read.clone()))?;
+        backup::restore(&path, &phrase, "archive", |_, _| Ok(read.clone()))?;
         let (archive, _rx) = Node::open(&read, "archive", &opts).await?;
         let events = archive.history(&None)?;
         assert!(

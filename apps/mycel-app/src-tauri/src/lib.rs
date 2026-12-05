@@ -3491,6 +3491,7 @@ async fn backup(
     to: Option<String>,
     password: String,
     media: bool,
+    full: bool,
     phrase: bool,
 ) -> R<(String, Vec<String>)> {
     let root = data_dir(&app)?;
@@ -3530,7 +3531,7 @@ async fn backup(
             .iter()
             .map(|(n, d, p)| (n.as_str(), d.as_path(), p.as_str()))
             .collect();
-        mycel_core::backup::write(&o, &password, &refs, media)
+        mycel_core::backup::write(&o, &password, &refs, media, full)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3635,7 +3636,8 @@ fn phrase_words() -> Vec<&'static str> {
     mycel_core::backup::words().to_vec()
 }
 
-/// Restores a backup as new spaces of a new device (DESIGN §10), their password the backup's,
+/// Restores a backup as new spaces (DESIGN §10): read-only history, or the same device again
+/// from a full backup; their password the backup's,
 /// remembered; the first one opens next. Nothing is left behind on failure.
 /// `phrase`: `password` is the 24 words, then also this device's recovery phrase.
 #[tauri::command]
@@ -3652,14 +3654,14 @@ async fn restore_backup(app: AppHandle, path: String, password: String, phrase: 
     let made = Arc::new(Mutex::new(Vec::<String>::new()));
     let m = made.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let names = mycel_core::backup::restore(Path::new(&path), &pw, &pw, |name| {
+        let names = mycel_core::backup::restore(Path::new(&path), &pw, &pw, |name, full| {
             let id = spaces::new_id();
             // Listed before the folder exists, so List::load never takes it for an orphan.
             spaces::List::edit(&r, |list| {
                 list.spaces.push(spaces::Space {
                     id: id.clone(),
                     name: name.into(),
-                    archive_only: true,
+                    archive_only: !full,
                     muted: vec![],
                     pinned: vec![],
                     archived: vec![],

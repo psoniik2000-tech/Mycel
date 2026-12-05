@@ -715,7 +715,21 @@ impl Node {
             st.store.mls_rows(mycel_crypto::mls::legacy_rows)?,
             &gids,
         )?;
-        let st = State { mls, ..st };
+        let mut st = State { mls, ..st };
+        // A full backup restored: the old device may have sent after the copy, and resending
+        // its ratchet generations would reuse AEAD nonces (and be refused as replays). Skip
+        // ahead within what receivers accept (openmls: 1000 past the last one they saw).
+        if st.store.meta(backup::RESTORED)?.is_some() {
+            for g in &gids {
+                for _ in 0..990 {
+                    if st.mls.encrypt(g, &[]).is_err() {
+                        break;
+                    }
+                }
+            }
+            st.save_mls()?;
+            st.store.take_meta(backup::RESTORED)?;
+        }
         // Databases from before compact receipts: drop the superseded ones once.
         if st.store.meta("receipts-compact")?.is_none() {
             for c in st.store.chats()? {
@@ -4414,12 +4428,12 @@ mod tests {
         a.close().await;
 
         let file = dst.path().join("b.mycelbak");
-        backup::write(&file, "bk", &[("Моё", src.path(), "pa")], true).unwrap();
+        backup::write(&file, "bk", &[("Моё", src.path(), "pa")], true, false).unwrap();
         let to = dst.path().join("s");
-        let err = backup::restore(&file, "bad", "pw", |_| Ok(to.clone())).unwrap_err();
+        let err = backup::restore(&file, "bad", "pw", |_, _| Ok(to.clone())).unwrap_err();
         assert_eq!(err.to_string(), backup::BAD_PASSWORD);
         assert!(!to.exists());
-        let names = backup::restore(&file, "bk", "pw", |_| Ok(to.clone())).unwrap();
+        let names = backup::restore(&file, "bk", "pw", |_, _| Ok(to.clone())).unwrap();
         assert_eq!(names, ["Моё"]);
         assert_eq!(
             std::fs::read(to.join("media").join("x.jpg")).unwrap().len(),
@@ -4435,6 +4449,79 @@ mod tests {
         b.mark_read(&None).unwrap();
         b.mark_read(&Some([7; 32])).unwrap();
         assert_eq!(b.history(&Some([7; 32])).unwrap(), vec![dm]);
+        b.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_backup_restores_and_the_chat_goes_on() {
+        let (da, db, bk) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (a, _ra) = Node::open(da.path(), "pa", &Opts::default()).await.unwrap();
+        let (b, _rb) = Node::open(db.path(), "pb", &Opts::default()).await.unwrap();
+        a.create_space().unwrap();
+        a.set_profile("Ирина", "", 1).unwrap();
+        b.join(&a.invite().await.unwrap()).await.unwrap();
+        b.set_profile("Олег", "", 1).unwrap();
+        let has = |n: &Node, t: &str| {
+            n.history(&None)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.body, EventBody::Text { text, .. } if text == t))
+        };
+        async fn wait(f: impl Fn() -> bool) -> bool {
+            for _ in 0..150 {
+                if f() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            false
+        }
+        a.send_text(&None, "до копии", None).unwrap();
+        assert!(wait(|| has(&b, "до копии")).await);
+        assert!(wait(|| a.profiles().unwrap().contains_key(&b.device_id())).await);
+        let file = bk.path().join("a.mycelbak");
+        // Taken while the node runs, as from Settings.
+        backup::write(&file, "bk", &[("Моё", da.path(), "pa")], false, true).unwrap();
+        // The old phone kept writing after the copy: the restore must not reuse its keys.
+        for i in 0..3 {
+            a.send_text(&None, &format!("после копии {i}"), None)
+                .unwrap();
+        }
+        assert!(wait(|| has(&b, "после копии 2")).await);
+        let (old, admin) = (a.device_id(), a.admin().unwrap());
+        a.close().await;
+        drop(da); // the phone is wiped
+
+        let to = bk.path().join("restored");
+        let names = backup::restore(&file, "bk", "new", |name, full| {
+            assert_eq!((name, full), ("Моё", true));
+            Ok(to.clone())
+        })
+        .unwrap();
+        assert_eq!(names, ["Моё"]);
+        let (a2, _ra2) = Node::open(&to, "new", &Opts::default()).await.unwrap();
+        assert_eq!(a2.device_id(), old, "the same device again");
+        assert_eq!(a2.admin().unwrap(), admin);
+        assert!(has(&a2, "до копии"));
+        assert_eq!(a2.profiles().unwrap()[&b.device_id()].0, "Олег");
+        a2.send_text(&None, "снова тут", None).unwrap();
+        assert!(
+            wait(|| has(&b, "снова тут")).await,
+            "the contact reads the restored device"
+        );
+        b.send_text(&None, "привет", None).unwrap();
+        assert!(
+            wait(|| has(&a2, "привет")).await,
+            "the restored device reads the contact"
+        );
+        // shortcut: own messages sent after the copy stay only with the others (MLS does not
+        // let a sender decrypt its own ciphertext).
+        assert!(has(&b, "после копии 2"));
+        a2.close().await;
         b.close().await;
     }
 
@@ -4549,7 +4636,7 @@ mod tests {
         let words = backup::new_phrase().unwrap();
         assert_eq!(words.split(' ').count(), 24);
         let file = dst.path().join("b.mycelbak");
-        backup::write(&file, &words, &[("Моё", src.path(), "pa")], false).unwrap();
+        backup::write(&file, &words, &[("Моё", src.path(), "pa")], false, false).unwrap();
         // Typed back with other case and spacing.
         let typed = format!(
             "  {}
@@ -4564,15 +4651,15 @@ mod tests {
         assert!(backup::phrase("abandon ability").is_err());
         assert!(backup::phrase(&format!("{} zzzz", &words[..words.rfind(' ').unwrap()])).is_err());
         let to = dst.path().join("s");
-        let err = backup::restore(&file, &other, "pw", |_| Ok(to.clone())).unwrap_err();
+        let err = backup::restore(&file, &other, "pw", |_, _| Ok(to.clone())).unwrap_err();
         assert_eq!(err.to_string(), backup::BAD_PASSWORD);
         if let Ok(p) = backup::phrase(&w.join(" ")) {
-            assert!(backup::restore(&file, &p, "pw", |_| Ok(to.clone())).is_err());
+            assert!(backup::restore(&file, &p, "pw", |_, _| Ok(to.clone())).is_err());
         }
         assert!(!to.exists());
         let pw = backup::phrase(&typed).unwrap();
         assert_eq!(
-            backup::restore(&file, &pw, "pw", |_| Ok(to.clone())).unwrap(),
+            backup::restore(&file, &pw, "pw", |_, _| Ok(to.clone())).unwrap(),
             ["Моё"]
         );
         let (b, _rx) = Node::open(&to, "pw", &Opts::default()).await.unwrap();
