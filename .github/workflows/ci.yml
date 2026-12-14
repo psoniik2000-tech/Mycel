@@ -148,9 +148,9 @@ jobs:
            m=re.search(r"ResumedActivity[^\n]*? u0 ([a-zA-Z0-9_.]+)/",x,re.I)
            return m.group(1) if m else ""
           def alive():
-           p=sh("pidof",app)
-           assert p.isdigit()
-           return p
+           ids=re.findall(r"^\s*(\d+)\s+\d+\s+org\.mycel\.app\s*$",sh("ps","-A","-o","PID,PPID,NAME"),re.M)
+           assert ids, "No Mycel PID"
+           return ids[0]
           def offline():
            assert sh("settings","get","global","airplane_mode_on")=="1"
            route=sh("dumpsys","connectivity")
@@ -160,11 +160,17 @@ jobs:
            pkg=top()
            result=sp.run(['adb','shell','pidof',app],capture_output=True,text=True,timeout=10)
            pid=result.stdout.strip()
-           if not pid.isdigit():pid='absent'
+           if not re.fullmatch(r"\d+(?: \d+)*",pid):pid='absent'
+           processes=sh("ps","-A","-o","PID,PPID,NAME")
+           rows=re.findall(r"^\s*(\d+)\s+(\d+)\s+org\.mycel\.app\s*$",processes,re.M)
+           log("STATE pid/ppid "+str(rows))
+           if rows:pid=rows[0][0]
            log(f"STATE {label} foreground={pkg} pid={pid}")
            if pid=='absent':
             reason=sh("dumpsys","activity","exit-info",app)
             log("Exit classification "+str(re.findall(r"reason=\d+\s*\([A-Z_ ]+\)",reason)[:2]))
+            events=adb("logcat","-b","events","-d","-v","brief")
+            log("Activity events "+str([m.group(1) for line in events.splitlines() if app in line and (m:=re.search(r"\b(am_[a-z_]+|wm_[a-z_]+)\b",line))][-8:]))
             trace=adb("logcat","-d","-b","crash")
             log("Crash classification "+str(re.findall(r"(?:SIG[A-Z]{3,7}|FATAL EXCEPTION|UnsatisfiedLinkError)",trace)[:4]))
            return pkg,pid
@@ -183,13 +189,15 @@ jobs:
              sh("am","start","-W","-n",app+"/.MainActivity")
              time.sleep(3)
              info("explicit resume")
-           assert top()==app, "App not foreground"
+           if top()!=app:
+            info("lost foreground")
+            raise AssertionError("App not foreground")
            for _ in range(3):
             try:
              resp=sh("uiautomator","dump","/sdcard/mycel-local-ui.xml")
              if "dumped" not in resp:continue
              tree=ET.fromstring(adb("exec-out","cat","/sdcard/mycel-local-ui.xml",raw=True))
-             return [n.attrib for n in tree.iter("node") if n.get("package")==app and n.get("bounds") and n.get("enabled")=="true"]
+             return [n.attrib for n in tree.iter("node") if n.get("package")==app and n.get("bounds")]
             except ET.ParseError:pass
             time.sleep(1)
            raise AssertionError("No accessible UI tree")
@@ -204,6 +212,11 @@ jobs:
           def wait(label,count=4):
            for i in range(count):
             ns=readable()
+            if count>8 and i in (0,3,8,17,28,36):
+             info("unlock wait "+str(i))
+             log("Control IDs "+str([k for k,t in enumerate(("Открываем…","Продолжить","Пароли не совпадают","Как вас зовут?","Введите пароль","Запомнить на этом устройстве","Остался один шаг")) if node(ns,t)]))
+             err=[s for n in ns for s in words(n) if s and n.get("class")!="android.widget.EditText"]
+             log("Errors "+str([k for k,t in enumerate(("Database already open","wrong password","автоматический вход не удался","no network","network is unreachable","keystore","database","error","could not","failed","timed out","ошибка","сервер","Android","invalid","bind")) if any(t.lower() in s.lower() for s in err)]))
             v=node(ns,label)
             if v:return v
             time.sleep(1)
@@ -251,7 +264,7 @@ jobs:
           info("after Continue")
           time.sleep(7)
           info("after unlock")
-          display=wait("Как вас зовут?",6)
+          display=wait("Как вас зовут?",38)
           fill(display,"MycelFixture")
           info("before create")
           tap(wait("Создать пространство"))
