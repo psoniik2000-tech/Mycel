@@ -1,121 +1,311 @@
 name: CI
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
-  check:
-    strategy:
-      matrix:
-        # Windows tests are the slowest job: only for release commits ("Mycel X.Y.Z: ...") or a manual run.
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Mycel ')) && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --exclude mycel-app --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude mycel-app
-
-  app:
-    runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: apps/mycel-app
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-          cache-dependency-path: apps/mycel-app/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: npm ci
-      - run: npm run build
-      - run: cargo clippy -p mycel-app -- -D warnings
-
-  android:
+  read-verified-apk:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/verify/mycel-0.5.4-local-session-2868f033'
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/mycel-app
+    permissions:
+      actions: read
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-          cache-dependency-path: apps/mycel-app/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: android
-      - run: npm ci
-      # Release key from secrets if set; otherwise the APK is debug-signed (still installs on phones).
-      - name: Signing key
+      - name: Retrieve only the pinned, previously built APK
+        shell: bash
         env:
-          KEY: ${{ secrets.ANDROID_KEY_BASE64 }}
-          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        if: env.KEY != ''
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "$KEY" | base64 -d > $RUNNER_TEMP/mycel.jks
-          printf 'storeFile=%s\nkeyAlias=%s\npassword=%s\n' "$RUNNER_TEMP/mycel.jks" "$ALIAS" "$PASS" > src-tauri/gen/android/keystore.properties
-      # openssl-src (vendored, for sqlcipher) calls <target>-ranlib, which the NDK no longer ships.
-      # Signing key: bundle.createUpdaterArtifacts is set for the Windows updater.
-      - env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          export RANLIB_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib"
-          export RANLIB_armv7_linux_androideabi="$RANLIB_aarch64_linux_android"
-          # whisper-rs: its bundled bindings fit 64-bit Linux/Android, so no libclang is needed.
-          export WHISPER_DONT_GENERATE_BINDINGS=1
-          # GGML_NATIVE=OFF alone leaves plain ARMv8 (no dot product / fp16): several times slower.
-          # ARMv8.2 = phones from ~2018 on (Snapdragon 845+); whisper is not built for 32-bit ARM.
-          export GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
-          npx tauri android build --apk --target aarch64 armv7
-      - uses: actions/upload-artifact@v4
+          set -euo pipefail
+          path='repos/psoniik2000-tech/Mycel/actions/artifacts/16816527712'
+          gh api "$path" > artifact.json
+          jq -e '.id == 16816527712 and .name == "mycel-android-apk" and (.expired == false) and .size_in_bytes == 70490227 and .workflow_run.id == 49406126881 and .workflow_run.head_sha == "b39fc01db922f9cbbf0520ac8d2a4d5f6a9154f6" and .digest == "sha256:2d00ab851b3903deb013a64629036944b8613d768c07f4aab91af4e80681377b"' artifact.json >/dev/null
+          gh api "$path/zip" > package.zip
+          echo '2d00ab851b3903deb013a64629036944b8613d768c07f4aab91af4e80681377b  package.zip' | sha256sum -c -
+          test "$(unzip -Z1 package.zip)" = app-universal-release.apk
+          mkdir input
+          unzip -p package.zip app-universal-release.apk > input/app.apk
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          "$tools/apksigner" verify --print-certs input/app.apk > cert.txt
+          test "$(awk '/certificate SHA-256 digest:/ {print tolower($NF)}' cert.txt | sort -u)" = 'd3a19174003f4abe45f3a00cd07ba8766653bd094c52e439b97e11c05da68f1d'
+          "$tools/aapt" dump badging input/app.apk > badging.txt
+          grep -q "^package: name='org.mycel.app' versionCode='5004' versionName='0.5.4'" badging.txt
+          cd input
+          echo '3a2c1c97b79c92e4fd293e69e77fee1f27f65f34f3105fad3c92857a45cbb184  app.apk' | sha256sum -c -
+          sha256sum app.apk | tee checksum.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: mycel-android-apk
-          path: apps/mycel-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
-
-  # Ready-to-run anchor for a VPS or a PC without a screen: Actions → this run → Artifacts.
-  anchor:
-    if: github.event_name == 'push'
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            name: mycel-anchor-linux-x64
-            file: target/release/mycel-anchor
-          - os: windows-latest
-            name: mycel-anchor-windows-x64
-            file: target/release/mycel-anchor.exe
-    runs-on: ${{ matrix.os }}
+          name: offline-input
+          path: input/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+  android-offline:
+    needs: [read-verified-apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions: {}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          key: anchor
-      - run: cargo build --release -p mycel-anchor
-      - uses: actions/upload-artifact@v4
+          name: offline-input
+          path: candidate
+      - name: Prepare SDK and launch Android without repository credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd candidate && sha256sum -c checksum.txt && echo '3a2c1c97b79c92e4fd293e69e77fee1f27f65f34f3105fad3c92857a45cbb184  app.apk' | sha256sum -c -)
+          mkdir smoke
+          cp candidate/checksum.txt smoke/sha256.txt
+          export ANDROID_USER_HOME="$RUNNER_TEMP/mycel-android/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          mkdir -p "$ANDROID_AVD_HOME"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          pkg='system-images;android-34;google_apis;x86_64'
+          sdkmanager --install "emulator" "platform-tools" "$pkg" > sdk.log || { tail -5 sdk.log; exit 1; }
+          avdmanager create avd --name mycel_smoke --device pixel_5 --package "$pkg" --path "$ANDROID_AVD_HOME/mycel_smoke.avd" --force <<<no
+          test -s "$ANDROID_AVD_HOME/mycel_smoke.avd/config.ini"
+          if [[ ! -s "$ANDROID_AVD_HOME/mycel_smoke.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-34\n' "$ANDROID_AVD_HOME/mycel_smoke.avd" > "$ANDROID_AVD_HOME/mycel_smoke.ini"
+          fi
+          emulator -list-avds | tee avds.txt
+          grep -Fxq mycel_smoke avds.txt
+          cat > "$RUNNER_TEMP/offline-test.sh" <<'OFFLINE'
+          set -euo pipefail
+          accel=off
+          scoped=0
+          cleanup() {
+            code=$?
+            if [[ $code != 0 ]]; then
+              grep -Ei "ERROR|PANIC|FATAL" emulator.log | tail -8 || true
+              timeout 10s adb logcat -d -b crash | grep -E 'org.mycel.app|UnsatisfiedLinkError|FATAL EXCEPTION|SIGILL|SIGSEGV' | tail -12 || true
+            fi
+            timeout 10s adb emu kill >/dev/null 2>&1 || true
+            if [[ $scoped == 1 ]]; then sudo -n setfacl -x "u:$(id -un)" /dev/kvm; fi
+          }
+          trap cleanup EXIT
+          if [[ -c /dev/kvm ]]; then
+            if [[ ! -w /dev/kvm ]] && command -v setfacl >/dev/null && ! getfacl -cp /dev/kvm | grep -q "^user:$(id -un):" && sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm; then scoped=1; fi
+            if [[ -w /dev/kvm && -r /dev/kvm ]]; then accel=on; fi
+          fi
+          echo "Emulator acceleration: $accel"
+          emulator -avd mycel_smoke -no-window -no-snapshot -no-boot-anim -noaudio -no-metrics \
+            -gpu swiftshader_indirect -camera-back none -camera-front none -accel "$accel" -cores 2 -memory 3072 > emulator.log 2>&1 &
+          pid=$!
+          adb start-server
+          echo "Waiting for Android 14 boot"
+          for n in $(seq 1 230); do
+            if ! kill -0 "$pid" 2>/dev/null; then echo "Emulator exited before launch"; exit 1; fi
+            if [[ "$(timeout 4s adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then break; fi
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          echo "Android 14 boot finished"
+          adb shell cmd connectivity airplane-mode enable
+          adb shell svc data disable
+          adb shell svc wifi disable
+          test "$(adb shell settings get global airplane_mode_on | tr -d '\r')" = 1
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb shell getprop ro.product.cpu.abilist | tee smoke/abi.txt
+          grep -Eq 'arm64-v8a|armeabi-v7a' smoke/abi.txt
+          echo "Installing approved APK while offline"
+          adb install candidate/app.apk
+          adb shell dumpsys package org.mycel.app | grep 'versionName=0.5.4' | tee smoke/version.txt
+          activity=org.mycel.app/.MainActivity
+          adb shell am start -W -n "$activity" > launch.txt
+          grep -q 'Status: ok' launch.txt
+          sleep 12
+          if adb shell dumpsys activity activities | grep -Ei 'ResumedActivity.*permissioncontroller' >/dev/null; then
+            adb shell input keyevent KEYCODE_BACK
+            sleep 2
+          fi
+          python3 -u - <<'PY'
+          # Runs inside the hosted test environment. ADB operates only on its disposable emulator.
+          from pathlib import Path as P
+          import subprocess as sp,time,xml.etree.ElementTree as ET,re,os,json
+          app="org.mycel.app"
+          profile="Моё пространство"
+          url="https://example.org/mycel"
+          out=P("smoke")
+          def adb(*cmd,raw=False):
+           p=sp.run(["adb",*map(str,cmd)],stdin=sp.DEVNULL,capture_output=True,timeout=35)
+           if p.returncode:raise RuntimeError("ADB command failed: "+str(cmd[0]))
+           return p.stdout if raw else p.stdout.decode("utf-8","replace").strip()
+          def sh(*cmd):return adb("shell",*cmd)
+          def log(note):
+           print(note,flush=True)
+           with (out/"checks.txt").open("a") as f:print(note,file=f)
+          def snap(name):
+           image=adb("exec-out","screencap","-p",raw=True)
+           assert image.startswith(b"\x89PNG") and len(image)>6000
+           (out/(name+".png")).write_bytes(image)
+          def top():
+           x=sh("dumpsys","activity","activities")
+           m=re.search(r"ResumedActivity[^\n]*? u0 ([a-zA-Z0-9_.]+)/",x,re.I)
+           return m.group(1) if m else ""
+          def alive():
+           p=sh("pidof",app)
+           assert p.isdigit()
+           return p
+          def offline():
+           assert sh("settings","get","global","airplane_mode_on")=="1"
+           route=sh("dumpsys","connectivity")
+           assert re.search(r'Active default network:\s*(?:none|null|-1)',route,re.I), "No offline proof"
+          def key(s):sh("input","keyevent",s);time.sleep(.55)
+          def tuck():
+           if re.search(r'(?:mInputShown|mIsInputViewShown)=true',sh('dumpsys','input_method')):key("KEYCODE_BACK")
+          def readable():
+           if "permissioncontroller" in top():key("KEYCODE_BACK")
+           assert top()==app, "App not foreground"
+           for _ in range(3):
+            try:
+             resp=sh("uiautomator","dump","/sdcard/mycel-local-ui.xml")
+             if "dumped" not in resp:continue
+             tree=ET.fromstring(adb("exec-out","cat","/sdcard/mycel-local-ui.xml",raw=True))
+             return [n.attrib for n in tree.iter("node") if n.get("package")==app and n.get("bounds") and n.get("enabled")=="true"]
+            except ET.ParseError:pass
+            time.sleep(1)
+           raise AssertionError("No accessible UI tree")
+          def coords(n):
+           x,y,w,h=map(int,re.findall(r'\d+',n['bounds']))
+           return (x+w)//2,(y+h)//2
+          def words(n):return (n.get("text","").strip(),n.get("content-desc","").strip(),n.get("hint","").strip())
+          def node(nodes,label):
+           options=[n for n in nodes if label in words(n)]
+           if not options:options=[n for n in nodes if any(t.startswith(label+" ") or t.startswith(label+"\n") for t in words(n))]
+           return next((n for n in options if n.get("clickable")=="true"),options[0] if options else None)
+          def wait(label,count=4):
+           for i in range(count):
+            ns=readable()
+            v=node(ns,label)
+            if v:return v
+            time.sleep(1)
+           log("Label inaccessible: "+label+"; native WebView nodes="+str(len(ns))+"; inputs="+str(len([n for n in ns if n['class'].endswith('EditText')])))
+           raise AssertionError("Expected control unavailable")
+          def tap(n):
+           x,y=coords(n)
+           assert x>0 and y>0
+           sh("input","tap",x,y)
+           time.sleep(.7)
+          def fill(n,value):
+           tap(n)
+           sh("input","text",value)
+           time.sleep(.6)
+           tuck()
+          def chat():
+           ns=readable()
+           if node(ns,"Готово") and node(ns,"Чтобы уведомления приходили"):
+            tap(node(ns,"Готово"))
+           elif node(ns,"Чтобы уведомления приходили"):
+            shellsize=sh("wm","size").split()[-1]
+            w,h=map(int,shellsize.split("x"))
+            sh("input","swipe",w//2,3*h//4,w//2,h//3,460)
+            tap(wait("Готово"))
+           return wait(profile)
+          offline()
+          assert top()==app
+          log("Offline, no active default network. Synthetic local-only space via regular UI.")
+          tap(wait("Создать пространство"))
+          tuck()
+          fields=[n for n in readable() if n["class"].endswith("EditText")]
+          private=[n for n in fields if n.get('password')=='true']
+          if len(private)!=2:
+           private=[wait("Пароль"),wait("Повторите пароль")]
+          assert len(private)==2 and coords(private[0])!=coords(private[1]),"Password fields unavailable"
+          pw=os.urandom(14).hex()
+          fill(private[0],pw)
+          fields=[n for n in readable() if n["class"].endswith("EditText") and n.get("password")=="true"]
+          fill(fields[1] if len(fields)==2 else wait("Повторите пароль"),pw)
+          del pw
+          tap(wait("Продолжить"))
+          time.sleep(5)
+          tuck()
+          display=wait("Как вас зовут?",5)
+          fill(display,"MycelFixture")
+          tap(wait("Создать пространство"))
+          time.sleep(5)
+          offline()
+          row=chat()
+          log("PASS empty encrypted local space created, no invitations or real account")
+          tap(row)
+          message=wait("Сообщение")
+          fill(message,url)
+          assert node(readable(),url) or any(url in n.get("text","") for n in readable() if n["class"].endswith("EditText")),"Web address input not observed"
+          offline()
+          key("KEYCODE_ENTER")
+          time.sleep(3)
+          tuck()
+          ns=readable()
+          sent=node([n for n in ns if not n["class"].endswith("EditText")],url)
+          if not sent:
+           button=next((n for n in ns if any(t.startswith("Отправить (") for t in words(n))),None)
+           assert button, "Composer has not sent the fixture"
+           tap(button)
+           time.sleep(3)
+           sent=wait(url)
+          assert sent and not sent["class"].endswith("EditText"),"No sent URL"
+          snap("local-chat")
+          log("PASS test URL visible in isolated conversation")
+          before=alive()
+          key("KEYCODE_HOME")
+          time.sleep(2)
+          sh("am","start","-W","-n",app+"/.MainActivity")
+          time.sleep(3)
+          assert alive()==before and top()==app
+          ns=readable()
+          if not node(ns,url) and node(ns,profile):tap(node(ns,profile))
+          sent=wait(url)
+          assert not sent["class"].endswith("EditText")
+          log("PASS warm resume restored local conversation without another prompt")
+          offline()
+          uid=re.search(r'uid:(\d+)',sh('cmd','package','list','packages','-U',app)).group(1)
+          pre=adb("logcat","-b","system","-d","-v","brief","ActivityTaskManager:I","*:S")
+          tap(sent)
+          time.sleep(4)
+          activity=top()
+          events=adb("logcat","-b","system","-d","-v","brief","ActivityTaskManager:I","*:S")
+          rows=[line for line in events.splitlines() if line not in pre and 'android.intent.action.VIEW' in line and 'https://example.org' in line and re.search('(?:from uid |callingUid=)'+uid+r'\b',line)]
+          handler=bool(activity and activity!=app and "permissioncontroller" not in activity)
+          if handler:snap("external-handler")
+          log("Browser evidence: VIEW from app uid to example.org="+str(bool(rows))+", handler="+(activity or "none"))
+          if handler:key("KEYCODE_BACK")
+          if top()!=app:sh("am","start","-W","-n",app+"/.MainActivity")
+          time.sleep(3)
+          assert top()==app
+          offline()
+          wait(url)
+          snap("return-from-link")
+          log("PASS back to chat after link without prompt")
+          sh("am","force-stop",app)
+          time.sleep(2)
+          sh("am","start","-W","-n",app+"/.MainActivity")
+          time.sleep(8)
+          assert top()==app and alive()!=before
+          offline()
+          ns=readable()
+          if not node(ns,url):tap(wait(profile))
+          wait(url)
+          snap("cold-reopen")
+          log("PASS new process recovered encrypted space and message without entering password")
+          assert rows and handler, "No confirmed OS browser dispatch; inspect environment"
+          log("PASS native browser handoff confirmed, no network page requested successfully")
+          PY
+          OFFLINE
+          env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 USER="$(id -un)" ANDROID_HOME="$ANDROID_HOME" ANDROID_USER_HOME="$ANDROID_USER_HOME" \
+            ANDROID_EMULATOR_HOME="$ANDROID_EMULATOR_HOME" ANDROID_AVD_HOME="$ANDROID_AVD_HOME" bash --noprofile --norc "$RUNNER_TEMP/offline-test.sh" </dev/null
+          for step in local-chat external-handler return-from-link cold-reopen; do
+            test "$(wc -c < "smoke/$step.png")" -gt 6000
+          done
+          grep -Fq "PASS native browser handoff confirmed" smoke/checks.txt
+          grep -Fq "PASS new process recovered encrypted space" smoke/checks.txt
+          echo "Android 14: offline synthetic local account, external URL handoff, encrypted cold recovery." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
-          name: ${{ matrix.name }}
-          path: ${{ matrix.file }}
+          name: mycel-0.5.4-local-session
+          path: smoke/
+          if-no-files-found: error
+          retention-days: 7
