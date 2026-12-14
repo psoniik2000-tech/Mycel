@@ -17,21 +17,32 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/** Distances in physical pixels. Both directions count; a vertical scroll is not a dismissal. */
+internal fun dismissSwipe(dx: Float, dy: Float, width: Int, density: Float): Boolean =
+  width > 0 && abs(dx) > abs(dy) && abs(dx) >= minOf(width * .26f, 72f * density)
+
 object FloatingMessage {
-  private data class Preview(val title: String, val text: String, val target: Uri?)
+  private data class Preview(
+    val title: String, val text: String, val target: Uri?,
+    val until: Long = SystemClock.uptimeMillis() + 6_500,
+  )
   private val handler = Handler(Looper.getMainLooper())
-  private val timeout = Runnable { clear() }
+  private val timeout = Any()
   private var removeBanner: (() -> Unit)? = null
   private var previews = emptyList<Preview>()
 
@@ -57,11 +68,7 @@ object FloatingMessage {
   fun show(context: Context, title: String, text: String, target: Uri?) {
     val c = context.applicationContext
     handler.post {
-      if (!canShow(c)) return@post
-      val next = listOf(Preview(title, text, target)) + previews.filterNot { it.target == target }.take(2)
-      clear()
-      runCatching { attach(c, next) }
-        .onFailure { Log.w("Mycel", "Could not show floating message", it) }
+      update(c, listOf(Preview(title, text, target)) + previews.filterNot { it.target == target })
     }
   }
 
@@ -69,22 +76,41 @@ object FloatingMessage {
     handler.post { clear() }
   }
 
-  fun remove(context: Context, space: String, message: String) {
+  fun remove(context: Context, space: String, message: String) =
+    removeWhere(context) { it.getQueryParameter("space") == space && it.getQueryParameter("message") == message }
+
+  fun clearChat(context: Context, space: String, chat: String) =
+    removeWhere(context) { it.getQueryParameter("space") == space && it.getQueryParameter("chat") == chat }
+
+  private fun removeWhere(context: Context, match: (Uri) -> Boolean) {
     val c = context.applicationContext
     handler.post {
-      val remaining = previews.filterNot {
-        val target = it.target ?: return@filterNot false
-        target.getQueryParameter("space") == space && target.getQueryParameter("message") == message
-      }
-      if (remaining.size == previews.size) return@post
-      clear()
-      if (remaining.isNotEmpty() && canShow(c)) runCatching { attach(c, remaining) }
-        .onFailure { Log.w("Mycel", "Could not update floating messages", it) }
+      val remaining = previews.filterNot { it.target?.let(match) == true }
+      if (remaining.size != previews.size) update(c, remaining)
     }
   }
 
+  private fun update(c: Context, cards: List<Preview>) {
+    val remaining = cards.filter { it.until > SystemClock.uptimeMillis() }.take(3)
+    clear()
+    if (remaining.isEmpty() || !canShow(c)) return
+    runCatching { attach(c, remaining) }
+      .onFailure { Log.w("Mycel", "Could not update floating messages", it) }
+  }
+
+  private fun dismissOne(c: Context, preview: Preview) {
+    update(c, previews.filterNot { it === preview })
+    val uri = preview.target ?: return
+    val space = uri.getQueryParameter("space") ?: return
+    val chat = uri.getQueryParameter("chat") ?: return
+    val message = uri.getQueryParameter("message") ?: return
+    // Dismissing does not send a Read receipt, but removes the same entry from the shade.
+    runCatching { Push.remove(c, space, chat, message) }
+      .onFailure { Log.w("Mycel", "Could not dismiss message notification", it) }
+  }
+
   private fun clear() {
-    handler.removeCallbacks(timeout)
+    handler.removeCallbacksAndMessages(timeout)
     removeBanner?.invoke()
     removeBanner = null
     previews = emptyList()
@@ -104,14 +130,9 @@ object FloatingMessage {
     fun dp(value: Int) = (value * metrics.density).roundToInt()
 
     val banner = LinearLayout(context).apply {
-      gravity = Gravity.TOP
-      setPadding(dp(14), dp(10), dp(6), dp(10))
-      background = GradientDrawable().apply {
-        setColor(Color.rgb(27, 30, 36))
-        setStroke(dp(1), Color.rgb(73, 66, 57))
-        cornerRadius = dp(14).toFloat()
-      }
-      elevation = dp(8).toFloat()
+      orientation = LinearLayout.VERTICAL
+      clipChildren = false
+      clipToPadding = false
     }
     fun line(label: String, size: Float, color: Int, limit: Int, bold: Boolean) =
       TextView(context).apply {
@@ -122,37 +143,73 @@ object FloatingMessage {
         ellipsize = TextUtils.TruncateAt.END
         if (bold) setTypeface(typeface, Typeface.BOLD)
       }
-    val details = LinearLayout(context).apply {
-      orientation = LinearLayout.VERTICAL
-      setPadding(0, 0, dp(8), 0)
-      addView(line("Mycel", 12f, Color.rgb(232, 163, 61), 1, true))
-      for (preview in messages) {
+    for (preview in messages) {
+      val card = LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(15), dp(10), dp(4), dp(10))
+        background = GradientDrawable().apply {
+          setColor(Color.rgb(27, 30, 36))
+          setStroke(dp(1), Color.rgb(73, 66, 57))
+          cornerRadius = dp(18).toFloat()
+        }
+        elevation = dp(6).toFloat()
         addView(LinearLayout(context).apply {
           orientation = LinearLayout.VERTICAL
-          setPadding(0, dp(4), 0, dp(4))
+          addView(line("Mycel", 12f, Color.rgb(245, 185, 91), 1, true))
           addView(line(preview.title, 16f, Color.WHITE, 1, true))
           addView(line(preview.text, 14f, Color.rgb(223, 225, 231), 2, false))
-          setOnClickListener {
-            if (canShow(c)) {
-              val intent = Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-              if (preview.target != null) intent.setAction(Intent.ACTION_VIEW).setData(preview.target)
-              runCatching { c.startActivity(intent) }
-                .onFailure { Log.w("Mycel", "Could not open floating message", it) }
-            }
-            clear()
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        addView(TextView(context).apply {
+          text = "×"
+          textSize = 24f
+          setTextColor(Color.WHITE)
+          gravity = Gravity.CENTER
+          contentDescription = "Закрыть уведомление: ${preview.title}"
+          setOnClickListener { dismissOne(c, preview) }
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        setOnClickListener {
+          if (canShow(c)) {
+            val intent = Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (preview.target != null) intent.setAction(Intent.ACTION_VIEW).setData(preview.target)
+            runCatching { c.startActivity(intent) }
+              .onFailure { Log.w("Mycel", "Could not open floating message", it) }
           }
-        })
+          clear()
+        }
       }
+      val slop = ViewConfiguration.get(context).scaledTouchSlop
+      var x = 0f
+      var y = 0f
+      var moved = false
+      card.setOnTouchListener { view, event ->
+        val dx = event.rawX - x
+        val dy = event.rawY - y
+        when (event.actionMasked) {
+          MotionEvent.ACTION_DOWN -> {
+            view.animate().cancel()
+            x = event.rawX
+            y = event.rawY
+            moved = false
+          }
+          MotionEvent.ACTION_MOVE -> {
+            moved = moved || abs(dx) > slop || abs(dy) > slop
+            if (moved && abs(dx) > abs(dy)) {
+              view.translationX = dx
+              view.alpha = 1f - (abs(dx) / maxOf(1, view.width)).coerceAtMost(.65f)
+            }
+          }
+          MotionEvent.ACTION_UP -> when {
+            dismissSwipe(dx, dy, view.width, metrics.density) -> dismissOne(c, preview)
+            !moved && abs(dx) <= slop && abs(dy) <= slop -> view.performClick()
+            else -> view.animate().translationX(0f).alpha(1f).setDuration(135).start()
+          }
+          MotionEvent.ACTION_CANCEL -> view.animate().translationX(0f).alpha(1f).setDuration(135).start()
+        }
+        true
+      }
+      banner.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, WRAP_CONTENT)
+        .apply { bottomMargin = dp(8) })
     }
-    banner.addView(details, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-    banner.addView(TextView(context).apply {
-      this.text = "×"
-      textSize = 24f
-      setTextColor(Color.WHITE)
-      gravity = Gravity.CENTER
-      contentDescription = "Закрыть уведомление"
-      setOnClickListener { clear() }
-    }, LinearLayout.LayoutParams(dp(48), dp(48)))
 
     val params = WindowManager.LayoutParams(
       minOf(dp(420), metrics.widthPixels - dp(24)), WRAP_CONTENT, type,
@@ -180,6 +237,7 @@ object FloatingMessage {
       runCatching { manager.removeViewImmediate(banner) }
     }
     previews = messages
-    handler.postDelayed(timeout, 6_000)
+    // A new message must not reset every previous card's lifetime.
+    handler.postAtTime({ update(c, previews) }, timeout, messages.minOf { it.until })
   }
 }

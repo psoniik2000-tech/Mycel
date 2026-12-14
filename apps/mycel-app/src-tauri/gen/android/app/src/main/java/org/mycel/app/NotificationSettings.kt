@@ -6,6 +6,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.PowerManager
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -18,6 +22,42 @@ import androidx.core.app.NotificationCompat
 object NotificationSettings {
   private val handler = Handler(Looper.getMainLooper())
   private val testToken = Any()
+
+  private var tone: Ringtone? = null
+
+  /** Foreground messages use the in-app stack, not a second system notification.
+   * Follow the same channel, sound, permission, volume and Do Not Disturb settings. */
+  @JvmStatic fun foregroundMessage(context: Context): Boolean {
+    val c = context.applicationContext
+    val nm = c.getSystemService(NotificationManager::class.java)
+    if (!Push.isForeground(c) || !nm.areNotificationsEnabled() ||
+      nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) return false
+    val uri = if (Build.VERSION.SDK_INT >= 26) {
+      val channel = nm.getNotificationChannel(Push.messageAlertChannel(c)) ?: return false
+      if (channel.importance == NotificationManager.IMPORTANCE_NONE) return false
+      if (channel.importance < NotificationManager.IMPORTANCE_DEFAULT) return true
+      channel.sound ?: return true
+    } else Settings.System.DEFAULT_NOTIFICATION_URI
+    val audio = c.getSystemService(AudioManager::class.java)
+    if (audio.ringerMode != AudioManager.RINGER_MODE_NORMAL || audio.getStreamVolume(AudioManager.STREAM_NOTIFICATION) == 0) return true
+    handler.post {
+      if (!Push.isForeground(c) || nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) return@post
+      runCatching {
+        tone?.stop()
+        val next = RingtoneManager.getRingtone(c, uri) ?: return@runCatching
+        next.audioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build()
+        tone = next
+        next.play()
+        handler.postDelayed({
+          if (tone === next) {
+            runCatching { next.stop() }
+            tone = null
+          }
+        }, 2_500)
+      }.onFailure { Log.w("Mycel", "Could not play incoming message sound", it) }
+    }
+    return true
+  }
 
   @JvmStatic fun openFloating(context: Context) = FloatingMessage.openSettings(context)
 

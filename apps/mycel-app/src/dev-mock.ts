@@ -1,5 +1,6 @@
 // Browser-only fake backend for UI work (`npm run dev` without Tauri). Never runs in the app or the build.
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { waveBlob } from "./voice-audio";
 
 if (import.meta.env.DEV && !(window as any).__TAURI_INTERNALS__) {
   mockWindows("main");
@@ -10,6 +11,11 @@ if (import.meta.env.DEV && !(window as any).__TAURI_INTERNALS__) {
   const photo = "data:image/svg+xml," + encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><defs><linearGradient id="g" x2="1" y2="1"><stop stop-color="#5b8bd9"/><stop offset="1" stop-color="#e8a33d"/></linearGradient></defs><rect width="400" height="300" fill="url(#g)"/><circle cx="300" cy="80" r="40" fill="#fff8"/><path d="M0 300 L120 160 L220 260 L290 200 L400 300Z" fill="#2a3b2a"/></svg>`);
   const wave = Array.from({ length: 48 }, (_, i) => Math.round(60 + 160 * Math.abs(Math.sin(i * 0.7))));
+  // A quiet, synthetic local clip makes the actual player / slider testable in the browser.
+  const hz = 16000;
+  const audio = waveBlob(Float32Array.from({ length: 14 * hz }, (_, i) =>
+    0.035 * Math.sin(2 * Math.PI * i * 300 / hz) * Math.sin(Math.PI * i / (hz / 2)) ** 2), hz);
+  const voice = { wave, duration_ms: 14_000, path: URL.createObjectURL(audio), mime: "audio/wav", size: audio.size };
   const members = [
     { id: ME, me: true, admin: true, owner: true, name: "Евгений", avatar: "", color: 0, link: null, online: false, seen: null, hidden: false },
     { id: ANNA, me: false, admin: false, owner: false, name: "Анна Смирнова", avatar: "", color: 6, link: "direct", online: true, seen: now, hidden: false },
@@ -29,7 +35,9 @@ if (import.meta.env.DEV && !(window as any).__TAURI_INTERNALS__) {
       m(ME, "Отлично, вот фото с горы", now - day - 55 * min),
       m(ME, "", now - day - 54 * min, { media: media("photo", { dims: [4, 3], path: photo }) }),
       m(ANNA, "Вау, красота 😍", now - day - 50 * min, { reactions: [["❤️", [ME]]] }),
-      m(ANNA, "", now - 40 * min, { media: media("voice", { wave, duration_ms: 14_000, path: "data:audio/wav;base64," }) }),
+      m(ANNA, "", now - 40 * min, { media: media("voice", voice) }),
+      m(ME, "", now - 39 * min, { media: media("voice", voice), voicePlayed: true }),
+      m(ME, "", now - 38 * min, { media: media("voice", voice), voicePlayed: false }),
       m(ME, "Да, давай в субботу. Я возьму палатку и горелку, с тебя карта и что-нибудь поесть на два дня", now - 30 * min, { reply: { id: "m4", author: ANNA, text: "Вау, красота 😍" } }),
       m(ANNA, "Договорились!", now - 12 * min),
       m(ANNA, "Во сколько выезжаем?", now - 11 * min),
@@ -56,8 +64,10 @@ if (import.meta.env.DEV && !(window as any).__TAURI_INTERNALS__) {
     chats,
     history: (a) => hist[a.chat] ?? [],
     calls_list: () => calls,
+    scheduled: () => [],
     peers: () => 2,
     mark_read: (a) => void (unread[a.chat] = 0),
+    read_media: () => audio.arrayBuffer(),
     set_muted: (a) => toggle(muted, a),
     set_pinned: (a) => void (pinned = a.on ? [...new Set([...pinned, a.chat])] : pinned.filter((c) => c !== a.chat)),
     set_archived: (a) => (a.on && (pinned = pinned.filter((c) => c !== a.chat)), toggle(archived, a)),
@@ -73,5 +83,5 @@ if (import.meta.env.DEV && !(window as any).__TAURI_INTERNALS__) {
     "plugin:notification|is_permission_granted": () => true,
     "plugin:app|version": () => "0.1.8-dev",
   };
-  mockIPC((cmd, args) => (cmd.startsWith("plugin:event|") ? Math.random() : (handlers[cmd]?.(args) ?? null)));
+  mockIPC((cmd, args) => handlers[cmd]?.(args) ?? null, { shouldMockEvents: true });
 }

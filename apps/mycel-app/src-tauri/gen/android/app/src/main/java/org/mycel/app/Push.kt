@@ -315,7 +315,7 @@ object Push {
     }
     val latest = previews.last()
     val style = NotificationCompat.InboxStyle().setSummaryText("Новые сообщения: ${previews.size}")
-    previews.takeLast(5).asReversed().forEach { style.addLine("${it.title}: ${it.text}") }
+    previews.takeLast(3).asReversed().forEach { style.addLine("${it.title}: ${it.text}") }
     nm.notify(SUMMARY_ID, NotificationCompat.Builder(c, messageChannel(nm))
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(latest.title)
@@ -349,6 +349,7 @@ object Push {
   private fun tag(space: String, chat: String, message: String) = "$MESSAGE_TAG$space/$chat/$message"
 
   @JvmStatic @Synchronized fun clearChat(c: Context, space: String, chat: String) {
+    FloatingMessage.clearChat(c, space, chat)
     val nm = c.getSystemService(NotificationManager::class.java)
     val prefix = tag(space, chat, "")
     val children = children(nm)
@@ -358,6 +359,7 @@ object Push {
   }
 
   @Synchronized fun remove(c: Context, space: String, chat: String, message: String) {
+    FloatingMessage.remove(c, space, message)
     val nm = c.getSystemService(NotificationManager::class.java)
     val key = tag(space, chat, message)
     nm.cancel(key, MESSAGE_ID)
@@ -392,7 +394,7 @@ object Push {
       .setContentText(text)
       .setStyle(NotificationCompat.BigTextStyle().bigText(text))
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-      .setAutoCancel(message.isEmpty())
+      .setAutoCancel(true)
       .setDefaults(NotificationCompat.DEFAULT_ALL)
       .setPriority(if (floating == null) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
       .setContentIntent(target)

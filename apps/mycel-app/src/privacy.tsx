@@ -74,9 +74,9 @@ export function PrivacySettings(p: { space: string; reopen: () => Promise<unknow
         <h3>Отчёты о прочтении</h3>
         <label class="check">
           <input type="checkbox" checked={cur()!.read_receipts} onChange={(e) => save({ read_receipts: e.currentTarget.checked })} />
-          Отправлять и видеть отметки о прочтении
+          Отправлять и видеть отметки о прочтении и прослушивании
         </label>
-        <p class="muted small">Выключено — в личных чатах собеседник не узнает, что вы прочли, и вы не увидите этого о нём. В общих чатах отметки остаются.</p>
+        <p class="muted small">Если выключить, в личных чатах никто из вас не увидит, что другой прочёл сообщение или включил голосовое. В общих чатах отметки остаются.</p>
         <h3>Кто может найти по @username</h3>
         <div class="segmented">
           <For each={[[true, "Все"], [false, "Никто"]] as [boolean, string][]}>

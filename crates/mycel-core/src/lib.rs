@@ -2156,9 +2156,27 @@ impl Node {
         if !gone.iter().any(|e| media(e).is_some()) {
             return Ok(());
         }
+        // Playback marks, like the transcript, belong to this particular copy of a note.
+        let remaining = self.all_events()?;
+        let voices: HashSet<_> = gone
+            .iter()
+            .filter(|e| matches!(media(e), Some((MediaKind::Voice, _))))
+            .map(|e| e.id)
+            .collect();
+        if !voices.is_empty() {
+            let marks: Vec<_> = remaining
+                .iter()
+                .filter_map(|(_, e)| match e.body {
+                    EventBody::VoicePlayed { target } if voices.contains(&target) => Some(e.id),
+                    _ => None,
+                })
+                .collect();
+            if !marks.is_empty() {
+                self.wipe(&marks)?;
+            }
+        }
         // A forwarded copy shares the blob: keep it while another message still shows it.
-        let kept: HashSet<_> = self
-            .all_events()?
+        let kept: HashSet<_> = remaining
             .iter()
             .filter_map(|(_, e)| media(e).map(|(_, b)| b.hash))
             .collect();
@@ -2243,6 +2261,60 @@ impl Node {
                 (e.id, s)
             })
             .collect())
+    }
+
+    /// Own voice notes played by at least one other account in this chat's history.
+    /// None means the user opted out. Never infer playback from ordinary read receipts.
+    pub fn played_voices(&self, chat: &Chat, hist: &[Event]) -> Option<HashSet<EventId>> {
+        if self.hides_reads(chat) {
+            return None;
+        }
+        let mine = self.mine();
+        let played: HashSet<_> = hist
+            .iter()
+            .filter_map(|e| match e.body {
+                EventBody::VoicePlayed { target } if !mine.contains(&e.author_device) => {
+                    Some(target)
+                }
+                _ => None,
+            })
+            .collect();
+        Some(
+            hist.iter()
+                .filter(|e| {
+                    played.contains(&e.id)
+                        && mine.contains(&e.author_device)
+                        && matches!(media(e), Some((MediaKind::Voice, _)))
+                })
+                .map(|e| e.id)
+                .collect(),
+        )
+    }
+
+    /// Called by the player only after audio has actually run. A replay on this or
+    /// a linked device does not send another mark or move the chat's read cursor.
+    pub fn mark_voice_played(&self, target: EventId) -> Result<()> {
+        let (chat, note) = self.event(&target)?;
+        if !matches!(media(&note), Some((MediaKind::Voice, _)))
+            || self.hides_reads(&chat)
+            || self.st.lock().unwrap().gid(&chat).is_err()
+        {
+            return Ok(());
+        }
+        let mine = self.mine();
+        if mine.contains(&note.author_device) {
+            return Ok(());
+        }
+        let hist = self.history(&chat)?; // excludes expired notes
+        if hist.iter().any(|e| e.id == target)
+            && !hist.iter().any(|e| {
+                mine.contains(&e.author_device)
+                    && matches!(e.body, EventBody::VoicePlayed { target: t } if t == target)
+            })
+        {
+            self.send_event(&chat, EventBody::VoicePlayed { target })?;
+        }
+        Ok(())
     }
 
     /// A mailbox accepted our event: just now (memory, persisted here) or before a restart (store).
@@ -4427,6 +4499,109 @@ mod tests {
         let p = &polls(&hist)[&poll];
         assert!(p.closed);
         assert_eq!(p.votes, [vec![], vec![[9; 32], [8; 32]]]);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn voice_playback_is_per_note_private_and_independent_of_reads() {
+        async fn until(check: impl Fn() -> bool) {
+            for _ in 0..150 {
+                if check() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("two local peers did not converge");
+        }
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        // Also works on CI hosts without LAN addresses or multicast discovery.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}");
+        let _relay = spawn_relay(&url).await.unwrap();
+        let opts = Opts {
+            extra_relays: vec![url],
+            ..Default::default()
+        };
+        let (a, _rx_a) = Node::open(dirs[0].path(), "pa", &opts).await.unwrap();
+        let (b, _rx_b) = Node::open(dirs[1].path(), "pb", &opts).await.unwrap();
+        a.create_space().unwrap();
+        a.set_profile("А", "", 0).unwrap();
+        b.join(&a.invite().await.unwrap()).await.unwrap();
+        let (to_a, to_b) = (Some(a.device_id()), Some(b.device_id()));
+        until(|| b.profiles().unwrap().contains_key(&a.device_id())).await;
+        b.open_dm(a.device_id()).unwrap();
+        b.send_text(&to_a, "hi", None).unwrap();
+        until(|| !a.unread(&to_b).unwrap().is_empty()).await;
+        let note = || {
+            a.send_msg(
+                &to_b,
+                EventBody::Media {
+                    kind: MediaKind::Voice,
+                    blob: BlobRef {
+                        hash: [7; 32],
+                        key: [0; 32],
+                        size: 10,
+                        mime: "audio/webm".into(),
+                        name: None,
+                        preview: None,
+                        duration_ms: Some(1000),
+                        dims: None,
+                    },
+                    reply_to: None,
+                    caption: None,
+                },
+                None,
+            )
+            .unwrap()
+            .id
+        };
+        let first = note();
+        let second = note();
+        let text = a.send_text(&to_b, "text", None).unwrap().id;
+        until(|| [first, second, text].iter().all(|id| b.event(id).is_ok())).await;
+        let played = || a.played_voices(&to_b, &a.history(&to_b).unwrap());
+        let marks = |n: &Node, c: &Chat| {
+            n.history(c)
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::VoicePlayed { .. }))
+                .count()
+        };
+        let receipts = |n: &Node, enabled| {
+            let mut p = n.privacy();
+            p.read_receipts = enabled;
+            n.set_privacy(p).unwrap();
+        };
+        b.mark_read(&to_a).unwrap();
+        until(|| a.statuses(&to_b).unwrap().contains(&(second, 2))).await;
+        assert!(played().unwrap().is_empty());
+        a.mark_voice_played(first).unwrap(); // own
+        b.mark_voice_played(text).unwrap(); // not a voice
+        receipts(&b, false);
+        b.mark_voice_played(second).unwrap();
+        assert_eq!(marks(&a, &to_b) + marks(&b, &to_a), 0);
+        receipts(&b, true);
+        let later = a.send_text(&to_b, "later", None).unwrap().id;
+        until(|| b.unread(&to_a).unwrap().contains(&later)).await;
+        b.mark_voice_played(second).unwrap();
+        b.mark_voice_played(second).unwrap(); // replay
+        until(|| played().unwrap().contains(&second)).await;
+        assert_eq!(played().unwrap(), HashSet::from([second]));
+        assert_eq!(marks(&b, &to_a), 1);
+        assert!(b.unread(&to_a).unwrap().contains(&later));
+        receipts(&a, false);
+        assert!(played().is_none());
+        receipts(&a, true);
+        a.delete(second, true).unwrap();
+        until(|| b.event_removed(&second).unwrap()).await;
+        assert_eq!(marks(&a, &to_b) + marks(&b, &to_a), 0);
+        assert!(b.mark_voice_played(second).is_err());
+        a.close().await;
+        b.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

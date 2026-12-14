@@ -187,6 +187,10 @@ pub enum EventBody {
     PollClose {
         poll: EventId,
     },
+    /// Playback is per message, never "up to". Append only: existing postcard tags stay stable.
+    VoicePlayed {
+        target: EventId,
+    },
 }
 
 /// A sticker is a `Text` whose text is its emoji and whose first mention is this tag plus the id

@@ -4,8 +4,9 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ask, save } from "@tauri-apps/plugin-dialog";
 import { decode } from "blurhash";
-import { Captions, Download, ExternalLink, FileText, LoaderCircle, Pause, Play, RotateCw, Save } from "lucide-solid";
+import { Captions, CircleDashed, Download, ExternalLink, FileText, Headphones, LoaderCircle, Pause, Play, RotateCw, Save } from "lucide-solid";
 import { toast } from "./toast";
+import { didPlay, waveBlob } from "./voice-audio";
 
 export type Media = {
   kind: "file" | "photo" | "video" | "voice" | "videonote";
@@ -49,7 +50,7 @@ export const size = (n: number) =>
   n < 1024 ? `${n} Б` : n < 1 << 20 ? `${(n / 1024).toFixed(0)} КБ` : n < 1 << 30 ? `${(n / (1 << 20)).toFixed(1)} МБ` : `${(n / (1 << 30)).toFixed(2)} ГБ`;
 const clock = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 export const label = (m: Media) =>
-  ({ file: `📎 ${m.name ?? "Файл"}`, photo: m.mime.endsWith(";sticker") ? "Стикер" : m.mime.startsWith("image/gif") ? "🖼 GIF" : "🖼 Фото", video: "🎬 Видео", voice: "🎤 Голосовое", videonote: "📹 Видеосообщение" })[m.kind];
+  ({ file: `📎 ${m.name ?? "Файл"}`, photo: m.mime.endsWith(";sticker") ? "Стикер" : m.mime.startsWith("image/gif") ? "🖼 GIF" : "🖼 Фото", video: "🎬 Видео", voice: "🎤 Голосовое" + (m.duration_ms ? " · " + clock(m.duration_ms) : ""), videonote: "📹 Видеосообщение" })[m.kind];
 
 function blurUrl(hash: string, w: number, h: number) {
   const cw = 32, ch = Math.max(1, Math.round((32 * h) / w));
@@ -102,7 +103,10 @@ export function useMedia(id: string, m: Media, auto: boolean) {
 }
 
 /** `tile`: a cell of an album grid, which sets the size. `onView` opens the full-screen viewer. */
-export function MediaView(p: { id: string; m: Media; onView: () => void; tile?: boolean }) {
+export function MediaView(p: {
+  id: string; m: Media; onView: () => void; tile?: boolean;
+  canReport?: boolean; played?: boolean; group?: boolean;
+}) {
   // §8.3: photos and voice always, video and files up to 20 MB.
   const { path, src, err, waiting, dlIcon, status, busy, pct, fetch } = useMedia(p.id, p.m, ["photo", "voice", "videonote"].includes(p.m.kind) || p.m.size <= 20 << 20);
   const [w, h] = p.m.dims ?? [4, 3];
@@ -133,7 +137,8 @@ export function MediaView(p: { id: string; m: Media; onView: () => void; tile?: 
           </Show>
         </Match>
         <Match when={p.m.kind === "voice"}>
-          <Voice src={src()} wave={p.m.wave ?? []} ms={p.m.duration_ms ?? 0} ready={!!path()} busy={busy()} pct={pct()} fetch={fetch} />
+          <Voice id={p.id} m={p.m} src={src()} path={path()} busy={busy()} pct={pct()} fetch={fetch}
+            canReport={p.canReport} played={p.played} group={p.group} />
           <Show when={path()}><Transcript id={p.id} path={path()!} /></Show>
         </Match>
         <Match when={p.m.kind === "videonote"}>
@@ -177,56 +182,205 @@ function playVoice(audio: HTMLAudioElement) {
   void audio.play().catch(() => { if (activeVoice === audio) activeVoice = undefined; });
 }
 
-function Voice(p: { src: string; wave: number[]; ms: number; ready: boolean; busy: boolean; pct: number; fetch: () => void }) {
+function Voice(p: {
+  id: string; m: Media; src: string; path: string | null; busy: boolean; pct: number; fetch: () => void;
+  canReport?: boolean; played?: boolean; group?: boolean;
+}) {
   let audio!: HTMLAudioElement;
+  let disposed = false, reported = false, frame = 0;
+  let fallback: string | undefined, preparing: Promise<void> | undefined;
+  let manualEnd = false;
+  let drag: number | undefined, resume = false, seekNo = 0;
   const [playing, setPlaying] = createSignal(false);
+  const [preparingSeek, setPreparingSeek] = createSignal(false);
   const [pos, setPos] = createSignal(0);
+  const [preview, setPreview] = createSignal<number>();
   const [rate, setRate] = createSignal(1);
-  const [dur, setDur] = createSignal(0);
-  // The recorded length; a WebM without it in its header reports Infinity (or junk while loading).
-  const len = () => p.ms || dur();
-  const bars = () => (p.wave.length ? p.wave : Array(64).fill(40));
-  const toggle = () => (audio.paused ? playVoice(audio) : audio.pause());
+  const [duration, setDuration] = createSignal(0);
+  const len = () => duration() || p.m.duration_ms || 0;
+  // Imported notes may lack both app duration and WebM cues. Keep the control
+  // interactive as a fraction until the first seek supplies the actual length.
+  const canIndex = () => p.m.size <= (16 << 20) && len() <= 30 * 60_000;
+  const seekable = () => !!p.path && (!!len() || canIndex());
+  const sliderMax = () => len() || 1000;
+  const current = () => len() ? Math.min(preview() ?? pos(), len()) : pos();
+  const sliderPos = () => len() ? current() : preview() ?? 0;
+  const ratio = () => Math.min(1, sliderPos() / sliderMax());
+  const bars = p.m.wave?.length ? p.m.wave.slice(0, 64) : Array(48).fill(55);
+  const report = () => {
+    if (disposed || reported || !p.canReport || !didPlay(audio, len())) return;
+    reported = true;
+    void invoke("mark_voice_played", { id: p.id }).catch(() => { reported = false; });
+  };
+  const tick = () => {
+    if (disposed || audio.paused) return;
+    if (drag === undefined && !preparingSeek()) setPos(audio.currentTime * 1000);
+    frame = requestAnimationFrame(tick);
+  };
+  const toggle = () => {
+    if (!p.path) return p.fetch();
+    if (preparingSeek()) return;
+    if (audio.paused) playVoice(audio);
+    else audio.pause();
+  };
   onCleanup(() => {
+    disposed = true;
+    cancelAnimationFrame(frame);
     audio.pause();
     if (activeVoice === audio) activeVoice = undefined;
+    if (fallback) URL.revokeObjectURL(fallback);
   });
-  const seek = (e: MouseEvent) => {
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    if (len()) { audio.currentTime = (((e.clientX - r.left) / r.width) * len()) / 1000; setPos(audio.currentTime * 1000); }
+
+  // Some WebViews accept a currentTime assignment but jump back to 0 on a stream
+  // without a seek index. Decode lazily on the device, not for the entire chat.
+  const prepare = async () => {
+    if (!p.path || fallback || !canIndex()) return;
+    const samples = await decodeVoice(p.path, 24000);
+    if (disposed) return;
+    fallback = URL.createObjectURL(waveBlob(samples, 24000));
+    setDuration(samples.length / 24);
+    audio.src = fallback;
+    audio.load();
   };
+  const seek = async (ms: number, relative = false) => {
+    if (!seekable()) return;
+    const seq = ++seekNo;
+    const target = Math.max(0, Math.min(ms, sliderMax()));
+    const fraction = relative ? target / sliderMax() : undefined;
+    resume ||= !audio.paused;
+    audio.pause();
+    setPreview(target);
+    setPreparingSeek(true);
+    try {
+      const ranges = audio.seekable;
+      const indexed = Number.isFinite(audio.duration) && ranges.length > 0 &&
+        ranges.end(ranges.length - 1) * 1000 + 100 >= target;
+      if (!fallback && canIndex() && (!indexed || !len() || p.m.mime.includes("webm"))) {
+        try {
+          await (preparing ??= prepare().finally(() => { preparing = undefined; }));
+        } catch (error) {
+          if (!indexed) throw error; // native seek can still work if the decoder is unavailable
+        }
+      }
+      if (disposed || seq !== seekNo) return;
+      if (!len()) throw new Error("Voice duration unavailable");
+      const dest = Math.min(len(), Math.max(0, fraction === undefined ? ms : fraction * len()));
+      manualEnd = dest >= len();
+      audio.currentTime = dest / 1000;
+      setPos(dest);
+      if (resume && activeVoice === audio && dest < len()) playVoice(audio);
+    } catch {
+      if (!disposed && seq === seekNo) {
+        if (resume && activeVoice === audio) playVoice(audio);
+        toast("Не удалось перемотать запись. Попробуйте ещё раз");
+      }
+    } finally {
+      if (seq === seekNo) {
+        resume = false;
+        setPreview(undefined);
+        setPreparingSeek(false);
+      }
+    }
+  };
+  const at = (e: PointerEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    return Math.round(Math.min(1, Math.max(0, (e.clientX - r.left) / Math.max(1, r.width))) * sliderMax());
+  };
+  const begin = (e: PointerEvent & { currentTarget: HTMLInputElement }) => {
+    if (!e.isPrimary || e.button !== 0 || !seekable() || preparingSeek()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.focus({ preventScroll: true });
+    e.currentTarget.setPointerCapture(e.pointerId);
+    drag = e.pointerId;
+    resume = !audio.paused;
+    audio.pause();
+    setPreview(at(e));
+  };
+  const end = (e: PointerEvent) => {
+    if (drag !== e.pointerId) return;
+    drag = undefined;
+    if (e.type === "pointerup") void seek(at(e), true);
+    else {
+      setPreview(undefined);
+      if (resume && activeVoice === audio) playVoice(audio);
+      resume = false;
+    }
+  };
+  const key = (e: KeyboardEvent) => {
+    if (e.key === " " || e.key === "Enter") {
+      e.preventDefault();
+      toggle();
+      return;
+    }
+    const jump: Record<string, number> = {
+      ArrowLeft: current() - 5000, ArrowRight: current() + 5000,
+      ArrowDown: current() - 1000, ArrowUp: current() + 1000, Home: 0, End: Infinity,
+    };
+    if (!(e.key in jump)) return;
+    e.preventDefault();
+    void seek(jump[e.key]);
+  };
+  const action = () => !p.path ? "Скачать голосовое" : playing() ? "Пауза" : "Воспроизвести голосовое";
+  const confirmation = () => p.played ? p.group ? "Слушал хотя бы один участник" : "Собеседник включил голосовое"
+    : "Подтверждения нет. У собеседника могут быть выключены отметки";
   return (
-    <div class="voice">
-      <button class="icon play" onClick={() => (p.ready ? toggle() : p.fetch())} title={p.ready ? undefined : "Скачать"}>
-        {!p.ready ? (p.busy ? <Ring pct={p.pct} /> : <Download size={18} />) : playing() ? <Pause size={18} /> : <Play size={18} />}
+    <div class="voice" classList={{ listening: playing() }}>
+      <button class="icon play" onClick={toggle} title={action()} aria-label={action()} disabled={p.busy || preparingSeek()}>
+        {p.busy ? <Ring pct={p.pct} /> : preparingSeek() ? <LoaderCircle class="spin" size={18} /> : !p.path ? <Download size={19} /> :
+          playing() ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
       </button>
-      <div class="wave" onClick={seek}>
-        <For each={bars()}>
-          {(v, i) => <i style={{ height: `${10 + (v / 255) * 90}%` }} classList={{ done: (i() + 0.5) / bars().length <= pos() / Math.max(1, len()) }} />}
-        </For>
+      <div class="voice-track">
+        <div class="wave" classList={{ dragging: preview() !== undefined }}>
+          <For each={bars}>
+            {(v, i) => <i style={{ height: `${10 + (v / 255) * 83}%` }} classList={{ done: (i() + 0.5) / bars.length <= ratio() }} />}
+          </For>
+          <span class="wave-pin" style={{ left: `${ratio() * 100}%` }} />
+          <input type="range" min="0" max={sliderMax()} step="1" value={Math.round(sliderPos())} disabled={!seekable()}
+            aria-label="Перемотать голосовое" aria-valuetext={len() ? `${clock(current())} из ${clock(len())}` : "Длительность пока неизвестна"}
+            onPointerDown={begin} onPointerMove={(e) => drag === e.pointerId && setPreview(at(e))}
+            onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end} onKeyDown={key}
+            onInput={(e) => drag === undefined && void seek(e.currentTarget.valueAsNumber, true)} />
+        </div>
+        <div class="voice-info">
+          <span class="voice-time">{clock(current())} / {len() ? clock(len()) : "–:––"}</span>
+          <Show when={p.played !== undefined}>
+            <span class="voice-receipt" classList={{ confirmed: p.played }} title={confirmation()} aria-label={confirmation()}>
+              {p.played ? <Headphones size={13} /> : <CircleDashed size={13} />}<span>{p.played ? "Прослушано" : "Нет отметки"}</span>
+            </span>
+          </Show>
+        </div>
       </div>
-      <span class="muted small">{clock(playing() || pos() ? Math.min(pos(), len() || pos()) : len())}</span>
-      <button class="link rate" onClick={() => { const r = rate() === 1 ? 1.5 : rate() === 1.5 ? 2 : 1; setRate(r); audio.playbackRate = r; }}>{rate()}×</button>
-      {/* Keeps the position on pause: playback continues from where it stopped. */}
-      <audio ref={audio} src={p.src} preload="auto"
+      <button class="rate" title="Скорость воспроизведения" aria-label={`Скорость ${rate()}×`}
+        onClick={() => { const r = rate() === 1 ? 1.5 : rate() === 1.5 ? 2 : 1; setRate(r); audio.playbackRate = r; }}>{rate()}×</button>
+      <audio ref={audio} src={p.src || undefined} preload="metadata"
         onPlay={() => {
           if (audio.paused) return;
+          manualEnd = false;
           selectVoice(audio);
           audio.playbackRate = rate();
           setPlaying(true);
+          cancelAnimationFrame(frame);
+          tick();
         }}
-        onPause={() => setPlaying(false)}
-        onEnded={() => {
+        onPause={() => {
+          if (!audio.paused) return;
+          cancelAnimationFrame(frame);
           setPlaying(false);
+          report();
+        }}
+        onEnded={() => {
+          report();
+          setPlaying(false);
+          if (activeVoice !== audio || disposed || manualEnd) return;
           setPos(0);
-          if (activeVoice !== audio) return;
           activeVoice = undefined;
           const all = Array.from(audio.closest(".msgs")?.querySelectorAll<HTMLAudioElement>(".voice audio") ?? []);
           const next = all[all.indexOf(audio) + 1];
           if (next?.getAttribute("src")) playVoice(next);
         }}
-        onDurationChange={() => isFinite(audio.duration) && setDur(audio.duration * 1000)}
-        onTimeUpdate={() => !audio.paused && setPos(audio.currentTime * 1000)} />
+        onDurationChange={() => Number.isFinite(audio.duration) && audio.duration > 0 && setDuration(audio.duration * 1000)}
+        onTimeUpdate={report} />
     </div>
   );
 }
@@ -250,10 +404,10 @@ listen<{ done: number; total: number }>("stt-progress", (e) => setSttPct(Math.ro
 const [sttLive, setSttLive] = createSignal<{ id: string; text: string; pct: number } | null>(null);
 listen<{ id: string; text: string; pct: number }>("stt-segment", (e) => setSttLive(e.payload));
 
-/** The file decoded and resampled by the WebView: 16 kHz mono, what whisper wants. */
-async function pcm16k(path: string) {
+/** Decode locally. Transcription needs 16 kHz; playback keeps the higher voice bandwidth. */
+async function decodeVoice(path: string, hz: number) {
   const data = await invoke<ArrayBuffer>("read_media", { path });
-  const a = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(data).catch(() => {
+  const a = await new OfflineAudioContext(1, 1, hz).decodeAudioData(data).catch(() => {
     throw "Не удалось разобрать звук: формат не поддерживается этим устройством";
   });
   return a.getChannelData(0);
@@ -266,7 +420,7 @@ function Transcript(p: { id: string; path: string }) {
   const [open, setOpen] = createSignal(false);
   const recognize = async () => {
     setBusy(true);
-    const pcm = await pcm16k(p.path);
+    const pcm = await decodeVoice(p.path, 16000);
     try {
       setText(await invoke<string>("transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers: { id: p.id, model: sttKind() } }));
     } finally {

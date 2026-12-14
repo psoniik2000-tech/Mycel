@@ -337,12 +337,54 @@ fn notify(app: &AppHandle, space: &str, chat: &str, ev: &Event, title: String, b
     {
         return;
     }
+    // Android's background path is entirely native. While in Mycel a different
+    // conversation gets one in-app card and a channel-aware tone, not two alerts.
+    #[cfg(target_os = "android")]
+    if !is_call_offer(ev) && can_auto_read(app) {
+        if *app.state::<OpenChat>().0.lock().unwrap() == format!("{space}/{chat}") {
+            return;
+        }
+        let allowed = vault::with_class("org.mycel.app.NotificationSettings", |env, class, ctx| {
+            env.call_static_method(
+                class,
+                "foregroundMessage",
+                "(Landroid/content/Context;)Z",
+                &[jni::objects::JValue::Object(ctx)],
+            )?
+            .z()
+        })
+        .unwrap_or(false);
+        if allowed {
+            let _ = app.emit("message-alert", serde_json::json!({
+                "space": space, "chat": chat, "message": hex(&ev.id), "title": title, "body": body,
+            }));
+        }
+        return;
+    }
     #[cfg(windows)]
-    windows_notifications::show(app, space, chat, &hex(&ev.id), &title, &body);
+    windows_notifications::show(
+        app,
+        space,
+        chat,
+        &hex(&ev.id),
+        &title,
+        &body,
+        app.state::<NotificationSound>().0.load(Ordering::Relaxed),
+    );
     #[cfg(not(any(windows, target_os = "android")))]
     {
         let _ = (space, chat, ev);
-        let _ = app.notification().builder().title(title).body(body).show();
+        #[cfg(target_os = "macos")]
+        let sound = "Ping";
+        #[cfg(not(target_os = "macos"))]
+        let sound = "message-new-instant";
+        let _ = app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .sound(sound)
+            .show();
     }
     #[cfg(target_os = "android")]
     let _ = (
@@ -381,7 +423,7 @@ fn event_notification_id(ev: &Event) -> String {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(windows, target_os = "android"))]
 fn removed_notification(node: &Node, ev: &Event) -> Option<String> {
     match &ev.body {
         EventBody::Delete { target } if node.event_removed(target).unwrap_or(false) => {
@@ -725,6 +767,9 @@ struct Msg {
     ts: u64,
     /// Own messages: 0 ⏱, 1 ✓, 2 ✓✓ (§7.4).
     status: u8,
+    /// Separate from the read ticks. Omitted when receipts are private or not applicable.
+    #[serde(rename = "voicePlayed", skip_serializing_if = "Option::is_none")]
+    voice_played: Option<bool>,
     media: Option<Media>,
     call: Option<CallView>,
     reply: Option<Reply>,
@@ -1023,6 +1068,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             sticker: None,
             ts: ev.timestamp_ms,
             status: 2,
+            voice_played: None,
             media: None,
             call: Some(c),
             reply: None,
@@ -1054,6 +1100,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             sticker: None,
             ts: ev.timestamp_ms,
             status: 2,
+            voice_played: None,
             media: None,
             call: None,
             reply: None,
@@ -1102,6 +1149,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
         sticker: ev.body.sticker().map(Into::into),
         ts: ev.timestamp_ms,
         status: 0,
+        voice_played: None,
         media: mv,
         call: None,
         reply,
@@ -1329,12 +1377,20 @@ fn chat_msgs(
     let st: HashMap<_, _> = statuses(n, chat).into_iter().collect();
     let hist = n.history(chat).map_err(err)?;
     let cx = Ctx::new(n, &hist, &chat_id(chat), profiles);
+    let played = hist
+        .iter()
+        .any(|e| matches!(media(e), Some((MediaKind::Voice, _))))
+        .then(|| n.played_voices(chat, &hist))
+        .flatten();
     Ok(hist
         .iter()
-        .filter_map(|e| msg(n, e, &cx))
-        .map(|m| Msg {
-            status: st.get(&m.id).copied().unwrap_or(0),
-            ..m
+        .filter_map(|e| {
+            let mut m = msg(n, e, &cx)?;
+            m.status = st.get(&m.id).copied().unwrap_or(0);
+            if m.mine && matches!(media(e), Some((MediaKind::Voice, _))) {
+                m.voice_played = played.as_ref().map(|ids| ids.contains(&e.id));
+            }
+            Some(m)
         })
         .collect())
 }
@@ -1647,9 +1703,15 @@ async fn unlock(
             if !current && !is(st.call_node()) {
                 break;
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(windows, target_os = "android"))]
             if let Some(message) = removed_notification(&node, &ev) {
-                remove_notification(&space, &message);
+                #[cfg(target_os = "android")]
+                {
+                    remove_notification(&space, &message);
+                    let _ = app.emit("dismiss-alert", (&space, &message));
+                }
+                #[cfg(windows)]
+                windows_notifications::dismiss(&app, String::new(), Some(message));
             }
             let Ok((chat, _)) = node.event(&ev.id) else {
                 continue;
@@ -2112,6 +2174,15 @@ fn can_auto_read(app: &AppHandle) -> bool {
     }
     #[cfg(all(not(desktop), not(target_os = "android")))]
     return app.state::<Visible>().0.load(Ordering::Relaxed);
+}
+
+#[tauri::command]
+async fn mark_voice_played(app: AppHandle, st: State<'_, App>, id: String) -> R<()> {
+    let (n, space) = st.open()?;
+    if !archive_only(&data_dir(&app)?, &space, &n)? {
+        n.mark_voice_played(unhex(&id)?).map_err(err)?;
+    }
+    Ok(())
 }
 
 /// A visible chat or an explicit action sends a Read receipt (§7.4).
@@ -2802,11 +2873,23 @@ fn body<'a>(request: &'a tauri::ipc::Request<'_>) -> R<std::borrow::Cow<'a, [u8]
     }
 }
 
-/// PC: `space/chat` the user looks at (focused window, chat on screen); empty when none.
+/// `space/chat` the user looks at (focused window, chat on screen); empty when none.
 struct OpenChat(Mutex<String>);
+struct NotificationSound(AtomicBool);
+
+#[tauri::command]
+fn set_notification_sound(app: AppHandle, enabled: bool) {
+    app.state::<NotificationSound>()
+        .0
+        .store(enabled, Ordering::Relaxed);
+}
 
 #[tauri::command]
 fn set_open_chat(app: AppHandle, chat: String) {
+    #[cfg(windows)]
+    if !chat.is_empty() {
+        windows_notifications::dismiss(&app, chat.clone(), None);
+    }
     *app.state::<OpenChat>().0.lock().unwrap() = chat;
 }
 
@@ -2839,8 +2922,15 @@ async fn privacy(st: State<'_, App>) -> R<Privacy> {
 }
 
 #[tauri::command]
-async fn set_privacy(st: State<'_, App>, privacy: Privacy) -> R<()> {
-    st.node()?.set_privacy(privacy).map_err(err)
+async fn set_privacy(app: AppHandle, st: State<'_, App>, privacy: Privacy) -> R<()> {
+    let n = st.node()?;
+    let refresh = n.privacy().read_receipts != privacy.read_receipts;
+    n.set_privacy(privacy).map_err(err)?;
+    if refresh {
+        // Hide existing DM confirmations now, rather than waiting for the next message.
+        let _ = app.emit("history-changed", ());
+    }
+    Ok(())
 }
 
 /// A file picked in the WebView (Android has no paths): raw body saved as temp/`name`; returns the path for `send_files`.
@@ -4067,6 +4157,7 @@ pub fn run() {
         .manage(App::default())
         .manage(Visible(AtomicBool::new(true)))
         .manage(OpenChat(Mutex::default()))
+        .manage(NotificationSound(AtomicBool::new(true)))
         .invoke_handler(tauri::generate_handler![
             tor,
             stt::stt_model,
@@ -4174,10 +4265,12 @@ pub fn run() {
             peers,
             set_visible,
             set_open_chat,
+            set_notification_sound,
             set_present,
             privacy,
             set_privacy,
             mark_read,
+            mark_voice_played,
             set_muted,
             set_look,
             get_look,
