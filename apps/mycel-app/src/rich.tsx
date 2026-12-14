@@ -1,5 +1,7 @@
 // Emoji drawn as Twemoji SVGs shipped with the app (/emoji, see vite.config.ts), like in Telegram.
-import { createEffect, createSignal, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createEffect, createSignal, Match, onCleanup, onMount, Show, Switch, type JSX } from "solid-js";
+import { toast } from "./toast";
+import { splitLinks } from "./web-links";
 import { invoke } from "@tauri-apps/api/core";
 import { EMOJI_RE, emojiFile, isArt } from "./emoji";
 import { motionEnabled } from "./motion";
@@ -16,15 +18,23 @@ export function Emoji(p: { e: string }) {
 /** Plain text with its emoji replaced by pictures (alt keeps copy-paste intact). */
 export const rich = (text: string) => text.split(EMOJI_RE).map((s, i) => (i % 2 && isArt(s) ? <Emoji e={s} /> : s));
 
-/** `rich` text where http(s) links open in the system browser (trailing punctuation stays outside). */
-export const richLinks = (text: string) =>
-  text.split(/(https?:\/\/[^\s<>"]+)/).map((s, i) => {
-    if (!(i % 2)) return rich(s);
-    const url = s.replace(/[.,;:!?)\]}»"']+$/, "");
-    return [
-      <a class="ext" href={url} style={{ color: "inherit", "text-decoration": "underline", "word-break": "break-all" }} onClick={(e) => (e.preventDefault(), e.stopPropagation(), invoke("open_link", { url }).catch(() => {}))}>{url}</a>,
-      s.slice(url.length),
-    ];
+/** Native open only on a deliberate activation. A drag, hold or selection
+ * must not escape into the browser or navigate the WebView itself. */
+export function followWebLink(event: MouseEvent, url: string) {
+  event.preventDefault();
+  const target = event.currentTarget as Element;
+  if (event.shiftKey || target.closest(".selecting")) return;
+  event.stopPropagation();
+  if (event.button > 1 || (window.getSelection()?.toString() ?? "").length) return;
+  void invoke("open_link", { url }).catch(() => toast("Не удалось открыть ссылку. Проверьте браузер по умолчанию."));
+}
+
+export const richLinks = (text: string, renderText: (s: string) => JSX.Element = rich) =>
+  splitLinks(text).map((part) => {
+    if (!part.url) return renderText(part.text);
+    const url = part.url;
+    return <a class="ext" href={url} rel="noopener noreferrer" draggable={false}
+      onClick={(e) => followWebLink(e, url)} onAuxClick={(e) => followWebLink(e, url)}>{part.text}</a>;
   });
 
 const visibleEmoji =new WeakMap<Element, () => void>();

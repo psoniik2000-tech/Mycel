@@ -13,25 +13,29 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
 mod directory;
+mod session;
 mod spaces;
 mod stt;
 mod update;
 mod vault;
 #[cfg(windows)]
 mod video_win;
+mod web;
 #[cfg(windows)]
 mod windows_notifications;
 
 type R<T> = Result<T, String>;
 
+type ClosingTasks = Mutex<Vec<(String, tauri::async_runtime::JoinHandle<()>)>>;
+
 /// The open space: one node at a time, swapped without restarting the app. The second slot keeps
 /// the space left during a call open in the background until that call ends. The third holds nodes
 /// still closing (iroh waits for peers to ack the close, up to ~3 s): a switch does not wait for them.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct App(
-    Mutex<Option<Open>>,
-    Mutex<Option<Open>>,
-    Mutex<Vec<(String, tauri::async_runtime::JoinHandle<()>)>>,
+    Arc<Mutex<Option<Open>>>,
+    Arc<Mutex<Option<Open>>>,
+    Arc<ClosingTasks>,
 );
 
 struct Open {
@@ -156,6 +160,28 @@ async fn keep_relay(
 }
 
 impl App {
+    // A recreated Activity gets a new handle, not a new owner of the database.
+    #[cfg(target_os = "android")]
+    fn process() -> Self {
+        static STATE: std::sync::LazyLock<App> = std::sync::LazyLock::new(App::default);
+        STATE.clone()
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn process() -> Self {
+        Self::default()
+    }
+
+    fn node_for(&self, id: &str) -> Option<Arc<Node>> {
+        [&self.0, &self.1].into_iter().find_map(|slot| {
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .filter(|o| o.id == id)
+                .map(|o| o.node.clone())
+        })
+    }
+
     fn node(&self) -> R<Arc<Node>> {
         self.0
             .lock()
@@ -475,7 +501,12 @@ fn clear_chat_notifications(space: &str, chat: &str) {
 
 /// Set at startup: `Push.wake` (JNI) has no other way to reach the app.
 #[cfg(target_os = "android")]
-static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+static APP: Mutex<Option<AppHandle>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+fn android_app() -> Option<AppHandle> {
+    APP.lock().unwrap().clone()
+}
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
@@ -484,8 +515,8 @@ extern "system" fn Java_org_mycel_app_Push_activityVisibilityChanged(
     _cls: jni::objects::JClass<'_>,
     visible: jni::sys::jboolean,
 ) {
-    if let Some(app) = APP.get() {
-        shown(app, visible != 0);
+    if let Some(app) = android_app() {
+        shown(&app, visible != 0);
     }
 }
 
@@ -498,7 +529,7 @@ extern "C" fn Java_org_mycel_app_Push_wake(
     _env: *mut std::ffi::c_void,
     _cls: *mut std::ffi::c_void,
 ) -> i32 {
-    let Some(n) = APP.get().and_then(|a| a.state::<App>().node().ok()) else {
+    let Some(n) = App::process().node().ok() else {
         return 0;
     };
     match tauri::async_runtime::block_on(async {
@@ -516,7 +547,7 @@ extern "system" fn Java_org_mycel_app_Push_tokenChanged(
     _cls: jni::objects::JClass<'_>,
     token: jni::objects::JString<'_>,
 ) {
-    if let Some(n) = APP.get().and_then(|a| a.state::<App>().node().ok())
+    if let Some(n) = App::process().node().ok()
         && let Ok(t) = env.get_string(&token)
     {
         n.set_push_token(String::from(t));
@@ -541,14 +572,28 @@ extern "system" fn Java_org_mycel_app_Push_pull<'l>(
         let root = PathBuf::from(String::from(env.get_string(&root).ok()?));
         let cache = String::from(env.get_string(&cache).ok()?);
         tmpdir(cache);
+        // wake() and pull() are separate JNI calls. The UI may have opened,
+        // switched or closed a space between them. Re-check under the gate.
+        let (_owner, interrupt) = session::ACCESS.worker()?;
+        let state = App::process();
         let list = spaces::List::load(&root).ok()?;
         let id = list.last.clone()?;
+        list.space(&id)?;
+        if let Some(live) = state.node_for(&id) {
+            return Some(tauri::async_runtime::block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(8), live.sync_now())
+                    .await
+                    .unwrap_or(false)
+            }));
+        }
+        tauri::async_runtime::block_on(state.settled(&id));
         let pw = vault::load_in(&mut env, &root, &id)?;
         Some(tauri::async_runtime::block_on(pull(
             &root,
             &id,
             &pw,
             &list,
+            interrupt,
             |chat, message, title, text| {
                 let result = env.with_local_frame(8, |env| {
                 let space = env.new_string(&id)?;
@@ -620,6 +665,7 @@ async fn pull(
     id: &str,
     pw: &str,
     list: &spaces::List,
+    mut interrupt: tokio::sync::watch::Receiver<()>,
     mut report: impl FnMut(&str, &str, &str, &str) -> bool,
 ) -> bool {
     use tokio::time::{Duration, Instant, sleep_until};
@@ -663,6 +709,7 @@ async fn pull(
                         }
                     }
                 }
+                _ = interrupt.changed() => break,
                 _ = &mut quiet => break,
             }
         }
@@ -725,13 +772,16 @@ extern "system" fn Java_org_mycel_app_Push_act<'l>(
             .ok()
         };
         // Sending posts to the mailbox with tokio::spawn: run inside the runtime.
-        let live = APP.get().and_then(|a| a.state::<App>().open().ok());
-        if let Some((n, _)) = live.filter(|(_, id)| *id == space) {
+        let (_owner, _interrupt) = session::ACCESS.worker()?;
+        let state = App::process();
+        if let Some(n) = state.node_for(&space) {
             return tauri::async_runtime::block_on(async { act(&n) });
         }
         tmpdir(cache);
         let root = PathBuf::from(root);
         let list = spaces::List::load(&root).ok()?;
+        list.space(&space)?;
+        tauri::async_runtime::block_on(state.settled(&space));
         let pw = vault::load_in(&mut env, &root, &space)?;
         tauri::async_runtime::block_on(async {
             // The BroadcastReceiver must finish quickly even when the mailbox is slow.
@@ -936,6 +986,7 @@ struct Media {
 
 #[derive(Serialize)]
 struct Status {
+    generation: u64,
     spaces: Vec<SpaceRow>,
     last: Option<String>,
     /// The open space, if any.
@@ -1458,7 +1509,8 @@ fn archive_only(root: &Path, id: &str, node: &Node) -> R<bool> {
 
 // Commands that touch the node are async: they run on the tokio runtime, which core needs for spawn.
 #[tauri::command]
-fn status(app: AppHandle, st: State<App>) -> R<Status> {
+async fn status(app: AppHandle, st: State<'_, App>) -> R<Status> {
+    let _owner = session::ACCESS.foreground().await;
     let root = data_dir(&app)?;
     let list = spaces::List::load(&root).map_err(|e| e.to_string())?;
     let open = st.0.lock().unwrap();
@@ -1468,6 +1520,7 @@ fn status(app: AppHandle, st: State<App>) -> R<Status> {
         None => false,
     };
     Ok(Status {
+        generation: session::ACCESS.generation(),
         spaces: list
             .spaces
             .into_iter()
@@ -1503,7 +1556,18 @@ async fn unlock(
     anchor: Option<String>,
     relays: Option<Vec<String>>,
     mailbox: Option<String>,
+    generation: Option<u64>,
+    reconfigure: Option<bool>,
 ) -> R<bool> {
+    let _owner = session::ACCESS.opening(generation).await?;
+    // A delayed settings action (e.g. a public-IP lookup) may arrive after
+    // logout or a switch. It can reconfigure only the still-current space.
+    if reconfigure.unwrap_or(false) && !id.as_deref().is_some_and(|id| st.is_open(id)) {
+        return Err("session retired".into());
+    }
+    if id.is_none() && password.is_none() {
+        return Err("no saved password".into());
+    }
     let relays = relays.unwrap_or_default();
     for r in &relays {
         r.parse::<mycel_core::RelayUrl>()
@@ -1513,7 +1577,8 @@ async fn unlock(
     let tor = tor_dir(&root).is_some();
     let mut list = spaces::List::load(&root).map_err(|e| e.to_string())?;
     let id = match id {
-        Some(id) => id,
+        Some(id) if list.space(&id).is_some() => id,
+        Some(_) => return Err("session retired".into()),
         None => {
             let id = spaces::new_id();
             list.spaces.push(spaces::Space {
@@ -1526,6 +1591,8 @@ async fn unlock(
                 hidden: vec![],
                 removed: vec![],
             });
+            // A new folder must already be listed before Node creates it.
+            list.save(&root).map_err(|e| e.to_string())?;
             id
         }
     };
@@ -1546,19 +1613,48 @@ async fn unlock(
                     o.anchor.clone(),
                 )
             });
+    let pw = session::credential(
+        password.as_deref(),
+        open.as_ref().map(|(p, ..)| p.as_str()),
+        || vault::load(&root, &id),
+    )?;
+    if st
+        .1
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|o| o.id == id && o.password != pw)
+    {
+        return Err("wrong password or corrupt database".into());
+    }
+    // Never persist the requested target or its connection settings before
+    // authentication succeeds. A failed switch must not become the next login.
+    let record = || -> R<()> {
+        if password.is_some() {
+            if remember {
+                if let Err(e) = vault::save(&root, &id, &pw) {
+                    if !cfg!(target_os = "linux") {
+                        return Err(e);
+                    }
+                    eprintln!("mycel: password not remembered (no Secret Service): {e}");
+                }
+            } else {
+                vault::forget(&root, &id);
+            }
+        }
+        spaces::List::edit(&root, |current| {
+            current.last = Some(id.clone());
+            (current.n0, current.relays, current.mailbox) = (n0, relays.clone(), mailbox.clone());
+        })
+        .map_err(|e| e.to_string())
+    };
     if let Some((_, true, _)) = open {
         let node = st.node()?;
+        if password.is_some() {
+            record()?;
+        }
         return Ok(node.admin().is_ok() || archive_only(&root, &id, &node)?);
     }
-    let pw = match (&password, open) {
-        (Some(p), _) => p.clone(),
-        (None, Some((p, ..))) => p,
-        (None, None) => vault::load(&root, &id).ok_or("no saved password")?,
-    };
-    // Listed before the node creates its folder, so List::load never takes it for an orphan.
-    list.last = Some(id.clone());
-    (list.n0, list.relays, list.mailbox) = (n0, relays.clone(), mailbox.clone());
-    list.save(&root).map_err(|e| e.to_string())?;
     st.close().await;
     // Back to the space whose call runs in the background: its node is still open.
     let bg = st.1.lock().unwrap().take_if(|o| o.id == id);
@@ -1569,10 +1665,16 @@ async fn unlock(
             && o.mailbox == mailbox
             && o.tor == tor
         {
-            let admin = o.node.admin().is_ok();
-            let archive = archive_only(&root, &id, &o.node)?;
-            *st.0.lock().unwrap() = Some(o);
-            return Ok(admin || archive);
+            let ready = archive_only(&root, &id, &o.node).and_then(|archive| {
+                record()?;
+                Ok(o.node.admin().is_ok() || archive)
+            });
+            if ready.is_ok() {
+                *st.0.lock().unwrap() = Some(o);
+            } else {
+                *st.1.lock().unwrap() = Some(o);
+            }
+            return ready;
         }
         let _ = o.node.call_end();
         o.node.close().await;
@@ -1604,7 +1706,7 @@ async fn unlock(
     // An anchor also keeps every blob for members who were offline when it was sent.
     let dir = spaces::dir(&root, &id);
     st.settled(&id).await;
-    let (node, mut rx) = Node::open(
+    let (node, mut rx) = session::open(
         &dir,
         &pw,
         &Opts {
@@ -1617,28 +1719,23 @@ async fn unlock(
             ..Default::default()
         },
     )
-    .await
-    .map_err(err)?;
-    if password.is_some() {
-        if remember {
-            // Linux without a keyring daemon: log in anyway, just ask again next time.
-            if let Err(e) = vault::save(&root, &id, &pw) {
-                if !cfg!(target_os = "linux") {
-                    return Err(e);
-                }
-                eprintln!(
-                    "mycel: password not remembered (no Secret Service, e.g. gnome-keyring): {e}"
-                );
-            }
-        } else {
-            vault::forget(&root, &id);
+    .await?;
+    // A vault or metadata error after a successful native open must also
+    // release the blob store. A Node's event tasks can outlive its last Arc.
+    let ready = (|| -> R<bool> {
+        let archive = archive_only(&root, &id, &node)?;
+        let path = std::path::absolute(dir.join("view")).map_err(|e| e.to_string())?;
+        record()?;
+        let _ = app.asset_protocol_scope().allow_directory(path, true);
+        Ok(archive)
+    })();
+    let archive = match ready {
+        Ok(archive) => archive,
+        Err(e) => {
+            node.close().await;
+            return Err(e);
         }
-    }
-    // <img>/<video> load decrypted media through the asset protocol.
-    let _ = app.asset_protocol_scope().allow_directory(
-        std::path::absolute(dir.join("view")).map_err(|e| e.to_string())?,
-        true,
-    );
+    };
     // The FCM token MainActivity/PushService wrote (Android): the mailbox wakes this phone.
     if let Ok(t) = std::fs::read_to_string(root.join("push_token")) {
         node.set_push_token(t.trim().to_string());
@@ -1649,7 +1746,6 @@ async fn unlock(
     #[cfg(not(target_os = "android"))]
     node.set_active(can_auto_read(&app));
     let in_space = node.admin().is_ok();
-    let archive = archive_only(&root, &id, &node)?;
     let space = id.clone();
     *st.0.lock().unwrap() = Some(Open {
         node: node.clone(),
@@ -1669,6 +1765,8 @@ async fn unlock(
     let (mut stored, app2, node2) = (node.stored_events(), app.clone(), node.clone());
     tauri::async_runtime::spawn(async move {
         while stored.changed().await.is_ok() {
+            #[cfg(target_os = "android")]
+            let app2 = android_app().unwrap_or_else(|| app2.clone());
             let chat = *stored.borrow_and_update();
             let _ = app2.emit("status", statuses(&node2, &chat));
         }
@@ -1676,12 +1774,16 @@ async fn unlock(
     let (mut updated, app2) = (node.history_updates(), app.clone());
     tauri::async_runtime::spawn(async move {
         while updated.changed().await.is_ok() {
+            #[cfg(target_os = "android")]
+            let app2 = android_app().unwrap_or_else(|| app2.clone());
             let _ = app2.emit("history-changed", ());
         }
     });
     let (mut typing, app2, node2) = (node.typing_events(), app.clone(), node.clone());
     tauri::async_runtime::spawn(async move {
         while let Some(t) = typing.recv().await {
+            #[cfg(target_os = "android")]
+            let app2 = android_app().unwrap_or_else(|| app2.clone());
             let _ = app2.emit(
                 "typing",
                 TypingSignal {
@@ -1695,6 +1797,8 @@ async fn unlock(
     });
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
+            #[cfg(target_os = "android")]
+            let app = android_app().unwrap_or_else(|| app.clone());
             // Another space was opened since: its own loop reports; this one (in a call) only
             // notifies and passes on its call's signals.
             let st = app.state::<App>();
@@ -2588,11 +2692,12 @@ async fn fetch_preview(url: &str) -> Option<mycel_core::LinkPreview> {
 
 /// A link card's tap: only web addresses go to the system browser.
 #[tauri::command]
-fn open_link(url: String) -> R<()> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("not a web link".into());
-    }
-    tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
+async fn open_link(app: AppHandle, url: String) -> R<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let safe = web::checked(&url)?;
+    app.opener()
+        .open_url(safe.as_str(), None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3420,6 +3525,7 @@ async fn typing(st: State<'_, App>, chat: String, voice: bool) -> R<()> {
 
 #[tauri::command]
 async fn call_end(st: State<'_, App>) -> R<()> {
+    let _owner = session::ACCESS.foreground().await;
     if st.1.lock().unwrap().is_some() {
         st.end_bg().await;
         return Ok(());
@@ -3564,14 +3670,23 @@ async fn peers(st: State<'_, App>) -> R<usize> {
 }
 
 #[tauri::command]
-async fn close_space(st: State<'_, App>) -> R<()> {
+async fn close_space(app: AppHandle, st: State<'_, App>, clear_last: Option<bool>) -> R<()> {
+    let _owner = session::ACCESS.foreground().await;
+    session::ACCESS.retire();
     st.close().await;
+    // Explicitly returning to the account picker is not an automatic resume.
+    // A backup restore, on the other hand, deliberately supplies a new last id.
+    if clear_last.unwrap_or(false) {
+        spaces::List::edit(&data_dir(&app)?, |list| list.last = None).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
 /// Deletes a space's data from this device (the space itself lives on with the others).
 #[tauri::command]
 async fn remove_space(app: AppHandle, st: State<'_, App>, id: String) -> R<()> {
+    let _owner = session::ACCESS.foreground().await;
+    session::ACCESS.retire();
     let root = data_dir(&app)?;
     if spaces::List::load(&root)
         .map_err(|e| e.to_string())?
@@ -3610,7 +3725,8 @@ async fn remove_space(app: AppHandle, st: State<'_, App>, id: String) -> R<()> {
 
 /// Settings: remember the open space's password on this device (no password at start).
 #[tauri::command]
-fn set_remember(app: AppHandle, st: State<App>, on: bool) -> R<()> {
+async fn set_remember(app: AppHandle, st: State<'_, App>, on: bool) -> R<()> {
+    let _owner = session::ACCESS.foreground().await;
     let root = data_dir(&app)?;
     let open = st.0.lock().unwrap();
     let o = open.as_ref().ok_or("locked")?;
@@ -3623,7 +3739,8 @@ fn set_remember(app: AppHandle, st: State<App>, on: bool) -> R<()> {
 }
 
 #[tauri::command]
-fn change_password(app: AppHandle, st: State<App>, old: String, new: String) -> R<()> {
+async fn change_password(app: AppHandle, st: State<'_, App>, old: String, new: String) -> R<()> {
+    let _owner = session::ACCESS.foreground().await;
     let root = data_dir(&app)?;
     let mut open = st.0.lock().unwrap();
     let o = open.as_mut().ok_or("locked")?;
@@ -4151,10 +4268,17 @@ pub fn run() {
     #[cfg(windows)]
     let b = b.plugin(tauri_plugin_updater::Builder::new().build());
     b.plugin(tauri_plugin_dialog::init())
+        // Use the OS bridge on Android too. Only our checked open_link command
+        // can open a URL; don't install an additional JS click handler.
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         // mycel://join/… links; a second launch hands them over through single-instance.
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
-        .manage(App::default())
+        .manage(App::process())
         .manage(Visible(AtomicBool::new(true)))
         .manage(OpenChat(Mutex::default()))
         .manage(NotificationSound(AtomicBool::new(true)))
@@ -4320,7 +4444,7 @@ pub fn run() {
                 std::env::set_var("TMPDIR", _app.path().app_cache_dir()?)
             };
             #[cfg(target_os = "android")]
-            let _ = APP.set(_app.handle().clone());
+            let _ = APP.lock().unwrap().replace(_app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())

@@ -1,7 +1,7 @@
 // @mentions in group chats, like in Telegram: the picker over the composer and the links in messages.
 import { createEffect, createMemo, createSignal, For, JSX, on, Show } from "solid-js";
 import { usernameOf } from "./directory";
-import { richLinks } from "./rich";
+import { rich, richLinks } from "./rich";
 
 type Person = { id: string; me: boolean; name: string | null };
 const NICK = /(?<![\p{L}\p{N}_])@([\p{L}\p{N}_]+)/gu;
@@ -39,12 +39,12 @@ export function mentionIds(text: string, people: Person[]) {
 export function mentionText(text: string, people: Person[], open: (id: string) => void): JSX.Element {
   if (!text.includes("@")) return richLinks(text);
   const map = lookup(people);
-  return text.split(NICK).map((s, i) => {
-    if (!(i % 2)) return richLinks(s);
+  return richLinks(text, (plain) => plain.split(NICK).map((s, i) => {
+    if (!(i % 2)) return rich(s);
     const id = map.get(s.toLowerCase());
     if (!id) return `@${s}`;
     return <a class="mention" href="#" onClick={(e) => (e.preventDefault(), e.stopPropagation(), !people.find((m) => m.id === id)?.me && open(id))}>@{s}</a>;
-  });
+  }));
 }
 
 /** The member list shown while an `@…` is being typed. `people` is empty outside group chats. */

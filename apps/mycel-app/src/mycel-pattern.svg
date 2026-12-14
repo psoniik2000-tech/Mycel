@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="306" viewBox="0 0 320 306">
+  <!-- A small woodland field guide. Original, single-ink line work for Mycel. -->
+  <g fill="none" stroke="#619482" stroke-opacity=".225" stroke-width="1.55" stroke-linejoin="round" stroke-linecap="round">
+    <g transform="translate(15 23) rotate(-22 21 21)">
+      <path d="M1 20C2 8 14 0 22 0s21 11 21 20c-2 5-40 6-42 0Zm16 4-4 13c-1 6 19 6 18 0l-4-13M3 18q19-3 38 0M20 29v4"/>
+      <circle cx="14" cy="11" r="2.8"/><circle cx="29" cy="9" r="2.2"/>
+    </g>
+    <g transform="translate(106 12) rotate(14 16 19)">
+      <path d="M17 0c5 7 13 14 13 23a14 14 0 1 1-28 0c0-8 9-16 15-23ZM8 24q0 6 7 7M20 15l3 4"/>
+    </g>
+    <g transform="translate(190 34) rotate(20)">
+      <circle cx="18" cy="17" r="15"/>
+      <path d="M4 11C-8 16-8 21 17 21S44 16 32 11M12 27l5-1m-6-14 2-2m12 4 1-1"/>
+    </g>
+    <g transform="translate(258 16) rotate(-11 20 20)">
+      <path d="M3 38Q0 10 37 3q6 35-34 35Zm-2 4 28-29M13 29l1-12m5 6 10-1"/>
+    </g>
+    <g transform="translate(67 79) rotate(15 19 12)">
+      <path d="M0 8q2 18 17 22 15-3 17-22ZM34 11q14-4 6 8-4 4-12 3M3 32h29M9 4q4-2 1-6m10 6q4-2 1-6"/>
+    </g>
+    <g transform="translate(139 91) rotate(-15 22 16)">
+      <path d="M0 34 22 1l24 33H0ZM14 13l5 4 6-4 5 3M22 1v-8l11 3-11 4M17 33l6-10 6 10"/>
+    </g>
+    <g transform="translate(228 82) rotate(13 18 24)">
+      <path d="M22 10C5-5-2 17 10 27l12 10 13-10C50 9 30-1 22 10Zm-6 3q-4-3-6 3"/>
+    </g>
+    <g transform="translate(25 134) rotate(-21 15 12)">
+      <path d="M0 15Q12-5 20 10 28-2 38 15q-17 0-19 13Q13 15 0 15Z"/>
+    </g>
+    <g transform="translate(105 148) rotate(18 14 24)">
+      <path d="M15 0c0 12-9 12-14 21h8L0 31h13v9h5v-9h13l-9-10h8C20 11 16 9 15 0ZM13 18l4 4"/>
+    </g>
+    <g transform="translate(197 149) rotate(-19 17 17)">
+      <path d="M2 33q7-9 8-21C12-3 33-2 33 13s-8 21-19 16L2 33Zm13-9 4-5 5 1M19 14l3-3"/>
+    </g>
+    <g transform="translate(269 144) rotate(23 18 16)">
+      <path d="M0 26q7-8 14 0 2-22 21-19v22q-12 1-20 6Q7 28 0 32ZM14 26Q13 8 0 7v19M19 25l9-4"/>
+    </g>
+    <g transform="translate(49 207) rotate(12 16 16)">
+      <path d="M4 9c-8 11 1 25 13 25 18 0 22-24 9-30C16-1 10 2 4 9ZM14 34l-5 7h16l-5-7M8 22q-2-6 2-11m7 3v5"/>
+    </g>
+    <g transform="translate(142 209) rotate(-15 19 18)">
+      <path d="M3 24C3 7 12 1 20 4c8-3 18 3 18 20 0 16-11 19-18 15C12 43 3 37 3 24Zm17-20q0-8-6-11m7 11q4-10 12-11-1 9-12 11M10 19q0-5 4-7"/>
+    </g>
+    <g transform="translate(240 223) rotate(19 19 15)">
+      <path d="M1 21 16 1l7 10 5-6 13 21H2ZM9 12l6 3 5-5m7 7 6-3"/>
+    </g>
+    <g transform="translate(85 272) rotate(-18 16 12)">
+      <path d="M0 10q0-7 10-5c4-10 21-6 19 5 9-3 13 11 1 11H8q-9 0-8-11Z"/>
+    </g>
+    <g transform="translate(189 259) rotate(20 22 18)">
+      <path d="M1 11Q15 4 27 18L42 6v25L27 18Q15 33 1 11Zm8 2v1m7-3 3 9"/>
+    </g>
+    <path d="M78 34q0 9 9 9-9 0-9 9 0-9-9-9 9 0 9-9Zm83-24q0 6 6 6-6 0-6 6 0-6-6-6 6 0 6-6Zm128 83q0 10 10 10-10 0-10 10 0-10-10-10 10 0 10-10ZM21 190q0 7 7 7-7 0-7 7 0-7-7-7 7 0 7-7Zm185 19q0 8 8 8-8 0-8 8 0-8-8-8 8 0 8-8ZM29 258q0 10 10 10-10 0-10 10 0-10-10-10 10 0 10-10Zm248 14q0 8 8 8-8 0-8 8 0-8-8-8 8 0 8-8Z"/>
+    <path d="M8 95l6 6m2-8 4 4M76 150l4 4m3-7 4 4M238 43l4 4m2-8 5 5m-43 73 4 4m4-7 4 4m-112 99 5 5m4-9 5 5m176-9 4 4m4-10 5 5m-153 76 5 5m3-9 4 4"/>
+    <g fill="#619482" fill-opacity=".22" stroke="none">
+      <circle cx="76" cy="13" r="2"/><circle cx="116" cy="124" r="2.4"/><circle cx="50" cy="100" r="2.5"/>
+      <circle cx="148" cy="64" r="2.6"/><circle cx="246" cy="188" r="2.4"/><circle cx="295" cy="252" r="2.5"/>
+      <circle cx="170" cy="172" r="2.2"/><circle cx="133" cy="258" r="2.3"/><circle cx="24" cy="114" r="1.8"/>
+      <circle cx="65" cy="286" r="2.2"/><circle cx="304" cy="68" r="2"/><circle cx="172" cy="43" r="2"/>
+    </g>
+  </g>
+</svg>

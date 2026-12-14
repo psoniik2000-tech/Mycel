@@ -266,9 +266,9 @@ export function UsernameBanner(p: { onOpen: () => void }) {
   });
   return (
     <Show when={show()}>
-      <div class="update-banner">
+      <div class="update-banner account-tip">
         <span class="grow" style={{ cursor: "pointer" }} role="button" tabIndex={0} onClick={p.onOpen} onKeyDown={(e) => e.key === "Enter" && p.onOpen()}>
-          Задайте имя пользователя, чтобы вас находили
+          Добавить имя пользователя
         </span>
         <button class="icon" title="Закрыть" onClick={() => (localStorage.setItem("username_hint", "0"), setShow(false))}><X size={18} /></button>
       </div>

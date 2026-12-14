@@ -8,7 +8,7 @@ import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import {
   ArrowLeft, Bell, BellOff, EllipsisVertical, Camera, Check, CheckCheck, ChevronDown, ChevronUp, CircleCheck, Clock, Contact, Copy, Forward, Hash, Link, Lock as LockIcon, LogOut, MessageCircle, Mic, MicOff, Paperclip, Pencil, Phone, PhoneMissed, PhoneOff, Pin, PinOff, Plus, Reply, Search, Send,
   Settings, ShieldAlert, Smile, ShieldCheck, Trash2, UserMinus, UserPlus, ScreenShare, ScreenShareOff, Users, Video, VideoOff, X, ChevronRight, Database, Layers, Monitor, Palette, Wifi, Archive, ArchiveRestore, Smartphone, Timer, SwitchCamera,
-  EyeOff, ChartBar,
+  Eye, EyeOff, ChartBar, Menu, SquarePen, Image as ImageIcon, File as FileIcon,
 } from "lucide-solid";
 import { useFolders } from "./folders";
 import { type Poll, PollCard, PollDialog } from "./poll";
@@ -19,7 +19,9 @@ import { label, Media, MediaView, setSttKind, setSttMode, setSttView, sttKind, s
 import { Album, albums } from "./album";
 import { Shot, useBack, Viewer } from "./viewer";
 import { EMOJI, emojiOnly, recentEmoji, useEmoji } from "./emoji";
-import { Emoji, LargeEmoji, rich, richLinks } from "./rich";
+import { Emoji, LargeEmoji, rich, richLinks, followWebLink } from "./rich";
+import { webLink } from "./web-links";
+import { recoveryKind, singleFlight } from "./recovery";
 import { Picker, Sticker } from "./stickers";
 import { analyzeVoice, record, recordNative, Recording } from "./capture";
 import { CallMedia, camError, Peer, ring } from "./call";
@@ -52,7 +54,7 @@ type Member = { id: string; me: boolean; admin: boolean; owner: boolean; name: s
 type ChatRow = { id: string; name?: string | null; readOnly?: boolean; last: Msg | null; unread: number; muted: boolean; mention: boolean; pin: number | null; archived: boolean };
 type Space = { id: string; name: string; remembered: boolean; archiveOnly?: boolean };
 type MessageNotification = { space: string; chat: string; message: string };
-type Status = { spaces: Space[]; last: string | null; current: string | null; dir: string; in_space: boolean };
+type Status = { generation?: number; spaces: Space[]; last: string | null; current: string | null; dir: string; in_space: boolean };
 type Tab = "chats" | "people" | "groups" | "calls" | "settings";
 // What the user came to do, picked before the password (unknown: Onboard offers both).
 type How = "create" | "join" | "password";
@@ -60,7 +62,7 @@ type How = "create" | "join" | "password";
 const time = (ts: number) => new Date(ts).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
 /** A context menu at the pointer, kept on screen; it grows out of that point. */
 const at = (p: { x: number; y: number }, w: number, h: number) => {
-  const left = Math.min(p.x, innerWidth - w), top = Math.min(p.y, innerHeight - h);
+  const left = Math.max(8, Math.min(p.x, innerWidth - w - 8)), top = Math.max(8, Math.min(p.y, innerHeight - h - 8));
   return { left: `${left}px`, top: `${top}px`, "transform-origin": `${p.x - left}px ${p.y - top}px` };
 };
 
@@ -144,13 +146,13 @@ const DEFAULT_MAILBOX = "https://mycel-box.psoniik2000.workers.dev";
 const mailbox = () => (localStorage.getItem("mailbox") ?? DEFAULT_MAILBOX) || null;
 /** Applies changed connection settings to the open space at once (it reopens). */
 const reopen = (id: string) =>
-  invoke("unlock", { id, name: "", password: null, remember: true, n0: n0(id), anchor: anchor(id), relays: withServer(relays(id)), mailbox: withBox(mailbox()) });
+  invoke("unlock", { id, reconfigure: true, name: "", password: null, remember: true, n0: n0(id), anchor: anchor(id), relays: withServer(relays(id)), mailbox: withBox(mailbox()) });
 /** Turns this PC's anchor on (relay at the external IP, port 3340) or off; reopens the space. Returns the URL. */
 async function setAnchor(id: string, on: boolean): Promise<string> {
   // shortcut: fixed port 3340; a port field when someone needs another one.
   if (on) await invoke("anchor_port_free", { port: 3340 });
   const u = on ? `http://${await invoke<string>("public_ip")}:3340` : "";
-  await invoke("unlock", { id, name: "", password: null, remember: true, n0: n0(id), anchor: u || null, relays: withServer(relays(id)), mailbox: withBox(mailbox()) });
+  await invoke("unlock", { id, reconfigure: true, name: "", password: null, remember: true, n0: n0(id), anchor: u || null, relays: withServer(relays(id)), mailbox: withBox(mailbox()) });
   u ? localStorage.setItem(sk("anchor", id), u) : localStorage.removeItem(sk("anchor", id));
   return u;
 }
@@ -335,6 +337,28 @@ function NetDot(p: { n: number }) {
   );
 }
 
+/** One back entry for a temporary layer, before popping the chat underneath. */
+function BackLayer(p: { close: () => void }) {
+  useBack(() => p.close());
+  return null;
+}
+
+/** Buttons retain their native activation; arrow keys and Tab stay in a popover. */
+function menuKeys(e: KeyboardEvent) {
+  if (!["Tab", "Home", "End", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+  const elements = Array.from((e.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>("button:not(:disabled)"))
+    .filter((b) => !!b.getClientRects().length);
+  if (!elements.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const current = elements.indexOf(document.activeElement as HTMLButtonElement);
+  const delta = e.key === "ArrowUp" || (e.key === "Tab" && e.shiftKey) ? -1 : 1;
+  const index = e.key === "Home" ? 0 : e.key === "End" ? elements.length - 1
+    : (current + delta + elements.length) % elements.length;
+  elements[index].focus();
+}
+
+
 export default function App() {
   const [status, setStatus] = createSignal<Status>();
   // lock: the password of `space` (none = a new space); spaces: the list (empty on first start: just create / join).
@@ -376,7 +400,7 @@ export default function App() {
     document.documentElement.dataset.theme = theme();
     localStorage.setItem("theme", theme());
   });
-  const [accent, setAccent] = createSignal(localStorage.getItem("accent") ?? "amber");
+  const [accent, setAccent] = createSignal(localStorage.getItem("accent") ?? "blue");
   createEffect(() => {
     if (accent() === "amber") delete document.documentElement.dataset.accent;
     else document.documentElement.dataset.accent = accent();
@@ -392,8 +416,7 @@ export default function App() {
     setStatus(s);
     return s;
   };
-  const opened = async (inSpace: boolean) => {
-    const s = await refresh();
+  const showOpened = (s: Status, inSpace: boolean) => {
     setStage(inSpace ? "main" : "onboard");
     if (inSpace) {
       setDraft(undefined);
@@ -401,22 +424,93 @@ export default function App() {
       if (!s.spaces.find((x) => x.id === s.current)?.archiveOnly) keepRegistered(spaceId);
     }
   };
-  // A remembered space opens at once; otherwise (or if the saved password no longer fits) the password screen.
+  const opened = async (inSpace: boolean) => showOpened(await refresh(), inSpace);
+  // A WebView can be restored while an Android worker is finishing the very
+  // same space. Keep credentials out of JS and never ask for a password for a
+  // transient storage/network error. A different account or logout cancels retries.
+  const [openingNote, setOpeningNote] = createSignal("");
+  const [canRetry, setCanRetry] = createSignal(false);
+  let serial = 0, retryTimer = 0;
+  let retryOpen: (() => Promise<void>) | undefined;
+  const cancelOpening = () => {
+    serial++;
+    clearTimeout(retryTimer);
+    retryOpen = undefined;
+    setCanRetry(false);
+    setOpeningNote("");
+  };
+  const resumeOpening = () => {
+    if (!document.hidden && stage() === "opening" && canRetry()) void retryOpen?.();
+  };
+  onMount(() => {
+    document.addEventListener("visibilitychange", resumeOpening);
+    addEventListener("online", resumeOpening);
+    addEventListener("pageshow", resumeOpening);
+    onCleanup(() => {
+      cancelOpening();
+      document.removeEventListener("visibilitychange", resumeOpening);
+      removeEventListener("online", resumeOpening);
+      removeEventListener("pageshow", resumeOpening);
+    });
+  });
   const enter = async (sp?: Space, h?: How) => {
+    if (sp && stage() === "opening" && space()?.id === sp.id && retryOpen) return retryOpen();
+    cancelOpening();
     setSpace(sp);
     setHow(h);
     setUnlockError("");
-    if (sp?.remembered) {
-      setStage("opening");
-      try {
-        return await opened(await invoke<boolean>("unlock", { id: sp.id, name: "", password: null, remember: true, n0: n0(sp.id), anchor: anchor(sp.id), relays: withServer(relays(sp.id)), mailbox: withBox(mailbox()) }));
-      } catch (e) {
-        const detail = errText(e);
-        setUnlockError(detail === "no saved password" ? "Сохранённый пароль недоступен. Введите пароль ещё раз." : `Автоматический вход не удался. ${detail}`);
-      }
+    if (!sp?.remembered) {
+      setStage(!sp && (!h || h === "password") ? "onboard" : "lock");
+      return;
     }
-    setStage(!sp && (!h || h === "password") ? "onboard" : "lock");
+    const ticket = serial, generation = status()?.generation;
+    const pauses = [350, 900, 1800, 3500];
+    let failures = 0;
+    setStage("opening");
+    const attempt = singleFlight(async () => {
+      if (ticket !== serial || stage() !== "opening") return;
+      clearTimeout(retryTimer);
+      setCanRetry(false);
+      try {
+        const inSpace = await invoke<boolean>("unlock", { id: sp.id, name: "", password: null, remember: true,
+          n0: n0(sp.id), anchor: anchor(sp.id), relays: withServer(relays(sp.id)), mailbox: withBox(mailbox()), generation });
+        if (ticket !== serial) return;
+        const s = await refresh();
+        if (ticket !== serial) return;
+        if (s.current !== sp.id || s.generation !== generation) {
+          cancelOpening();
+          setStage("spaces");
+          return;
+        }
+        cancelOpening();
+        showOpened(s, inSpace);
+      } catch (e) {
+        if (ticket !== serial) return;
+        const kind = recoveryKind(errText(e));
+        if (kind === "retired") {
+          cancelOpening();
+          setPendingAnswer(undefined);
+          setPendingNotification(undefined);
+          await refresh();
+          setStage("spaces");
+        } else if (kind === "missing" || kind === "password") {
+          cancelOpening();
+          setUnlockError(kind === "missing" ? "Сохранённый пароль недоступен. Введите пароль ещё раз." : "Пароль не подошёл или данные повреждены. Проверьте пароль.");
+          setStage("lock");
+        } else {
+          const automatic = kind !== "storage" && failures < pauses.length;
+          setOpeningNote(kind === "network" ? "Нет соединения. Повторим вход, когда сеть вернётся."
+            : kind === "busy" ? automatic ? "Завершаем фоновое обновление…" : "Хранилище пока занято. Повторите попытку."
+            : "Не удалось открыть локальные данные. Проверьте доступ к хранилищу.");
+          setCanRetry(true);
+          if (automatic) retryTimer = window.setTimeout(resumeOpening, pauses[failures++]);
+        }
+      }
+    });
+    retryOpen = attempt;
+    await attempt();
   };
+
   const prepareAccount = async (password: string) => {
     const existing = draft() ?? (!status()?.in_space ? status()?.current : undefined);
     if (existing) return existing;
@@ -435,12 +529,16 @@ export default function App() {
     }
   };
   const leave = async () => {
-    await invoke("close_space");
+    cancelOpening();
+    setPendingAnswer(undefined);
+    setPendingNotification(undefined);
+    await invoke("close_space", { clearLast: true });
     setPeople([]);
     await refresh();
     setStage("spaces");
   };
   const back = async (id?: string) => {
+    cancelOpening();
     setPendingAnswer(undefined);
     setPendingNotification(undefined);
     const previous = returnTo();
@@ -469,7 +567,7 @@ export default function App() {
   };
   const start = async () => {
     const s = await refresh();
-    if (s.current) return opened(s.in_space);
+    if (s.current) return showOpened(s, s.in_space);
     const last = s.spaces.find((x) => x.id === s.last);
     if (last) return enter(last);
     setStage("spaces");
@@ -596,7 +694,17 @@ export default function App() {
             <Spaces spaces={s().spaces} onOpen={enter} onNew={(h) => enter(undefined, h)} onRemoved={refresh} />
           </Match>
           <Match when={stage() === "opening"}>
-            <div class="center"><p role="status">Открываем аккаунт…</p></div>
+            <div class="center access-screen">
+              <section class="access-state" aria-busy={!canRetry()}>
+                <img src={logo} class="logo" alt="" />
+                <h1>Mycel</h1>
+                <p role="status" aria-live="polite">{openingNote() || "Открываем аккаунт…"}</p>
+                <Show when={canRetry()} fallback={<span class="progress-ring" aria-hidden="true" />}>
+                  <button class="primary" onClick={() => void retryOpen?.()}>Повторить</button>
+                  <button class="link" onClick={() => returnTo() ? back() : leave()}>К аккаунтам</button>
+                </Show>
+              </section>
+            </div>
           </Match>
           <Match when={stage() === "lock"}>
             <Lock space={space()} how={how()} link={invite()} count={s().spaces.length} onDone={opened} canceling={canceling()} unlockError={unlockError()}
@@ -608,7 +716,15 @@ export default function App() {
               onCancel={() => back(!space() && !s().in_space ? s().current ?? undefined : undefined)} canceling={canceling()} />
           </Match>
           <Match when={stage() === "main" && s().spaces.find((x) => x.id === s().current)}>
-            {(sp) => /* Another space is another node: Main starts over (chats, messages, listeners). */ <Show when={sp().id} keyed>{(_) => <Main dir={s().dir} theme={theme()} setTheme={setTheme} accent={accent()} setAccent={setAccent} space={sp()} spaces={s().spaces} onLeave={leave} refresh={refresh}
+            {(sp) => /* Another space is another node: Main starts over (chats, messages, listeners). */ <Show when={sp().id} keyed>{(_) => <Main dir={s().dir} theme={theme()} setTheme={setTheme} accent={accent()} setAccent={setAccent} space={sp()} spaces={s().spaces} onLeave={leave} refresh={refresh} onRecover={async () => {
+                const previous = status();
+                if (stage() !== "main" || !previous?.current) return;
+                const next = await refresh();
+                if (stage() !== "main" || next.current) return;
+                const account = next.spaces.find((a) => a.id === previous.current);
+                if (account && next.last === account.id && next.generation === previous.generation) await enter(account);
+                else setStage("spaces");
+              }}
               onEnter={(id) => { const next = s().spaces.find((x) => x.id === id); if (next) { setReturnTo(sp()); enter(next); } }}
               pendingAnswer={pendingAnswer()} onAnswerHandled={() => setPendingAnswer(undefined)}
               pendingNotification={pendingNotification()} onNotificationHandled={() => setPendingNotification(undefined)}
@@ -637,6 +753,7 @@ function Lock(p: { space?: Space; how?: How; link: string; count: number; onDone
   const [busy, setBusy] = createSignal(false);
   const exists = () => !!p.space;
   const joining = () => !exists() && p.how === "join";
+  const [revealed, setRevealed] = createSignal(false);
   const submit = async (e: Event) => {
     e.preventDefault();
     if (busy() || p.canceling) return;
@@ -649,33 +766,39 @@ function Lock(p: { space?: Space; how?: How; link: string; count: number; onDone
       await p.onDone(await invoke<boolean>("unlock", { id: p.space?.id ?? null, name: name().trim() || defaultName, password: pw(), remember: remember(), n0: n0(p.space?.id), anchor: anchor(p.space?.id), relays: withServer(relays(p.space?.id)), mailbox: withBox(mailbox()) }));
     } catch (e) {
       const detail = errText(e);
-      setErr(detail.startsWith("wrong password or corrupt database") ? "Неверный пароль или повреждённая база данных" : detail);
+      setErr(recoveryKind(detail) === "password" ? "Неверный пароль или повреждённая база данных"
+        : recoveryKind(detail) === "busy" ? "Хранилище пока занято. Повторите попытку." : detail);
     }
     setBusy(false);
   };
   return (
-    <div class="center">
-      <form class="card intro" onSubmit={submit}>
+    <div class="center access-screen">
+      <form class="card intro access-card" onSubmit={submit} aria-labelledby="access-title">
         <img src={logo} class="logo" alt="" />
-        <h1>{simple() ? "Mycel" : p.space?.name ?? (joining() ? "Вступить по ссылке" : "Новое пространство")}</h1>
+        <h1 id="access-title">{simple() ? exists() ? "Вход в Mycel" : "Mycel" : p.space?.name ?? (joining() ? "Вступить по ссылке" : "Новое пространство")}</h1>
         <p class="muted">
-          {exists() ? "Введите пароль, чтобы открыть переписку"
+          {exists() ? "Введите пароль от переписки на этом устройстве."
             : `Придумайте пароль: им шифруются все данные на этом устройстве${joining() ? ". Ссылку-приглашение вставите на следующем шаге" : p.how === "password" ? ". Пароль аккаунта введёте на следующем шаге" : ""}`}
         </p>
         <Show when={!exists() && !joining() && (!simple() || p.how === "create")}>
           <input placeholder="Название (видно только вам)" maxLength={64} value={name()} onInput={(e) => setName(e.currentTarget.value)} />
         </Show>
-        <input type="password" placeholder="Пароль" value={pw()} onInput={(e) => setPw(e.currentTarget.value)} autofocus />
+        <div class="password-field">
+          <input id="space-password" type={revealed() ? "text" : "password"} aria-label="Пароль" autocomplete={exists() ? "current-password" : "new-password"}
+            placeholder="Пароль" value={pw()} onInput={(e) => setPw(e.currentTarget.value)} autofocus />
+          <button type="button" class="icon" aria-controls="space-password" aria-label={revealed() ? "Скрыть пароль" : "Показать пароль"}
+            aria-pressed={revealed()} onClick={() => setRevealed(!revealed())}>{revealed() ? <EyeOff size={20} /> : <Eye size={20} />}</button>
+        </div>
         <Show when={!exists()}>
-          <input type="password" placeholder="Повторите пароль" value={pw2()} onInput={(e) => setPw2(e.currentTarget.value)} />
+          <input type="password" autocomplete="new-password" aria-label="Повторите пароль" placeholder="Повторите пароль" value={pw2()} onInput={(e) => setPw2(e.currentTarget.value)} />
         </Show>
         <label class="check">
           <input type="checkbox" checked={remember()} onChange={(e) => setRemember(e.currentTarget.checked)} />
           Запомнить на этом устройстве
         </label>
-        <Show when={err() || p.unlockError}><p class="error">{err() || p.unlockError}</p></Show>
+        <Show when={err() || p.unlockError}><p class="error" role="alert">{err() || p.unlockError}</p></Show>
         <button class="primary" disabled={busy() || p.canceling}>{busy() ? "Открываем…" : exists() ? "Открыть" : "Продолжить"}</button>
-        <button type="button" disabled={busy() || p.canceling} onClick={p.onBack}><ArrowLeft size={18} /> Назад</button>
+        <button class="link access-back" type="button" disabled={busy() || p.canceling} onClick={p.onBack}><ArrowLeft size={18} /> Назад</button>
         <Show when={exists()}>
           <button type="button" class="link" disabled={busy() || p.canceling} onClick={() => setForgot(true)}>Забыли пароль?</button>
         </Show>
@@ -1690,7 +1813,7 @@ let media: CallMedia | undefined;
 let callStarting = false;
 let callEnding = false;
 
-function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; accent: string; setAccent: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void; pendingAnswer?: CallSignal; onAnswerHandled: () => void; pendingNotification?: MessageNotification; onNotificationHandled: () => void }) {
+function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; accent: string; setAccent: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; onRecover: () => Promise<void>; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void; pendingAnswer?: CallSignal; onAnswerHandled: () => void; pendingNotification?: MessageNotification; onNotificationHandled: () => void }) {
   // Theme and accent are shared with our other devices ("look" setting, "theme accent").
   const look = (t: string, a: string) => {
     p.setTheme(t);
@@ -2007,18 +2130,28 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
       loadChats(); // the row's tick
     });
     await reload();
+    let disposed = false;
+    const reconnect = singleFlight(async () => {
+      if (disposed || document.hidden || archiveOnly() || spaceId !== p.space.id) return;
+      const id = p.space.id;
+      try {
+        await invoke("sync_now");
+        if (disposed || document.hidden || spaceId !== id) return;
+        await Promise.allSettled([reload(), loadMembers(), refreshRegistration(id)]);
+      } catch (e) {
+        // A transport outage alone does NOT invalidate the unlocked session.
+        if (!disposed && !document.hidden && spaceId === id && errText(e) === "locked")
+          await p.onRecover().catch(() => {});
+      }
+    });
     const onVis = () => {
       setVisible(!document.hidden);
-      if (!android) invoke("set_visible", { v: !document.hidden });
-      if (!document.hidden && !archiveOnly()) {
-        const id = p.space.id;
-        invoke("sync_now").then(async () => {
-          if (document.hidden || spaceId !== id) return;
-          await Promise.allSettled([reload(), loadMembers(), refreshRegistration(id)]);
-        }).catch(() => {});
-      }
+      if (!android) void invoke("set_visible", { v: !document.hidden }).catch(() => {});
+      if (!document.hidden) void reconnect();
     };
     document.addEventListener("visibilitychange", onVis);
+    addEventListener("online", reconnect);
+    addEventListener("pageshow", reconnect);
     // Android back closes the chat: opening it pushes a history entry.
     // On a wide screen the chat stays beside the list, so Back leaves the archive.
     const onBack = () => (chatOpen() && !(wide() && arch()) ? setChatOpen(false) : (setSub(""), setArch(false)));
@@ -2045,7 +2178,10 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     runWithOwner(owner, () => onCleanup(() => {
       clearInterval(timer);
       clearInterval(callSessionPoll);
+      disposed = true;
       document.removeEventListener("visibilitychange", onVis);
+      removeEventListener("online", reconnect);
+      removeEventListener("pageshow", reconnect);
       removeEventListener("popstate", onBack);
       un();
       unChanged();
@@ -2087,26 +2223,70 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     return memberOf(id)?.name || row?.name || (row?.readOnly ? "Собеседник" : nameOf(id));
   };
   const titles = { chats: "Чаты", people: "Контакты", groups: "Группы", calls: "Звонки", settings: "Настройки" };
+  const [drawer, setDrawer] = createSignal(false);
+  let chatFilter: HTMLInputElement | undefined;
+  const go = (target: Tab) => {
+    setDrawer(false);
+    setTab(target);
+    setChatOpen(false);
+    setSub("");
+    setArch(false);
+    setFind(undefined);
+  };
+  onMount(() => {
+    const shortcut = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && drawer()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setDrawer(false);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k" && !document.querySelector(".overlay, .modal")) {
+        e.preventDefault();
+        go("chats");
+        queueMicrotask(() => chatFilter?.focus());
+      }
+    };
+    addEventListener("keydown", shortcut, true);
+    onCleanup(() => removeEventListener("keydown", shortcut, true));
+  });
   const navItem = (t: Tab, label: string, Icon: typeof Users) => (
-    <button classList={{ nav: true, active: tab() === t }} onClick={() => { setTab(t); setChatOpen(false); setSub(""); setArch(false); setFind(undefined); }} title={label}>
-      <Icon size={22} />
+    <button classList={{ nav: true, active: tab() === t }} aria-current={tab() === t ? "page" : undefined} onClick={() => go(t)} title={label}>
+      <Icon size={23} aria-hidden="true" />
       <span>{label}</span>
       <Show when={t === "chats" && unread()}><b class="badge">{unread()}</b></Show>
     </button>
   );
-
+  const destinations = () => <>
+    {navItem("chats", "Чаты", MessageCircle)}
+    <Show when={!archiveOnly()}>
+      {navItem("people", titles.people, Contact)}
+      {navItem("groups", titles.groups, Users)}
+      {navItem("calls", titles.calls, Phone)}
+    </Show>
+    {navItem("settings", titles.settings, Settings)}
+  </>;
   return (
     <div class="app" classList={{ "chat-open": chatOpen() }}>
-      <nav class="rail">
-        <img src={logo} class="rail-logo" alt="Mycel" />
-        {navItem("chats", "Чаты", MessageCircle)}
-        <Show when={!archiveOnly()}>
-          {navItem("people", titles.people, Contact)}
-          {navItem("groups", titles.groups, Users)}
-          {navItem("calls", "Звонки", Phone)}
-        </Show>
-        {navItem("settings", "Настройки", Settings)}
-      </nav>
+      <nav class="rail" aria-label="Разделы">{destinations()}</nav>
+      <Show when={drawer()}>
+        <div class="overlay nav-shade" onClick={() => setDrawer(false)}>
+          <nav class="navigation-sheet" aria-label="Главное меню" onClick={(e) => e.stopPropagation()}
+            ref={(el) => queueMicrotask(() => el.querySelector<HTMLButtonElement>(".nav.active")?.focus())} onKeyDown={menuKeys}>
+            <Show when={android}><BackLayer close={() => setDrawer(false)} /></Show>
+            <div class="sheet-brand">
+              <img src={logo} alt="" width={42} height={42} />
+              <div class="grow"><b>Mycel</b><Show when={!archiveOnly()}><NetDot n={peers()} /></Show></div>
+              <button class="icon" aria-label="Закрыть меню" onClick={() => setDrawer(false)}><X size={21} /></button>
+            </div>
+            {destinations()}
+            <Show when={archived().length}>
+              <button class="nav" onClick={() => { go("chats"); openArch(); }}><Archive size={22}/><span>Архив</span></button>
+            </Show>
+          </nav>
+        </div>
+      </Show>
+
 
       <section class="panel">
         <Show when={android && notifySetup()}><NotifySetup /></Show>
@@ -2121,30 +2301,53 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
             </div>
           )}
         </Show>
-        <header class="bar">
-          <Show when={(tab() === "settings" && sub()) || (tab() === "chats" && arch())}>
-            <button class="icon" onClick={() => history.back()} title="Назад"><ArrowLeft size={20} /></button>
+        <header class="bar panel-head" classList={{ "list-head": tab() === "chats" && !arch() }}>
+          <Show when={(tab() === "settings" && sub()) || (tab() === "chats" && arch())} fallback={
+            <button class="icon menu-toggle desktop-only" aria-label="Главное меню" aria-expanded={drawer()} onClick={() => setDrawer(true)}><Menu size={23} /></button>
+          }>
+            <button class="icon" onClick={() => history.back()} title="Назад"><ArrowLeft size={22} /></button>
           </Show>
-          <Show when={find() !== undefined} fallback={<>
-            <h2 class="ellipsis">{tab() === "settings" && sub() ? sub() : tab() === "chats" && arch() ? "Архив" : titles[tab()]}</h2>
-            <Show when={!archiveOnly()}><NetDot n={peers()} /></Show>
-            <Show when={tab() === "chats"}><button class="icon" onClick={() => setFind("")} title="Поиск"><Search size={20} /></button></Show>
-          </>}>
-            <input class="grow find" placeholder="Поиск" value={find()} ref={(el) => queueMicrotask(() => el.focus())}
-              onInput={(e) => setFind(e.currentTarget.value)} onKeyDown={(e) => e.key === "Escape" && setFind(undefined)} />
-            <button class="icon" onClick={() => setFind(undefined)} title="Закрыть поиск"><X size={20} /></button>
+          <Show when={tab() === "chats" && !arch()} fallback={
+            <>
+              <h2 class="ellipsis">{tab() === "settings" && sub() ? sub() : tab() === "chats" ? "Архив" : titles[tab()]}</h2>
+              <Show when={!archiveOnly()}><NetDot n={peers()} /></Show>
+            </>
+          }>
+            <div class="mobile-brand">
+              <img width={32} height={32} src={logo} alt="" />
+              <h2>Mycel</h2>
+              <Show when={!archiveOnly()}><NetDot n={peers()} /></Show>
+              <button class="icon menu-toggle" aria-label="Главное меню" aria-expanded={drawer()} onClick={() => setDrawer(true)}><EllipsisVertical size={22} /></button>
+            </div>
+            <div class="chat-find">
+              <Search size={18} aria-hidden="true" />
+              <input ref={chatFilter} aria-label="Поиск чатов и сообщений" placeholder="Поиск" enterkeyhint="search"
+                value={find() ?? ""} onInput={(e) => setFind(e.currentTarget.value || undefined)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setFind(undefined);
+                    e.currentTarget.blur();
+                  }
+                  if (e.key === "Enter" && !e.isComposing && sortedRows().length) {
+                    const result = sortedRows()[0];
+                    setFind(undefined);
+                    void openChat(result.id);
+                  }
+                }} />
+              <Show when={find()}><button class="icon" title="Очистить поиск" onClick={() => { setFind(undefined); chatFilter?.focus(); }}><X size={18} /></button></Show>
+            </div>
+            <Show when={!archiveOnly()}><button class="icon desktop-only compose-shortcut" aria-label="Новый чат" onClick={() => setTab("people")}><SquarePen size={20} /></button></Show>
           </Show>
         </header>
+
         <Switch>
           <Match when={tab() === "chats"}>
             <Show when={!arch() && find() === undefined && !archiveOnly()}><folders.Bar /></Show>
             <folders.Dialogs />
-            <div class="scroll">
+            <div class="scroll chat-index" aria-label="Чаты">
               <Show when={archiveOnly() && !arch() && find() === undefined}>
                 <p class="muted small pad">Переписка из резервной копии</p>
-              </Show>
-              <Show when={!archiveOnly() && !arch() && find() === undefined}>
-                <UsernameBanner onOpen={() => (setTab("settings"), openSub("Профиль"))} />
               </Show>
               <Show when={!arch() && !find()?.trim() && archived().length}>
                 <button class="row chat-row" onClick={openArch}>
@@ -2171,7 +2374,8 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                   const dx = () => (rowSwipe()?.id === r.id ? rowSwipe()!.dx : 0);
                   return (
                     // A held or slid touch must not end in a click on the row or on the menu's backdrop.
-                    <button class="row chat-row" classList={{ active: wide() && chat() === r.id }} onClick={() => !rowHeld && openChat(r.id)}
+                    <button class="row chat-row" aria-current={wide() && chat() === r.id ? "true" : undefined}
+                      classList={{ active: wide() && chat() === r.id, unread: !!r.unread, pinned: r.pin !== null }} onClick={() => !rowHeld && openChat(r.id)}
                       onContextMenu={(e) => rowContext(e, r.id)}
                       onPointerDown={(e) => rowPress(e, r.id)} onPointerMove={(e) => rowMove(e, r.id)} onPointerUp={(e) => rowRelease(e, r)} onPointerCancel={(e) => rowRelease(e, r)}
                       onTouchEnd={(e) => rowHeld && e.preventDefault()}
@@ -2200,6 +2404,9 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                   );
                 }}
               </For>
+              <Show when={!archiveOnly() && !arch() && find() === undefined}>
+                <UsernameBanner onOpen={() => (setTab("settings"), openSub("Профиль"))} />
+              </Show>
               <Show when={!rows().length}><p class="muted small pad">{archiveOnly() ? "В этой копии нет переписки" : "Новый чат: «Контакты» → нажмите на человека → «Написать». Добавить человека — там же"}</p></Show>
               <Show when={hits().length}>
                 <p class="muted small pad">Сообщения</p>
@@ -2661,10 +2868,12 @@ function LinkCard(p: { l: NonNullable<Msg["link"]> }) {
   const img = createMemo(() => (p.l.image ? URL.createObjectURL(new Blob([new Uint8Array(p.l.image)], { type: "image/webp" })) : ""));
   onCleanup(() => img() && URL.revokeObjectURL(img()));
   return (
-    <a class="linkcard" href={p.l.url} target="_blank" rel="noopener noreferrer" onClick={(e) => (e.preventDefault(), e.stopPropagation(), invoke("open_link", { url: p.l.url }).catch(() => {}))}>
+    <Show when={webLink(p.l.url)}>{(url) => (
+    <a class="linkcard" href={url()} rel="noopener noreferrer" draggable={false}
+      onClick={(e) => followWebLink(e, url())} onAuxClick={(e) => followWebLink(e, url())}>
       <Show when={img()}><img src={img()} alt="" /></Show>
-      <div><b>{p.l.title}</b><span class="small">{p.l.desc}</span></div>
-    </a>
+      <div><small class="link-host">{new URL(url()).hostname}</small><b>{p.l.title}</b><span class="small">{p.l.desc}</span></div>
+    </a>)}</Show>
   );
 }
 
@@ -2704,7 +2913,7 @@ function Chat(p: {
     laterTimer = window.setTimeout(() => (laterHeld = true, setLaterMenu(true)), 500);
   };
   const laterEnd = () => clearTimeout(laterTimer);
-  const [menu, setMenu] = createSignal<{ m: Msg; x: number; y: number }>();
+  const [menu, setMenu] = createSignal<{ m: Msg; x: number; y: number; url?: string }>();
   const [more, setMore] = createSignal(false); // the chat header's ⋮ menu
   const [menuShown, menuLeaving] = lingering(menu), [moreShown, moreLeaving] = lingering(more);
   const [ttl, setTtl] = createSignal(0), [ttlPick, setTtlPick] = createSignal(false); // «Автоудаление»
@@ -2807,13 +3016,52 @@ function Chat(p: {
     setCur(id);
     jump(id);
   };
-  const toggle = (m: Msg) => {
-    if (m.id.startsWith("tmp-")) return;
+  // Select whole albums. A range is bounded by the previous explicit pick,
+  // not by the chronology in which the underlying items arrived.
+  let anchor = "";
+  const selectable = (m: Msg) => !m.id.startsWith("tmp-") && !m.call && !m.service;
+  const toggle = (m: Msg, shift = false) => {
+    if (!selectable(m)) return;
     const ids = itemsOf(m).map((x) => x.id);
-    setSel((s) => (s.includes(m.id) ? s.filter((x) => !ids.includes(x)) : [...s, ...ids]));
+    const current = new Set(sel());
+    const range = grouped().list.filter(selectable);
+    const a = range.findIndex((x) => x.id === anchor), b = range.findIndex((x) => x.id === m.id);
+    if (shift && current.size && a >= 0 && b >= 0) {
+      for (const x of range.slice(Math.min(a, b), Math.max(a, b) + 1))
+        for (const item of itemsOf(x)) current.add(item.id);
+    } else {
+      const remove = current.has(m.id);
+      for (const id of ids) remove ? current.delete(id) : current.add(id);
+      anchor = m.id;
+    }
+    setSel([...current]);
   };
-  const picked = () => shown().filter((m) => sel().includes(m.id));
-  const copy = (ms: Msg[]) => navigator.clipboard.writeText(ms.map(plain).join("\n"));
+  const selected = createMemo(() => new Set(sel()));
+  const picked = createMemo(() => sel().length ? shown().filter((m) => selected().has(m.id)) : []);
+  createEffect(() => {
+    // Expiry or remote deletion must not leave stale actions on screen.
+    if (!sel().length && !menu() && !dlg()) return;
+    const live = new Set(shown().map((m) => m.id));
+    if (menu() && !live.has(menu()!.m.id)) setMenu(undefined);
+    if (dlg()?.ids.some((id) => !live.has(id))) setDlg(undefined);
+    if (sel().some((id) => !live.has(id))) setSel(sel().filter((id) => live.has(id)));
+  });
+  const copyText = async (text: string) => {
+    if (!text) return false;
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("Скопировано");
+      return true;
+    } catch {
+      toast("Нет доступа к буферу обмена");
+      return false;
+    }
+  };
+  const copy = (ms: Msg[]) => copyText(ms.map(plain).filter(Boolean).join("\n"));
+  const copySelected = async () => {
+    const selection = sel();
+    if (await copy(picked()) && selection === sel()) setSel([]);
+  };
   const act = (run: Promise<unknown>) => run.then(p.reload, (e) => setErr(errText(e)));
   const startEdit = (m: Msg) => {
     setReply(undefined);
@@ -2833,50 +3081,118 @@ function Chat(p: {
     setReply(undefined);
     queueMicrotask(grow);
   };
-  // Touch: holding opens the menu, sliding left replies (a tick when it will).
-  let pressTimer = 0, held = false, touch: { x: number; y: number } | undefined;
+  // The gesture belongs to one pointer. Never turn scrolling, waveform
+  // seeking, a held URL, or the release of a swipe into a second action.
+  let pressTimer = 0, held = false, lastTouch = false, suppressUntil = 0;
+  let touch: { x: number; y: number; pointer: number } | undefined;
   const [swipe, setSwipe] = createSignal<{ id: string; dx: number }>();
-  const press = (e: PointerEvent, m: Msg) => {
-    if (e.pointerType !== "touch" || sel().length || m.id.startsWith("tmp-") ||
-        (e.target as Element).closest(".voice button, .wave")) return;
-    const { clientX: x, clientY: y } = e;
-    touch = { x, y };
-    held = false;
-    pressTimer = window.setTimeout(() => ((held = true), (touch = undefined), setMenu({ m, x, y })), 500);
-  };
-  const swipeMove = (e: PointerEvent, m: Msg) => {
-    if (!touch || p.readOnly) return;
-    const dx = e.clientX - touch.x;
-    // A resting finger jitters: only a real move cancels the hold.
-    if (!swipe() && Math.hypot(dx, e.clientY - touch.y) < 10) return;
+  const cancelPress = () => {
     clearTimeout(pressTimer);
-    const was = (swipe()?.dx ?? 0) <= -60;
-    const d = Math.min(0, Math.max(dx, -80));
-    if (!was && d <= -60) vib(15);
-    setSwipe({ id: m.id, dx: d });
-  };
-  // pointercancel means the list took the gesture to scroll: no reply then.
-  const unpress = (e: PointerEvent, m: Msg) => {
-    clearTimeout(pressTimer);
-    if (e.type === "pointerup" && (swipe()?.dx ?? 0) <= -60) startReply(headOf(m));
     touch = undefined;
     setSwipe(undefined);
   };
-  const openMenu = (e: MouseEvent, m: Msg) => {
-    e.preventDefault();
-    if (!sel().length && !m.id.startsWith("tmp-")) setMenu({ m, x: e.clientX, y: e.clientY });
+  onCleanup(cancelPress);
+  let menuFor: HTMLElement | undefined;
+  const displayMenu = (m: Msg, x: number, y: number, target: Element) => {
+    if (sel().length || !selectable(m)) return;
+    menuFor = target.closest<HTMLElement>(".msg") ?? undefined;
+    const href = target.closest<HTMLAnchorElement>("a.ext,a.linkcard")?.href;
+    setMenu({ m, x, y, url: href && webLink(href) });
   };
-  // Double click / double tap = ❤️. Counted by hand: not every WebView sends dblclick for taps.
+  const press = (e: PointerEvent, m: Msg) => {
+    cancelPress();
+    held = false;
+    suppressUntil = 0;
+    lastTouch = e.pointerType === "touch";
+    const target = e.target as Element;
+    if (!lastTouch || !e.isPrimary || sel().length || !selectable(m) ||
+        target.closest(".voice button,.wave,input,textarea,video,[role=slider]")) return;
+    const { clientX: x, clientY: y, pointerId: pointer } = e;
+    touch = { x, y, pointer };
+    pressTimer = window.setTimeout(() => {
+      if (!touch || touch.pointer !== pointer || !target.isConnected) return;
+      held = true;
+      cancelPress();
+      vib(15);
+      displayMenu(m, x, y, target);
+    }, 420);
+  };
+  const swipeMove = (e: PointerEvent, m: Msg) => {
+    if (!touch || touch.pointer !== e.pointerId) return;
+    const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
+    if (!swipe() && Math.hypot(dx, dy) < 9) return;
+    clearTimeout(pressTimer);
+    suppressUntil = performance.now() + 750;
+    if (p.readOnly || Math.abs(dy) >= Math.abs(dx) || dx > 0) return cancelPress();
+    const d = Math.max(dx, -82);
+    if ((swipe()?.dx ?? 0) > -56 && d <= -56) vib(15);
+    setSwipe({ id: m.id, dx: d });
+  };
+  const unpress = (e: PointerEvent, m: Msg) => {
+    if (held || swipe()) suppressUntil = performance.now() + 750;
+    if (touch?.pointer !== e.pointerId) return;
+    const reply = e.type === "pointerup" && swipe()?.id === m.id && swipe()!.dx <= -56;
+    cancelPress();
+    if (reply) startReply(headOf(m));
+  };
+  const openMenu = (e: MouseEvent, m: Msg) => {
+    // Keep copy-by-mouse available for a native selection.
+    if (!lastTouch && getSelection()?.toString()) return;
+    e.preventDefault();
+    if (lastTouch && (held || suppressUntil > performance.now() || (e.target as Element).closest(".wave,.voice button"))) return;
+    if (lastTouch) {
+      held = true;
+      cancelPress();
+    }
+    displayMenu(m, e.clientX, e.clientY, e.target as Element);
+  };
+  const actionKey = (e: KeyboardEvent, m: Msg) => {
+    if (e.currentTarget !== e.target || !selectable(m)) return;
+    const el = e.currentTarget as HTMLElement;
+    if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      const r = el.querySelector(".bubble")!.getBoundingClientRect();
+      displayMenu(m, r.left + r.width / 2, r.top + r.height / 2, el);
+    } else if (e.key === " " || (e.key === "Enter" && sel().length)) {
+      if (!e.repeat) toggle(m, e.shiftKey);
+    } else if (e.key === "Enter" && !p.readOnly) startReply(headOf(m));
+    else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      const rows = [...list.querySelectorAll<HTMLElement>(".msg[tabindex]")];
+      rows[rows.indexOf(el) + (e.key === "ArrowUp" ? -1 : 1)]?.focus();
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
   let tap = { id: "", at: 0 };
   const clickMsg = (e: MouseEvent, m: Msg) => {
-    if (sel().length || e.shiftKey) {
+    if (sel().length || e.shiftKey || e.metaKey || e.ctrlKey) {
       e.preventDefault();
-      return toggle(m);
+      return toggle(m, e.shiftKey);
     }
-    if (p.readOnly || m.id.startsWith("tmp-") || (e.target as Element).closest("button, a, img:not(.sticker-img), video, .wave")) return;
+    // Double taps react. Desktop double-click is native word selection.
+    if (!lastTouch || p.readOnly || !selectable(m) ||
+        (e.target as Element).closest("button,a,img:not(.sticker-img),video,.wave")) return;
     const double = tap.id === m.id && e.timeStamp - tap.at < 350;
     tap = { id: double ? "" : m.id, at: e.timeStamp };
     if (double) act(invoke("react", { id: headOf(m).id, emoji: "❤️" }));
+  };
+  const protectClick = (e: MouseEvent) => {
+    const el = e.target as Element;
+    if (!el.closest(".msg")) return;
+    if (e.detail && (held || performance.now() < suppressUntil)) {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      return;
+    }
+    // Capture first, including keyboard activation of a nested control.
+    if (sel().length || e.shiftKey) {
+      const id = el.closest<HTMLElement>(".msg")?.dataset.id?.split(" ")[0];
+      const m = grouped().list.find((x) => x.id === id);
+      if (m) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        toggle(m, e.shiftKey);
+      }
+    }
   };
   const [err, setErr] = createSignal("");
   // The message open in the full-screen viewer, and everything it can leaf through.
@@ -2947,13 +3263,20 @@ function Chat(p: {
       // Part of them may have gone out before the failure.
       () => void p.reload());
   };
-  const attach = async () => {
+  const attach = async (mediaOnly = false) => {
     prepareSendSound();
-    if (android) return picker.click();
-    const paths = await open({ multiple: true });
-    if (paths) sendFiles(paths);
+    try {
+      if (android) {
+        picker.accept = mediaOnly ? "image/*,video/*" : "";
+        return picker.click();
+      }
+      const filters = mediaOnly ? [{ name: "Фото и видео", extensions: ["jpg", "jpeg", "png", "webp", "gif", "mp4", "mkv", "mov", "webm"] }] : undefined;
+      const paths = await open({ multiple: true, filters });
+      if (paths) await sendFiles(paths);
+    } catch (e) { toast(errText(e)); }
   };
-  onMount(async () => {
+  onMount(() => {
+    list.addEventListener("click", protectClick, true);
     // Media that loads later grows the list: keep the newest message in view.
     const bottom = () => atBottom() && (list.scrollTop = list.scrollHeight);
     list.addEventListener("load", bottom, true);
@@ -2968,7 +3291,7 @@ function Chat(p: {
     ro.observe(list);
     onCleanup(() => ro.disconnect());
     createEffect(() => (msgSize(), queueMicrotask(() => (fit(), bottom()))));
-    const un = await getCurrentWebview().onDragDropEvent((e) => {
+    const un = getCurrentWebview().onDragDropEvent((e) => {
       if (p.readOnly) return;
       if (e.payload.type === "drop") {
         setDrag(false);
@@ -2987,9 +3310,33 @@ function Chat(p: {
     };
     document.addEventListener("paste", paste);
     const esc = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || view()) return; // the viewer closes itself
+      if (view() || e.isComposing || e.defaultPrevented || !list.getClientRects().length) return;
+      if ((e.ctrlKey || e.metaKey) && !menu() && !more() && !dlg() && !attachAt() && !toSend().length) {
+        if (e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          setQuery(query() ?? "");
+          list.closest(".chat")?.querySelector<HTMLInputElement>(".searchbar input")?.select();
+        } else if (e.key.toLowerCase() === "c" && sel().length && !getSelection()?.toString() &&
+          !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+          e.preventDefault();
+          void copySelected();
+        }
+      }
+      if (e.key !== "Escape") return;
       if (toSend().length) return setToSend([]);
-      if (menu() || dlg()) return (setMenu(undefined), setDlg(undefined));
+      if (menu()) {
+        setMenu(undefined);
+        return menuFor?.focus({ preventScroll: true });
+      }
+      if (dlg()) return setDlg(undefined);
+      if (more()) return setMore(false);
+      if (attachAt()) {
+        setAttachAt();
+        return composer.querySelector<HTMLButtonElement>(".attach-trigger")?.focus();
+      }
+      if (pollDlg()) return setPollDlg(false);
+      if (laterMenu() || laterList()) return (setLaterMenu(false), setLaterList(false));
+      if (emo() !== undefined) return setEmo();
       if (rec()) return stopRec(false);
       if (sel().length) return setSel([]);
       if (query() !== undefined) return setQuery(undefined);
@@ -2997,7 +3344,10 @@ function Chat(p: {
     };
     addEventListener("keydown", esc);
     onCleanup(() => {
-      un();
+      void un.then((f) => f()).catch(() => {});
+      list.removeEventListener("click", protectClick, true);
+      list.removeEventListener("load", bottom, true);
+      list.removeEventListener("loadedmetadata", bottom, true);
       document.removeEventListener("paste", paste);
       removeEventListener("keydown", esc);
     });
@@ -3176,11 +3526,24 @@ function Chat(p: {
     // Instant: a smooth scroll still running when the next message lands would read as "scrolled up".
     queueMicrotask(() => (stick ? toBottom(false) : setFresh((n) => n + added)));
   });
+  createEffect(on(() => !!sel().length, () => {
+    if (untrack(atBottom)) queueMicrotask(() => toBottom(false));
+  }, { defer: true }));
+  let hideDate = 0;
+  onCleanup(() => clearTimeout(hideDate));
   const onScroll = () => {
-    // Date pills all stick to the same spot: hide each one the next has reached.
+    // While scrolling, only the newest sticky date is visible. The pinned
+    // indicator fades at rest so it cannot cover a link or the waveform.
+    const top = list.getBoundingClientRect().top;
     const days = list.querySelectorAll<HTMLElement>(".day");
-    days.forEach((d, i) =>
-      (d.style.visibility = i + 1 < days.length && days[i + 1].offsetTop - d.offsetTop < d.offsetHeight ? "hidden" : ""));
+    let stuck: HTMLElement | undefined;
+    days.forEach((d, i) => {
+      d.style.visibility = i + 1 < days.length && days[i + 1].offsetTop - d.offsetTop < d.offsetHeight ? "hidden" : "";
+      d.classList.remove("at-rest");
+      if (d.getBoundingClientRect().top <= top + 3) stuck = d;
+    });
+    clearTimeout(hideDate);
+    if (stuck) hideDate = window.setTimeout(() => stuck?.classList.add("at-rest"), 1100);
     setAtBottom(near());
     if (near()) setFresh(0);
   };
@@ -3260,7 +3623,13 @@ function Chat(p: {
   });
   const canAll = (ids: string[]) => !p.readOnly && (p.admin || ids.every((id) => p.msgs.find((m) => m.id === id)?.mine));
   return (
-    <section class="chat">
+    <section class="chat" aria-label={p.title} classList={{ "has-selection": !!sel().length }}>
+      <Show when={android && (!!menu() || !!sel().length)}>
+        <BackLayer close={() => (setMenu(undefined), setSel([]))} />
+      </Show>
+      <Show when={android && !!more()}><BackLayer close={() => setMore(false)} /></Show>
+      <Show when={android && !!attachAt()}><BackLayer close={() => setAttachAt()} /></Show>
+      <Show when={android && !!dlg()}><BackLayer close={() => setDlg(undefined)} /></Show>
       <Show when={sel().length} fallback={<header class="bar">
         <button class="icon back" onClick={p.back} title="Назад"><ArrowLeft size={20} /></button>
         {p.chat ? <Avatar id={p.chat} dot={!p.readOnly} onClick={p.readOnly ? undefined : p.onProfile} /> : <div class="avatar group small-av"><Users size={18} /></div>}
@@ -3270,6 +3639,8 @@ function Chat(p: {
             {p.readOnly ? "История переписки" : typingText(p.chat) || (p.chat ? presence(memberOf(p.chat)) : `${p.members} участн.`)}
           </div>
         </div>
+        <button class="icon desktop-only in-chat-search" title="Поиск в чате (Ctrl+F)"
+          onClick={() => setQuery(query() === undefined ? "" : undefined)}><Search size={21} /></button>
         <Show when={!p.readOnly}><button class="icon" disabled={p.inCall || p.members < 2} onClick={() => p.onCall(false)}
           title={p.chat ? "Звонок" : "Групповой звонок"}><Phone size={20} /></button>
         </Show>
@@ -3301,17 +3672,24 @@ function Chat(p: {
           </div>
         </Show>
       </header>}>
-        <header class="bar selbar">
-          <button class="icon" onClick={() => setSel([])} title="Отмена (Esc)"><X size={20} /></button>
-          <b class="grow">{sel().length} выбрано</b>
-          <button onClick={() => (copy(picked()), setSel([]))}><Copy size={16} /> Копировать</button>
-          <button onClick={() => setDlg({ kind: "forward", ids: picked().map((m) => m.id) })}><Forward size={16} /> Переслать</button>
-          <button class="del" onClick={() => setDlg({ kind: "delete", ids: picked().map((m) => m.id) })}><Trash2 size={16} /> Удалить</button>
+        <header class="bar selbar" aria-label="Выбранные сообщения">
+          <button class="icon" onClick={() => setSel([])} title="Отмена (Esc)" aria-label="Отменить выделение"><X size={22} /></button>
+          <b class="grow" role="status" aria-live="polite">{sel().length}<span> выбрано</span></b>
+          <Show when={!p.readOnly && picked().length === 1}>
+            <button class="icon" aria-label="Ответить" title="Ответить"
+              onClick={() => (startReply(picked()[0]), setSel([]))}><Reply size={21} /></button>
+          </Show>
+          <button class="icon" aria-label="Копировать" title="Копировать (Ctrl+C)" disabled={!picked().some(plain)}
+            onClick={() => void copySelected()}><Copy size={20} /></button>
+          <button class="icon" aria-label="Переслать" title="Переслать" disabled={picked().some((m) => !!m.poll)}
+            onClick={() => setDlg({ kind: "forward", ids: picked().map((m) => m.id) })}><Forward size={22} /></button>
+          <button class="icon del" aria-label="Удалить" title="Удалить"
+            onClick={() => setDlg({ kind: "delete", ids: picked().map((m) => m.id) })}><Trash2 size={20} /></button>
         </header>
       </Show>
       <Show when={query() !== undefined}>
         <div class="searchbar">
-          <input ref={(el) => queueMicrotask(() => el.focus())} placeholder="Поиск в чате" value={query()}
+          <input ref={(el) => queueMicrotask(() => el.focus())} placeholder="Поиск в чате" aria-label="Поиск в чате" value={query()}
             onInput={(e) => { setQuery(e.currentTarget.value); setCur(""); goHit(0); }}
             onKeyDown={(e) => e.key === "Enter" && !e.isComposing && goHit(e.shiftKey ? 1 : -1)} />
           <Show when={re()}>
@@ -3335,7 +3713,7 @@ function Chat(p: {
         )}
       </Show>
       <div class="msgs-wrap">
-        <div class="msgs" ref={list} onScroll={onScroll} classList={{ selecting: !!sel().length }}>
+        <div class="msgs" aria-label="Сообщения" role="region" ref={list} onScroll={onScroll} classList={{ selecting: !!sel().length }}>
           <Show when={!shown().length}><p class="empty muted">Здесь пока тихо. Напишите первым!</p></Show>
           <For each={grouped().list}>
             {(m, i) => {
@@ -3356,20 +3734,24 @@ function Chat(p: {
                       <Show when={!p.readOnly && m.call.active && !p.inCall}><button class="link" onClick={() => p.onJoin(m.call!)}>Присоединиться</button></Show>
                     </div>
                   ) : (
-                    <div class="msg" data-id={items().map((x) => x.id).join(" ")}
-                      classList={{ born, mine: m.mine, cont: same(prev(), m), tail: !same(m, next()), sel: sel().includes(m.id), found: items().some((x) => x.id === hit()),
+                    <div class="msg" role="article" tabIndex={selectable(m) ? 0 : undefined}
+                      aria-label={name(m.author) + ", " + time(m.ts) + (selected().has(m.id) ? ", выбрано" : "")}
+                      aria-keyshortcuts="Shift+F10 Space" onKeyDown={(e) => actionKey(e, m)}
+                      data-id={items().map((x) => x.id).join(" ")}
+                      classList={{ born, mine: m.mine, cont: same(prev(), m), tail: !same(m, next()), sel: selected().has(m.id), found: items().some((x) => x.id === hit()),
                         // Photo/video alone: edge to edge with the time over it; a video note has no bubble at all.
                         bare: items().length === 1 && !!m.media && (m.media.kind === "photo" || m.media.kind === "video") && !m.text && !m.reply && !m.fwd && !m.reactions.length && !ownSticker(m),
                         note: m.media?.kind === "videonote" && !m.text && !m.reply, big: !!big() || !!m.sticker || ownSticker(m), sticker: !!m.sticker || ownSticker(m) }}
-                      onClick={(e) => clickMsg(e, m)} onMouseDown={(e) => (e.shiftKey || e.detail > 1) && e.preventDefault()} onContextMenu={(e) => openMenu(e, m)}
+                      onClick={(e) => clickMsg(e, m)} onMouseDown={(e) => (e.shiftKey || !!sel().length) && e.preventDefault()} onContextMenu={(e) => openMenu(e, m)}
                       onPointerDown={(e) => press(e, m)} onPointerMove={(e) => swipeMove(e, m)} onPointerUp={(e) => unpress(e, m)} onPointerCancel={(e) => unpress(e, m)}
                       // Lifting the finger after a hold must not click the menu's backdrop and close it.
-                      onTouchEnd={(e) => held && e.preventDefault()}
+                      onTouchEnd={(e) => (held || performance.now() < suppressUntil) && e.cancelable && e.preventDefault()}
                       style={swipe()?.id === m.id ? { transform: `translateX(${swipe()!.dx}px)`, transition: "none" } : {}}>
                       <Show when={swipe()?.id === m.id}>
                         <span class="swipe-reply" style={{ opacity: Math.min(1, -swipe()!.dx / 60) }}><Reply size={18} /></span>
                       </Show>
-                      <button class="pick" title="Выделить" onClick={(e) => (e.stopPropagation(), toggle(m))}>
+                      <button class="pick" title="Выделить" aria-label="Выделить сообщение" aria-pressed={selected().has(m.id)}
+                        onClick={(e) => (e.stopPropagation(), toggle(m, e.shiftKey))}>
                         <Show when={sel().includes(m.id)}><Check size={14} /></Show>
                       </button>
                       <Show when={!m.mine && !p.chat}>
@@ -3406,7 +3788,7 @@ function Chat(p: {
                         </Show>
                         <Show when={!head().sticker && head().text && !head().poll}>
                           <span class="text" style={big() ? { "font-size": `${112 - 16 * big()}px` } : undefined}>
-                            {re() ? head().text.split(re()!).map((s, i) => (i % 2 ? <mark>{richLinks(s)}</mark> : richLinks(s)))
+                            {re() ? richLinks(head().text, (t) => t.split(re()!).map((s, i) => i % 2 ? <mark>{rich(s)}</mark> : rich(s)))
                               : big() ? <LargeEmoji text={head().text} canReplay={() => !sel().length && !held} />
                               : p.chat ? richLinks(head().text) : mentionText(head().text, people(), p.onMention)}
                           </span>
@@ -3464,12 +3846,17 @@ function Chat(p: {
           const [allEmo, setAllEmo] = createSignal(false);
           const react = (e: string) => (useEmoji(e), act(invoke("react", { id: head().id, emoji: e })));
           return (
-          <div class="overlay" classList={{ leaving: menuLeaving() }} onClick={() => setMenu(undefined)} onContextMenu={(e) => (e.preventDefault(), setMenu(undefined))}>
-            <div class="menu" style={at(mn(), 210, 350)}>
+          <div class="overlay message-overlay" classList={{ leaving: menuLeaving() }} onClick={() => setMenu(undefined)} onContextMenu={(e) => (e.preventDefault(), setMenu(undefined))}>
+            <div class="menu message-menu" style={at(mn(), 284, 458)} role="dialog" aria-modal="true" aria-label="Действия сообщения"
+              onKeyDown={menuKeys} ref={(el) => queueMicrotask(() => el.querySelector("button")?.focus({ preventScroll: true }))}>
+              <div class="msg-preview" onClick={(e) => e.stopPropagation()}>
+                <div><b>{name(head().author)}</b><small>{time(head().ts)}</small></div>
+                <span>{rich((plain(head()) || "Сообщение").slice(0, 160))}</span>
+              </div>
               <Show when={!p.readOnly}>
               <div class="emojis">
                 <For each={["👍", "❤️", "😂", "😮", "😢", "🔥"]}>
-                  {(e) => <button onClick={() => react(e)}><Emoji e={e} /></button>}
+                  {(e) => <button aria-label={"Реакция " + e} onClick={() => react(e)}><Emoji e={e} /></button>}
                 </For>
                 <button title="Все эмодзи" onClick={(e) => (e.stopPropagation(), setAllEmo(!allEmo()))}><Plus size={18} /></button>
               </div>
@@ -3491,12 +3878,13 @@ function Chat(p: {
                 {pinnedOne() ? <PinOff size={16} /> : <Pin size={16} />} {pinnedOne() ? "Открепить" : "Закрепить"}
               </button>
               </Show>
+              <Show when={mn().url}>{(url) => <button onClick={() => void copyText(url())}><Link size={16} /> Копировать ссылку</button>}</Show>
               <Show when={plain(head())}><button onClick={() => copy([head()])}><Copy size={16} /> Копировать</button></Show>
               <Show when={head().media?.kind === "voice" || head().media?.kind === "videonote"}>
                 <button onClick={() => invoke<string | null>("transcript", { id: head().id }).then((t) => (t ? navigator.clipboard.writeText(t).then(() => toast("Текст скопирован")) : toast("Текст ещё не расшифрован")), (e) => toast(errText(e)))}><Copy size={16} /> Копировать текст речи</button>
               </Show>
               <Show when={!head().poll}><button onClick={() => setDlg({ kind: "forward", ids: ids() })}><Forward size={16} /> Переслать</button></Show>
-              <button onClick={() => setSel(ids())}><CircleCheck size={16} /> Выделить</button>
+              <button onClick={() => { anchor = mn().m.id; setSel(ids()); menuFor?.focus({ preventScroll: true }); }}><CircleCheck size={16} /> Выделить</button>
               <button class="del" onClick={() => setDlg({ kind: "delete", ids: ids() })}><Trash2 size={16} /> Удалить</button>
             </div>
           </div>
@@ -3506,7 +3894,8 @@ function Chat(p: {
       <Show when={dlgShown()}>
         {(d) => (
           <div class="modal" classList={{ leaving: dlgLeaving() }} onClick={() => setDlg(undefined)}>
-            <div class="card dialog" onClick={(e) => e.stopPropagation()}>
+            <div class="card dialog" role="dialog" aria-modal="true" aria-label={d().kind === "delete" ? "Удалить сообщения" : "Переслать сообщения"}
+              onClick={(e) => e.stopPropagation()} ref={(el) => queueMicrotask(() => el.querySelector<HTMLButtonElement>(":scope > button:last-child")?.focus())}>
               <Show when={d().kind === "delete"} fallback={
                 <>
                   <h3>Переслать в чат</h3>
@@ -3619,15 +4008,21 @@ function Chat(p: {
         </div>
       </Show>
       <Show when={!p.readOnly}>
-      <input ref={picker} type="file" multiple hidden onChange={pick} />
+      <input ref={picker} type="file" multiple hidden onChange={() => void pick().catch((e) => toast(errText(e)))} />
       <div ref={composer} class="composer">
-        <button class="icon" onClick={(e) => setAttachAt({ x: e.clientX, y: e.clientY - 110 })} title="Прикрепить файл (или перетащите в окно)"><Paperclip size={22} /></button>
+        <button class="icon attach-trigger" aria-label="Прикрепить" title="Прикрепить файл (или перетащите в окно)"
+          aria-expanded={!!attachAt()} onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            setAttachAt({ x: rect.left, y: rect.top - 168 });
+          }}><Paperclip size={23} /></button>
         <Show when={attachAt()}>
           {(pt) => (
-            <div class="overlay" onClick={() => setAttachAt()}>
-              <div class="menu" style={at(pt(), 220, 110)}>
-                <button onClick={attach}><Paperclip size={18} /> Файл</button>
-                <button onClick={() => setPollDlg(true)}><ChartBar size={18} /> Создать опрос</button>
+            <div class="overlay attach-overlay" onClick={() => setAttachAt()}>
+              <div class="menu attach-menu" style={at(pt(), 246, 166)} role="dialog" aria-label="Вложения" onKeyDown={menuKeys}
+                ref={(el) => queueMicrotask(() => el.querySelector("button")?.focus({ preventScroll: true }))}>
+                <button onClick={() => void attach(true)}><span><ImageIcon size={19} /></span> Фото и видео</button>
+                <button onClick={() => void attach()}><span><FileIcon size={19} /></span> Файл</button>
+                <button onClick={() => setPollDlg(true)}><span><ChartBar size={19} /></span> Создать опрос</button>
               </div>
             </div>
           )}
@@ -3656,7 +4051,7 @@ function Chat(p: {
           <button class="icon emoji-toggle" classList={{ on: emo() !== undefined }} title="Смайлики" aria-expanded={emo() !== undefined}
             onPointerDown={keepInputFocus}
             onClick={() => setEmo(emo() !== undefined ? undefined : recentEmoji().length ? -1 : 0)}><Smile size={22} /></button>
-        <textarea ref={input} rows={1} placeholder={video() ? "Сообщение · удерживайте 📹 для видеосообщения" : "Сообщение"} value={text()}
+        <textarea ref={input} rows={1} aria-label="Сообщение" placeholder={video() ? "Сообщение · удерживайте 📹 для видеосообщения" : "Сообщение"} value={text()}
           onInput={(e) => {
             setText(e.currentTarget.value);
             mention.track(e);

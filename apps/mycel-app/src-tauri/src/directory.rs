@@ -167,14 +167,16 @@ fn current(st: &App) -> R<(String, String, Opts)> {
 }
 
 /// Another of our spaces, opened beside the current one for a moment (the caller closes it).
-// shortcut: with the open space's connection settings (per-space ones live in the UI), and
-// entering that space fails until it is closed again.
+// Callers own the process transition until this temporary node has closed.
 async fn other_space(app: &AppHandle, st: &App, id: &str) -> R<Arc<Node>> {
     let root = data_dir(app)?;
     let (cur, pw, opts) = current(st)?;
     let list = spaces::List::load(&root).map_err(|e| e.to_string())?;
     if id == cur || list.space(id).is_none() {
         return Err("no such space".into());
+    }
+    if st.node_for(id).is_some() {
+        return Err("Группа занята звонком. Завершите его и повторите.".into());
     }
     let pw = vault::load(&root, id).unwrap_or(pw);
     st.settled(id).await;
@@ -191,6 +193,7 @@ pub async fn space_chats(
     st: State<'_, App>,
     space: String,
 ) -> R<Vec<(String, String)>> {
+    let _owner = super::session::ACCESS.foreground().await;
     // Read first: nothing may fail between opening the node and closing it.
     let list = spaces::List::load(&data_dir(&app)?).map_err(|e| e.to_string())?;
     let n = other_space(&app, &st, &space).await?;
@@ -215,6 +218,7 @@ pub async fn forward_to_space(
     space: String,
     to: String,
 ) -> R<()> {
+    let _owner = super::session::ACCESS.foreground().await;
     let cur = st.node()?;
     let ids = ids.iter().map(|i| unhex(i)).collect::<R<Vec<_>>>()?;
     let n = other_space(&app, &st, &space).await?;
