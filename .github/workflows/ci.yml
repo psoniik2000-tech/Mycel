@@ -67,6 +67,7 @@ jobs:
           sdkmanager --install "emulator" "platform-tools" "$pkg" > sdk.log || { tail -5 sdk.log; exit 1; }
           avdmanager create avd --name mycel_smoke --device pixel_5 --package "$pkg" --path "$ANDROID_AVD_HOME/mycel_smoke.avd" --force <<<no
           test -s "$ANDROID_AVD_HOME/mycel_smoke.avd/config.ini"
+          sed -i 's/^hw.keyboard[ ]*=.*/hw.keyboard=yes/' "$ANDROID_AVD_HOME/mycel_smoke.avd/config.ini"
           if [[ ! -s "$ANDROID_AVD_HOME/mycel_smoke.ini" ]]; then
             printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-34\n' "$ANDROID_AVD_HOME/mycel_smoke.avd" > "$ANDROID_AVD_HOME/mycel_smoke.ini"
           fi
@@ -155,10 +156,33 @@ jobs:
            route=sh("dumpsys","connectivity")
            assert re.search(r'Active default network:\s*(?:none|null|-1)',route,re.I), "No offline proof"
           def key(s):sh("input","keyevent",s);time.sleep(.55)
+          def info(label):
+           pkg=top()
+           result=sp.run(['adb','shell','pidof',app],capture_output=True,text=True,timeout=10)
+           pid=result.stdout.strip()
+           if not pid.isdigit():pid='absent'
+           log(f"STATE {label} foreground={pkg} pid={pid}")
+           if pid=='absent':
+            reason=sh("dumpsys","activity","exit-info",app)
+            log("Exit classification "+str(re.findall(r"reason=\d+\s*\([A-Z_ ]+\)",reason)[:2]))
+            trace=adb("logcat","-d","-b","crash")
+            log("Crash classification "+str(re.findall(r"(?:SIG[A-Z]{3,7}|FATAL EXCEPTION|UnsatisfiedLinkError)",trace)[:4]))
+           return pkg,pid
           def tuck():
-           if re.search(r'(?:mInputShown|mIsInputViewShown)=true',sh('dumpsys','input_method')):key("KEYCODE_BACK")
+           if top()!=app:return
+           ime=sh('dumpsys','input_method')
+           if 'mInputShown=true' in ime and 'mIsInputViewShown=true' in ime:
+            log("Dismiss visible keyboard")
+            key("KEYCODE_BACK")
           def readable():
            if "permissioncontroller" in top():key("KEYCODE_BACK")
+           if top()!=app:
+            time.sleep(2)
+            pkg,pid=info("UI wait")
+            if pid!='absent' and pkg in ('com.google.android.apps.nexuslauncher','com.android.launcher3','com.android.systemui'):
+             sh("am","start","-W","-n",app+"/.MainActivity")
+             time.sleep(3)
+             info("explicit resume")
            assert top()==app, "App not foreground"
            for _ in range(3):
             try:
@@ -183,6 +207,7 @@ jobs:
             v=node(ns,label)
             if v:return v
             time.sleep(1)
+           log("Visible known controls: "+str([s for s in ("Новое пространство","Введите пароль","Пароли не совпадают","Общий чат","Чтобы уведомления приходили","Моё пространство","Запомнить на этом устройстве","Готово","Открываем…","Контакты","Поиск","Продолжить","Как вас зовут?") if node(ns,s)]))
            log("Label inaccessible: "+label+"; native WebView nodes="+str(len(ns))+"; inputs="+str(len([n for n in ns if n['class'].endswith('EditText')])))
            raise AssertionError("Expected control unavailable")
           def tap(n):
@@ -220,13 +245,18 @@ jobs:
           fields=[n for n in readable() if n["class"].endswith("EditText") and n.get("password")=="true"]
           fill(fields[1] if len(fields)==2 else wait("Повторите пароль"),pw)
           del pw
+          info("before Continue")
           tap(wait("Продолжить"))
-          time.sleep(5)
-          tuck()
-          display=wait("Как вас зовут?",5)
+          time.sleep(1)
+          info("after Continue")
+          time.sleep(7)
+          info("after unlock")
+          display=wait("Как вас зовут?",6)
           fill(display,"MycelFixture")
+          info("before create")
           tap(wait("Создать пространство"))
           time.sleep(5)
+          info("after create")
           offline()
           row=chat()
           log("PASS empty encrypted local space created, no invitations or real account")
