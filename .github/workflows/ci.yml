@@ -208,6 +208,8 @@ jobs:
           def node(nodes,label):
            options=[n for n in nodes if label in words(n)]
            if not options:options=[n for n in nodes if any(t.startswith(label+" ") or t.startswith(label+"\n") for t in words(n))]
+           if not options and label in (profile,url):
+            options=[n for n in nodes if any(label in t or (label==profile and "Моя группа" in t) for t in words(n))]
            return next((n for n in options if n.get("clickable")=="true"),options[0] if options else None)
           def wait(label,count=4):
            for i in range(count):
@@ -218,6 +220,11 @@ jobs:
              err=[s for n in ns for s in words(n) if s and n.get("class")!="android.widget.EditText"]
              log("Errors "+str([k for k,t in enumerate(("Database already open","wrong password","автоматический вход не удался","no network","network is unreachable","keystore","database","error","could not","failed","timed out","ошибка","сервер","Android","invalid","bind")) if any(t.lower() in s.lower() for s in err)]))
             v=node(ns,label)
+            edits=[n for n in ns if n['class'].endswith("EditText") and n.get('enabled')=='true' and n.get('password')!='true']
+            if label=="Как вас зовут?" and node(ns,"Остался один шаг") and len(edits)==1:
+             log("PASS encrypted vault unlocked, local profile setup reached")
+             return edits[0]
+            if label=="Сообщение" and len(edits)==1 and node(ns,profile) and not any("Поиск" in t for t in words(edits[0])):return edits[0]
             if v:return v
             time.sleep(1)
            log("Visible known controls: "+str([s for s in ("Новое пространство","Введите пароль","Пароли не совпадают","Общий чат","Чтобы уведомления приходили","Моё пространство","Запомнить на этом устройстве","Готово","Открываем…","Контакты","Поиск","Продолжить","Как вас зовут?") if node(ns,s)]))
@@ -242,7 +249,7 @@ jobs:
             w,h=map(int,shellsize.split("x"))
             sh("input","swipe",w//2,3*h//4,w//2,h//3,460)
             tap(wait("Готово"))
-           return wait(profile)
+           return wait(profile,8)
           offline()
           assert top()==app
           log("Offline, no active default network. Synthetic local-only space via regular UI.")
@@ -264,21 +271,27 @@ jobs:
           info("after Continue")
           time.sleep(7)
           info("after unlock")
-          display=wait("Как вас зовут?",38)
+          display=wait("Как вас зовут?",20)
           fill(display,"MycelFixture")
           info("before create")
-          tap(wait("Создать пространство"))
-          time.sleep(5)
+          create=wait("Создать пространство")
+          assert create.get('enabled')=='true'
+          tap(create)
+          time.sleep(7)
           info("after create")
           offline()
           row=chat()
           log("PASS empty encrypted local space created, no invitations or real account")
           tap(row)
-          message=wait("Сообщение")
+          time.sleep(1)
+          message=wait("Сообщение",6)
+          assert message["class"].endswith("EditText") and message.get('password')!='true'
           fill(message,url)
           assert node(readable(),url) or any(url in n.get("text","") for n in readable() if n["class"].endswith("EditText")),"Web address input not observed"
           offline()
-          key("KEYCODE_ENTER")
+          send=next((n for n in readable() if any(t.startswith("Отправить (") for t in words(n))),None)
+          if send:tap(send)
+          else:key("KEYCODE_ENTER")
           time.sleep(3)
           tuck()
           ns=readable()
@@ -321,7 +334,8 @@ jobs:
           offline()
           wait(url)
           snap("return-from-link")
-          log("PASS back to chat after link without prompt")
+          if handler:log("PASS back to chat after link without prompt")
+          else:log("App still displaying same chat. Browser launch unverified.")
           sh("am","force-stop",app)
           time.sleep(2)
           sh("am","start","-W","-n",app+"/.MainActivity")
@@ -329,8 +343,11 @@ jobs:
           assert top()==app and alive()!=before
           offline()
           ns=readable()
-          if not node(ns,url):tap(wait(profile))
+          row=node(ns,profile)
+          if row and any("Поиск" in s for n in ns for s in words(n)):tap(row)
+          elif not node(ns,url):tap(wait(profile))
           wait(url)
+          assert node(readable(),"Сообщение") or any(n["class"].endswith("EditText") and not any("Поиск" in t for t in words(n)) for n in readable()), "Need the restored chat, not just the list"
           snap("cold-reopen")
           log("PASS new process recovered encrypted space and message without entering password")
           assert rows and handler, "No confirmed OS browser dispatch; inspect environment"
