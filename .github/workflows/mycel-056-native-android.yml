@@ -49,7 +49,19 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          sdkmanager --install "platforms;android-37" "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64" >/dev/null
+          # The hosted SDK repository publishes API 37 under android-37.0.
+          sdkmanager --install "platforms;android-37.0" "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64" >/dev/null
+          platform="$ANDROID_HOME/platforms/android-37.0"
+          test -s "$platform/android.jar"
+          grep -Eq '^AndroidVersion.ApiLevel=37[[:space:]]*$' "$platform/source.properties"
+          # Allow the older platform folder spelling without changing compileSdk,
+          # targetSdk, or any tracked product file. Never replace an existing SDK.
+          alias_path="$ANDROID_HOME/platforms/android-37"
+          if [[ ! -e "$alias_path" && ! -L "$alias_path" ]]; then
+            ln -s android-37.0 "$alias_path"
+          fi
+          test -s "$alias_path/android.jar"
+          printf 'Android compile platform API 37.0 verified (runtime emulator API 35).\n'
           rustup target add --toolchain stable x86_64-linux-android
       - name: Build the exact candidate x86_64 debug APK
         working-directory: apps/mycel-app
