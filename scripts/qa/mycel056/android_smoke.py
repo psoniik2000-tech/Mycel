@@ -149,12 +149,31 @@ def dismiss_wizard():
     tap(node)
 
 
+def masked_fields(rounds=12):
+    # The embedded WebView can omit accessible names for secure fields.
+    # Identify the two genuine masked editors by Android semantics and position;
+    # never log their text, fake an input, or bypass a real unlock.
+    ui = []
+    for _ in range(rounds):
+        assert top() == APP, "Mycel lost foreground while opening synthetic lock screen"
+        ui = tree()
+        result = sorted([n for n in fields(ui) if n.get("password") == "true"], key=lambda n: center(n)[1])
+        if len(result) == 2 and center(result[0]) != center(result[1]):
+            return result
+        time.sleep(0.45)
+    print("Masked field diagnostics only: editors=%d, secure=%d, continue=%s, create=%s, app_alive=%s, ime=%s" % (
+        len(fields(ui)), sum(n.get("password") == "true" for n in fields(ui)),
+        bool(find(ui, "Продолжить")), bool(find(ui, "Создать пространство")), bool(pid()), ime()), flush=True)
+    raise AssertionError("Expected two real Android secure editors at the regular local lock screen")
+
+
 def open_space():
     tap(wait("Создать пространство", rounds=12))
-    fold_ime()
     password = "fixture" + os.urandom(10).hex()
-    enter(wait("Пароль"), password)
-    enter(wait("Повторите пароль"), password)
+    secure = masked_fields()
+    enter(secure[0], password)
+    enter(masked_fields()[1], password)
+    del password
     tap(wait("Продолжить"))
     for _ in range(10):
         nodes = tree()
