@@ -12,6 +12,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 #[cfg(not(any(windows, target_os = "android")))]
 use tauri_plugin_notification::NotificationExt;
 
+#[cfg(any(windows, test))]
+mod desktop_alert;
 mod directory;
 mod session;
 mod spaces;
@@ -363,8 +365,8 @@ fn fresh_call(ev: &Event) -> bool {
 
 /// `space`, `chat`: Android groups a chat's messages and adds Reply / Read buttons (Push.kt).
 fn notify(app: &AppHandle, space: &str, chat: &str, ev: &Event, title: String, body: String) {
-    // PC: silent only while the window has the focus and shows this very chat.
-    #[cfg(desktop)]
+    // Windows also checks native focus on its UI thread; other platforms keep per-chat suppression.
+    #[cfg(all(desktop, not(windows)))]
     if *app.state::<OpenChat>().0.lock().unwrap() == format!("{space}/{chat}")
         && app
             .get_webview_window("main")
@@ -397,15 +399,7 @@ fn notify(app: &AppHandle, space: &str, chat: &str, ev: &Event, title: String, b
         return;
     }
     #[cfg(windows)]
-    windows_notifications::show(
-        app,
-        space,
-        chat,
-        &hex(&ev.id),
-        &title,
-        &body,
-        app.state::<NotificationSound>().0.load(Ordering::Relaxed),
-    );
+    windows_notifications::show(app, space, chat, &hex(&ev.id), &title, &body);
     #[cfg(not(any(windows, target_os = "android")))]
     {
         let _ = (space, chat, ev);
@@ -3170,11 +3164,35 @@ fn body<'a>(request: &'a tauri::ipc::Request<'_>) -> R<std::borrow::Cow<'a, [u8]
 struct OpenChat(Mutex<String>);
 struct NotificationSound(AtomicBool);
 
+#[cfg(windows)]
+fn incoming_sound_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|p| p.join("incoming-notification-sound"))
+}
+
 #[tauri::command]
 fn set_notification_sound(app: AppHandle, enabled: bool) {
     app.state::<NotificationSound>()
         .0
         .store(enabled, Ordering::Relaxed);
+    // Mirror the existing WebView choice for later cold launches. Until a
+    // pre-upgrade preference has been read, err on the side of silence.
+    #[cfg(windows)]
+    if let Some(path) = incoming_sound_path(&app)
+        && let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let _ = std::fs::write(
+            path,
+            if enabled {
+                b"on".as_slice()
+            } else {
+                b"off".as_slice()
+            },
+        );
+    }
 }
 
 #[tauri::command]
@@ -3526,17 +3544,39 @@ fn composer_ime(show: Option<bool>) -> R<bool> {
 #[tauri::command]
 fn android_notification_settings(action: String) -> R<String> {
     #[cfg(target_os = "android")]
+    if !matches!(
+        action.as_str(),
+        "test"
+            | "soundStatus"
+            | "backgroundStatus"
+            | "vendorStatus"
+            | "autostart"
+            | "battery"
+            | "status"
+            | "floating"
+            | "wake"
+            | "system"
+    ) {
+        return Err("Неизвестная настройка уведомлений".into());
+    }
+    #[cfg(target_os = "android")]
     return vault::with_class("org.mycel.app.NotificationSettings", |env, class, ctx| {
         use jni::objects::{JString, JValue};
         let args = [JValue::Object(ctx)];
         if !matches!(
             action.as_str(),
-            "test" | "backgroundStatus" | "vendorStatus" | "autostart" | "battery" | "status"
+            "test"
+                | "soundStatus"
+                | "backgroundStatus"
+                | "vendorStatus"
+                | "autostart"
+                | "battery"
+                | "status"
         ) {
-            let method = if action == "floating" {
-                "openFloating"
-            } else {
-                "open"
+            let method = match action.as_str() {
+                "floating" => "openFloating",
+                "wake" => "openWake",
+                _ => "open", // checked above; "system"
             };
             env.call_static_method(class, method, "(Landroid/content/Context;)V", &args)?;
             return Ok(String::new());
@@ -4480,6 +4520,10 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .on_window_event(|w, e| {
+            #[cfg(windows)]
+            if w.label() == "main" && matches!(e, tauri::WindowEvent::Focused(true)) {
+                windows_notifications::on_focus(w.app_handle());
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = e {
                 api.prevent_close();
                 let _ = w.hide();
@@ -4503,7 +4547,7 @@ pub fn run() {
         .manage(App::process())
         .manage(Visible(AtomicBool::new(true)))
         .manage(OpenChat(Mutex::default()))
-        .manage(NotificationSound(AtomicBool::new(true)))
+        .manage(NotificationSound(AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             tor,
             stt::stt_model,
@@ -4635,6 +4679,14 @@ pub fn run() {
             update::update_install
         ])
         .setup(|_app| {
+            #[cfg(windows)]
+            if let Some(path) = incoming_sound_path(_app.handle())
+                && std::fs::read(path).is_ok_and(|value| value == b"on")
+            {
+                _app.state::<NotificationSound>()
+                    .0
+                    .store(true, Ordering::Relaxed);
+            }
             #[cfg(desktop)]
             {
                 tray(_app)?;

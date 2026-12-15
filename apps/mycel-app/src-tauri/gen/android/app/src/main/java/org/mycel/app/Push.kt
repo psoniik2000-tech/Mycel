@@ -49,6 +49,10 @@ class MycelApp : Application(), Configuration.Provider {
 
   override fun onCreate() {
     super.onCreate()
+    // A visible FCM notification can be displayed without opening the UI or
+    // reaching onMessageReceived. Register its stable channel first.
+    runCatching { Push.prepareChannels(this) }
+      .onFailure { Log.w("Mycel", "Could not register notification categories", it) }
     runCatching { Push.init(this) }
       .onFailure { Log.w("Mycel", "Firebase initialization failed", it) }
   }
@@ -131,9 +135,6 @@ object Push {
   private const val MESSAGE_ID = 4
   private const val GROUP = "mycel-messages"
   private const val MESSAGE_TAG = "message/"
-  private const val MESSAGE_CHANNEL = "msg"
-  private const val ALERT_CHANNEL = "msg-alerts"
-  private const val FLOATING_CHANNEL = "msg-floating"
   private val syncLock = Any()
 
   @Volatile var visible = false
@@ -201,38 +202,55 @@ object Push {
     else show(c, space, chat, message, title, text)
   }
 
-  private fun messageChannel(nm: NotificationManager): String {
-    if (Build.VERSION.SDK_INT < 26) return MESSAGE_CHANNEL
-    val legacy = nm.getNotificationChannel(MESSAGE_CHANNEL) ?: return ALERT_CHANNEL
-    // Android keeps the original defaults for a channel ID. Leave user-chosen settings alone.
-    if (Build.VERSION.SDK_INT < 30 || legacy.hasUserSetImportance() || legacy.hasUserSetSound()) {
-      return MESSAGE_CHANNEL
-    }
-    return if (legacy.importance < NotificationManager.IMPORTANCE_HIGH || legacy.sound == null) {
-      ALERT_CHANNEL
-    } else {
-      MESSAGE_CHANNEL
+  private fun existing(nm: NotificationManager, id: String): MessageChannels.Existing? {
+    if (Build.VERSION.SDK_INT < 26) return null
+    return nm.getNotificationChannel(id)?.let {
+      MessageChannels.Existing(
+        it.id, it.importance, it.sound != null,
+        Build.VERSION.SDK_INT >= 29 && it.hasUserSetImportance(),
+        Build.VERSION.SDK_INT >= 30 && it.hasUserSetSound(),
+      )
     }
   }
+
+  private fun messageChannel(nm: NotificationManager): String = MessageChannels.primary(
+    Build.VERSION.SDK_INT,
+    existing(nm, MessageChannels.LEGACY),
+    existing(nm, MessageChannels.ALERT),
+    existing(nm, MessageChannels.ALERT_V2),
+  )
+
+  private fun defaultAttributes() = AudioAttributes.Builder()
+    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+    .build()
 
   private fun channels(c: Context): NotificationManager {
     val nm = c.getSystemService(NotificationManager::class.java)
     if (Build.VERSION.SDK_INT >= 26) {
-      nm.createNotificationChannels(listOf(
-        NotificationChannel(messageChannel(nm), "Сообщения", NotificationManager.IMPORTANCE_HIGH).apply {
-          setSound(Settings.System.DEFAULT_NOTIFICATION_URI, AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION).build())
-        },
-        NotificationChannel("msg-wake", "Входящие события", NotificationManager.IMPORTANCE_HIGH).apply {
+      val primary = messageChannel(nm)
+      if (nm.getNotificationChannel(primary) == null) nm.createNotificationChannel(
+        NotificationChannel(primary, "Сообщения", NotificationManager.IMPORTANCE_HIGH).apply {
+          setSound(Settings.System.DEFAULT_NOTIFICATION_URI, defaultAttributes())
+        }
+      )
+      if (nm.getNotificationChannel(MessageChannels.WAKE) == null) nm.createNotificationChannel(
+        NotificationChannel(MessageChannels.WAKE, "Входящие события", NotificationManager.IMPORTANCE_HIGH).apply {
           setShowBadge(false)
-        },
+          setSound(Settings.System.DEFAULT_NOTIFICATION_URI, defaultAttributes())
+        }
+      )
+      if (nm.getNotificationChannel("msg-sync") == null) nm.createNotificationChannel(
         NotificationChannel("msg-sync", "Получение сообщений", NotificationManager.IMPORTANCE_MIN).apply {
           setShowBadge(false)
+          setSound(null, null)
         }
-      ))
+      )
     }
     return nm
   }
+
+  fun prepareChannels(c: Context) { channels(c) }
 
   fun messageAlertChannel(c: Context): String = messageChannel(channels(c))
 
@@ -241,16 +259,18 @@ object Push {
     if (Build.VERSION.SDK_INT < 26) return channel
     val nm = c.getSystemService(NotificationManager::class.java)
     val native = nm.getNotificationChannel(channel) ?: return null
-    if (native.importance < NotificationManager.IMPORTANCE_DEFAULT) return null
-    // Android supplies sound and the shade entry while Mycel supplies the banner.
-    if (nm.getNotificationChannel(FLOATING_CHANNEL) == null) {
-      nm.createNotificationChannel(
-        NotificationChannel(FLOATING_CHANNEL, "Сообщения с плашкой Mycel", NotificationManager.IMPORTANCE_DEFAULT)
-          .apply { setSound(native.sound, native.audioAttributes) }
-      )
-    }
-    val delivery = nm.getNotificationChannel(FLOATING_CHANNEL) ?: return null
-    return delivery.id.takeIf { delivery.importance >= NotificationManager.IMPORTANCE_DEFAULT }
+    val base = existing(nm, channel) ?: return null
+    val choice = MessageChannels.floating(
+      Build.VERSION.SDK_INT, base, existing(nm, MessageChannels.FLOATING),
+      existing(nm, MessageChannels.FLOATING_V2),
+    ) ?: return null
+    // Android plays the selected channel and owns the shade entry. Mycel's
+    // optional overlay is visual only, never a second ringtone.
+    if (nm.getNotificationChannel(choice) == null) nm.createNotificationChannel(
+      NotificationChannel(choice, "Сообщения с плашкой Mycel", NotificationManager.IMPORTANCE_DEFAULT)
+        .apply { setSound(native.sound, native.audioAttributes ?: defaultAttributes()) }
+    )
+    return choice
   }
 
   private fun route(space: String, chat: String, message: String): Uri =
@@ -290,7 +310,7 @@ object Push {
 
   private fun notifyNew(c: Context) {
     if (isForeground(c)) return
-    channels(c).notify(NOTE_ID, NotificationCompat.Builder(c, "msg-wake")
+    channels(c).notify(NOTE_ID, NotificationCompat.Builder(c, MessageChannels.WAKE)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("Mycel")
       .setContentText("Новое сообщение")
@@ -384,11 +404,18 @@ object Push {
     if (message.isNotEmpty()) nm.cancel(VISIBLE_PUSH_TAG, 0)
     val uri = route(space, chat, message)
     val target = open(c, uri)
-    val channel = if (message.isEmpty()) "msg-wake" else messageChannel(nm)
+    val channel = if (message.isEmpty()) MessageChannels.WAKE else messageChannel(nm)
     val floating = if (message.isEmpty()) null else runCatching {
       if (FloatingMessage.canShow(c)) floatingChannel(c, channel) else null
     }.onFailure { Log.w("Mycel", "Could not prepare floating message channel", it) }.getOrNull()
-    val b = NotificationCompat.Builder(c, floating ?: channel)
+    val delivery = floating ?: channel
+    val audibleOverlay = floating != null && (Build.VERSION.SDK_INT < 26 ||
+      (nm.getNotificationChannel(delivery)?.importance ?: NotificationManager.IMPORTANCE_NONE) >= NotificationManager.IMPORTANCE_DEFAULT)
+    // Opting out of a selected channel does not re-route a message through a
+    // louder one, and never causes Mycel to paint its content over the OS.
+    if (Build.VERSION.SDK_INT >= 26 &&
+      nm.getNotificationChannel(delivery)?.importance == NotificationManager.IMPORTANCE_NONE) return
+    val b = NotificationCompat.Builder(c, delivery)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(title)
       .setContentText(text)
@@ -430,7 +457,7 @@ object Push {
       .setDeleteIntent(action("dismiss", PendingIntent.FLAG_IMMUTABLE))
       .addAction(reply).addAction(read)
       .build())
-    if (fresh && floating != null) runCatching {
+    if (fresh && audibleOverlay) runCatching {
       FloatingMessage.show(c, title, text, uri)
     }.onFailure { Log.w("Mycel", "Could not request a floating message", it) }
     clearWake(c)

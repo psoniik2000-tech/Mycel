@@ -137,6 +137,9 @@ def run(ctx, mobile, webp, png, shots):
     section("Уведомления")
     check(modal.get_by_label("Звук отправки сообщений").is_visible(),key+" separate notification settings")
     if mobile:
+        modal.get_by_role("button",name="Звук уведомлений закрытого Mycel").click()
+        p.wait_for_function("qa.calls.includes('wake')")
+        check(p.evaluate("qa.calls.includes('soundStatus')"),key+" reads actual native sound status")
         modal.get_by_role("button",name="Проверить системное уведомление").click()
         p.wait_for_function("qa.calls.includes('test')")
         p.go_back()

@@ -156,6 +156,57 @@ button.icon > svg { stroke-width: 1.85; }
   .sheet-head-controls .icon { width: 48px; height: 48px; }
 }
 
+/* An Android drawer is edge-aligned. Keep the header in reach even when a
+   narrow/rotated device or a long list of profiles makes the body scroll. */
+.nav-shade--android { align-items: stretch; }
+.navigation-sheet--android {
+  --sheet-inset: 16px;
+  inline-size: min(308px, calc(100vw - 42px));
+  inline-size: min(308px, calc(100dvw - max(42px, calc(env(safe-area-inset-right) + 24px))));
+  block-size: 100%;
+  max-block-size: 100dvh;
+  min-block-size: 0;
+  box-sizing: border-box;
+  padding-inline-start: env(safe-area-inset-left);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+}
+.navigation-sheet--android .sheet-head {
+  display: flex; align-items: center; padding: 10px 6px 10px var(--sheet-inset); gap: 2px;
+  border-bottom: 1px solid var(--line);
+}
+.navigation-sheet--android .sheet-profile {
+  display: grid;
+  grid-template: "picture name" auto "picture status" auto / 40px minmax(0, 1fr);
+  align-content: center;
+  align-items: center;
+  gap: 2px 9px;
+  min-height: 48px;
+}
+.navigation-sheet--android .sheet-profile > :is(.avatar, img) {
+  grid-area: picture; inline-size: 40px; block-size: 40px;
+  margin: 0; font-size: 16px;
+}
+.navigation-sheet--android .sheet-profile > b { grid-area: name; max-inline-size: 100%; }
+.navigation-sheet--android .sheet-profile > span { grid-area: status; }
+.navigation-sheet--android .sheet-profile .net {
+  min-inline-size: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.navigation-sheet--android .sheet-head-controls {
+  display: flex; flex-flow: row-reverse nowrap; align-items: center; margin: 0; gap: 0;
+}
+.navigation-sheet--android .sheet-head-controls .icon { width: 48px; height: 48px; padding: 0; }
+.navigation-sheet--android .sheet-scroll {
+  min-block-size: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column;
+}
+.navigation-sheet--android .sheet-scroll > * { flex: none; }
+.navigation-sheet--android .sheet-scroll > nav { padding-block: 4px; }
+.navigation-sheet--android .sheet-accounts { border-top: 0; border-bottom: 1px solid var(--line); }
+.navigation-sheet--android .nav { min-height: 48px; gap: 14px; font-size: 15px; }
+.navigation-sheet--android .nav.active { box-shadow: inset 3px 0 var(--accent-label); }
+.navigation-sheet--android .sheet-brand { padding-block: 12px; }
+
 .settings-shade {
   position: fixed; inset: 0; z-index: 56; display: grid; place-items: center;
   background: rgb(6 17 26 / 48%);

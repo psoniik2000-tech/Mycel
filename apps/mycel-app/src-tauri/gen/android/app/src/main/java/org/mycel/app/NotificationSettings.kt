@@ -124,15 +124,39 @@ object NotificationSettings {
     }
   }
 
-  private fun openSystem(context: Context) {
+  @JvmStatic fun openWake(context: Context) {
+    handler.post { Push.prepareChannels(context); openSystem(context, MessageChannels.WAKE) }
+  }
+
+  @JvmStatic fun soundStatus(context: Context): String {
+    val nm = context.getSystemService(NotificationManager::class.java)
+    if (!nm.areNotificationsEnabled()) return "Уведомления Mycel отключены в Android."
+    if (nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
+      return "Режим «Не беспокоить» может заглушать уведомления Mycel."
+    }
+    val primary = Push.messageAlertChannel(context)
+    if (Build.VERSION.SDK_INT >= 26) {
+      val channel = nm.getNotificationChannel(primary)
+      if (channel == null || channel.importance < NotificationManager.IMPORTANCE_DEFAULT || channel.sound == null) {
+        return "Категория «Сообщения» отключена или настроена без звука в Android."
+      }
+    }
+    val am = context.getSystemService(AudioManager::class.java)
+    if (am.ringerMode != AudioManager.RINGER_MODE_NORMAL || am.getStreamVolume(AudioManager.STREAM_NOTIFICATION) == 0) {
+      return "Системный режим или громкость уведомлений сейчас отключает звук."
+    }
+    return ""
+  }
+
+  private fun openSystem(context: Context, only: String? = null) {
     val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
     if (Build.VERSION.SDK_INT >= 26) {
       val app = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
         .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-      val channel = Push.messageAlertChannel(context)
+      val channel = only ?: Push.messageAlertChannel(context)
       val nm = context.getSystemService(NotificationManager::class.java)
       // Xiaomi's Floating notifications switch applies to the whole app.
-      if (!Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true) && nm.areNotificationsEnabled() &&
+      if ((only != null || !Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)) && nm.areNotificationsEnabled() &&
         start(context, Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
           .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
           .putExtra(Settings.EXTRA_CHANNEL_ID, channel))) return
@@ -166,7 +190,8 @@ object NotificationSettings {
     handler.removeCallbacksAndMessages(testToken)
     handler.postAtTime({
       runCatching {
-        val notice = NotificationCompat.Builder(c, channel)
+        val delivery = if (FloatingMessage.canShow(c)) Push.floatingChannel(c, channel) ?: channel else channel
+        val notice = NotificationCompat.Builder(c, delivery)
           .setSmallIcon(R.mipmap.ic_launcher)
           .setContentTitle("Mycel")
           .setContentText("Проверка системного уведомления")
@@ -175,6 +200,8 @@ object NotificationSettings {
           .setDefaults(NotificationCompat.DEFAULT_SOUND)
           .setPriority(NotificationCompat.PRIORITY_HIGH)
           .setTimeoutAfter(30_000)
+        if (Build.VERSION.SDK_INT >= 26 && delivery != channel &&
+          nm.getNotificationChannel(channel)?.sound == null) notice.setSilent(true)
         nm.notify("test-alert", 1, notice.build())
       }
         .onFailure { Log.w("Mycel", "Could not show a test notification", it) }

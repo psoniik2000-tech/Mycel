@@ -1406,7 +1406,21 @@ function NotificationSettings() {
   if (android) backgroundMode(null);
   const [vendorStatus, setVendorStatus] = createSignal("");
   if (android) invoke<string>("android_notification_settings", { action: "vendorStatus" }).then(setVendorStatus, () => {});
-  const notificationSettings = async (action: "system" | "test" | "floating" | "autostart" | "battery") => {
+  const [androidSoundStatus, setAndroidSoundStatus] = createSignal("");
+  if (android) onMount(() => {
+    const refresh = () => {
+      if (!document.hidden) void invoke<string>("android_notification_settings", { action: "soundStatus" })
+        .then(setAndroidSoundStatus, () => {});
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    onCleanup(() => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    });
+  });
+  const notificationSettings = async (action: "system" | "test" | "floating" | "wake" | "autostart" | "battery") => {
     try {
       setNotificationHint(await invoke<string>("android_notification_settings", { action }));
     } catch (e) {
@@ -1420,7 +1434,7 @@ function NotificationSettings() {
           <input type="checkbox" checked={incomingSound()} onChange={(e) => setIncomingSound(e.currentTarget.checked)} />
           Звук входящих сообщений
         </label>
-        <p class="muted small">Если Windows разрешает звук, он прозвучит сразу. Поверх полноэкранной игры плашки не появятся: до трёх последних подождут выхода из неё.</p>
+        <p class="muted small">Пока Mycel в фокусе, входящие видны только в чате и счётчике. В фоне звучит сигнал Mycel, если Windows разрешает звук. Поверх полноэкранной игры плашки не появляются.</p>
       </Show>
       <label class="check">
         <input type="checkbox" checked={messageSound()} onChange={(e) => setMessageSound(e.currentTarget.checked)} />
@@ -1430,6 +1444,8 @@ function NotificationSettings() {
         <h3>Уведомления Android</h3>
         <button onClick={() => setNotifySetup(true)}>Настроить уведомления</button>
         <button onClick={() => notificationSettings("system")}>Звук и баннеры в настройках Android</button>
+        <Show when={androidSoundStatus()}><p class="muted small" role="status">{androidSoundStatus()}</p></Show>
+        <button onClick={() => notificationSettings("wake")}>Звук уведомлений закрытого Mycel</button>
         <p class="muted small">Смахните плашку в любую сторону или нажмите ×. Звук зависит от выбранного канала и режима «Не беспокоить».</p>
         <p class="muted">На Xiaomi: Настройки → Уведомления и строка состояния (или Центр управления) → Всплывающие уведомления → Mycel.</p>
         <Show when={backgroundStatus()}><p class="muted">{backgroundStatus()}</p></Show>
@@ -2558,35 +2574,15 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     };
     onMount(() => {
       system.addEventListener("change", changed);
-      sheet.querySelector<HTMLButtonElement>(".nav.active")?.focus({ preventScroll: true });
+      sheet.querySelector<HTMLButtonElement>(android ? ".sheet-close" : ".nav.active")
+        ?.focus({ preventScroll: true });
       onCleanup(() => {
         system.removeEventListener("change", changed);
         closeMenu = () => setDrawer(false);
       });
     });
-    return (
-      <div class="overlay nav-shade" onClick={closeMenu}>
-        <div ref={sheet} class="navigation-sheet" role="dialog" aria-modal="true" aria-label="Главное меню"
-          onClick={(e) => e.stopPropagation()} onKeyDown={menuKeys}>
-          <div class="sheet-head">
-            <button class="sheet-profile" disabled={archiveOnly()} title={archiveOnly() ? undefined : "Профиль"}
-              onClick={() => navigate("settings", () => openSub("Профиль"))}>
-              <Show when={!archiveOnly() && me()} fallback={<img src={logo} alt="" width={52} height={52} />}>
-                {(m) => <Avatar id={m().id} />}
-              </Show>
-              <b class="ellipsis">{archiveOnly() ? p.space.name : me()?.name || "Без имени"}</b>
-              <Show when={!archiveOnly()} fallback={<span class="muted small">Только чтение</span>}><NetDot n={peers()} /></Show>
-            </button>
-            <div class="sheet-head-controls">
-              <button class="icon" aria-label="Закрыть меню" onClick={closeMenu}><X size={20} /></button>
-              <Show when={!archiveOnly()}>
-                <button type="button" class="icon" aria-label="Аккаунты" aria-expanded={accountsOpen()}
-                  aria-controls="drawer-accounts" title="Переключить аккаунт" onClick={() => setAccountsOpen(!accountsOpen())}>
-                  <ChevronDown size={22} classList={{ rotated: accountsOpen() }} />
-                </button>
-              </Show>
-            </div>
-          </div>
+    const MenuContents = () => (
+      <>
           <div id="drawer-accounts" class="sheet-accounts" role="group" aria-label="Аккаунты на этом устройстве"
             hidden={!accountsOpen() || archiveOnly()}>
             <Show when={accountsOpen() && !archiveOnly()}>
@@ -2616,6 +2612,35 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
             </button>
           </div>
           <div class="sheet-brand"><img src={logo} alt="" width={20} height={20} />Mycel</div>
+      </>
+    );
+    return (
+      <div classList={{ overlay: true, "nav-shade": true, "nav-shade--android": android }} onClick={closeMenu}>
+        <div ref={sheet} classList={{ "navigation-sheet": true, "navigation-sheet--android": android }}
+          role="dialog" aria-modal="true" aria-label="Главное меню"
+          onClick={(e) => e.stopPropagation()} onKeyDown={menuKeys}>
+          <div class="sheet-head">
+            <button class="sheet-profile" disabled={archiveOnly()} title={archiveOnly() ? undefined : "Профиль"}
+              onClick={() => navigate("settings", () => openSub("Профиль"))}>
+              <Show when={!archiveOnly() && me()} fallback={<img src={logo} alt="" width={52} height={52} />}>
+                {(m) => <Avatar id={m().id} />}
+              </Show>
+              <b class="ellipsis">{archiveOnly() ? p.space.name : me()?.name || "Без имени"}</b>
+              <Show when={!archiveOnly()} fallback={<span class="muted small">Только чтение</span>}><NetDot n={peers()} /></Show>
+            </button>
+            <div class="sheet-head-controls">
+              <button class="icon sheet-close" aria-label="Закрыть меню" onClick={closeMenu}><X size={20} /></button>
+              <Show when={!archiveOnly()}>
+                <button type="button" class="icon" aria-label="Аккаунты" aria-expanded={accountsOpen()}
+                  aria-controls="drawer-accounts" title="Переключить аккаунт" onClick={() => setAccountsOpen(!accountsOpen())}>
+                  <ChevronDown size={22} classList={{ rotated: accountsOpen() }} />
+                </button>
+              </Show>
+            </div>
+          </div>
+          <Show when={android} fallback={<MenuContents />}>
+            <div class="sheet-scroll"><MenuContents /></div>
+          </Show>
         </div>
       </div>
     );

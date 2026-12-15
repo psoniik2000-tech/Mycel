@@ -33,6 +33,10 @@
         android:label="@string/app_name"
         android:theme="@style/Theme.mycel_app"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
+        <!-- Keep the existing explicit FCM sender channel for installed devices. -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="msg-wake" />
         <provider
             android:name="androidx.startup.InitializationProvider"
             android:authorities="${applicationId}.androidx-startup"

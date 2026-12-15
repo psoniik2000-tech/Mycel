@@ -1,16 +1,20 @@
+use super::desktop_alert::{Alert, Display, Recent, delivery};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
-use tauri_plugin_notification::NotificationExt;
+use tauri::{AppHandle, Emitter, Manager};
 use windows::{
+    Data::Xml::Dom::XmlDocument,
     UI::{
-        Notifications::{NotificationSetting, ToastNotificationManager, ToastNotificationMode},
+        Notifications::{
+            NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotificationMode,
+        },
         Shell::FocusSessionManager,
     },
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::*,
-        Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_NOSTOP, SND_SYSTEM},
+        Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, SND_SYSTEM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::GetDpiForWindow,
@@ -21,13 +25,19 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{Error, HSTRING, Result, w},
+    core::{Error, HSTRING, PCWSTR, Result, w},
 };
 
 const CLASS: windows::core::PCWSTR = w!("MycelMessagePopup");
 const LIMIT: usize = 3;
 const LIFE_MS: u32 = 6_500;
 const DEFER_LIMIT: Duration = Duration::from_secs(120);
+
+#[repr(align(4))]
+struct Wave<const N: usize>([u8; N]);
+const WAVE_SIZE: usize = include_bytes!("../sounds/mycel-incoming.wav").len();
+// Static PCM storage is valid for asynchronous PlaySoundW.
+static MYCEL_CHIME: Wave<WAVE_SIZE> = Wave(*include_bytes!("../sounds/mycel-incoming.wav"));
 
 struct Popup {
     hwnd: HWND,
@@ -36,19 +46,14 @@ struct Popup {
     title: String,
     body: String,
     waiting: Option<Instant>,
+    foreground: Rc<dyn Fn() -> bool>,
     open: Box<dyn FnOnce()>,
 }
 
 thread_local! {
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
     static POPUPS: RefCell<Vec<Popup>> = const { RefCell::new(Vec::new()) };
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Display {
-    Now,
-    Later,
-    System,
+    static RECENT: RefCell<Recent> = RefCell::new(Recent::default());
 }
 
 // Run on the UI apartment. On older Windows versions the mode API may be
@@ -64,14 +69,71 @@ fn display() -> Display {
     let mode = ToastNotificationManager::GetDefault()
         .and_then(|m| m.NotificationMode())
         .ok();
-    if mode.is_some_and(|m| m != ToastNotificationMode::Unrestricted) {
+    if mode != Some(ToastNotificationMode::Unrestricted) {
         return Display::System;
     }
     match unsafe { SHQueryUserNotificationState() } {
         Ok(QUNS_ACCEPTS_NOTIFICATIONS) => Display::Now,
-        Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN) if mode.is_some() => Display::Later,
+        Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN) => Display::Later,
         _ => Display::System, // quiet time, locked, presentation, or unknown
     }
+}
+
+fn is_in_foreground(app: &AppHandle) -> bool {
+    let Some(main) = app.get_webview_window("main") else {
+        return false;
+    };
+    let Ok(window) = main.hwnd() else {
+        return main.is_visible().unwrap_or(false)
+            && !main.is_minimized().unwrap_or(true)
+            && main.is_focused().unwrap_or(false);
+    };
+    let hwnd = HWND(window.0);
+    unsafe {
+        let front = GetForegroundWindow();
+        !front.0.is_null()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && (front == hwnd || GetAncestor(front, GA_ROOTOWNER) == hwnd)
+    }
+}
+
+fn xml_text(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().take(1024) {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn center_only(app_id: &HSTRING, title: &str, body: &str) -> Result<()> {
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(&HSTRING::from(format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual><audio silent="true"/></toast>"#,
+        xml_text(title), xml_text(body),
+    )))?;
+    let toast = ToastNotification::CreateToastNotification(&xml)?;
+    toast.SetSuppressPopup(true)?;
+    ToastNotificationManager::CreateToastNotifierWithId(app_id)?.Show(&toast)
+}
+
+pub(super) fn on_focus(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !is_in_foreground(&handle) {
+            return;
+        }
+        let popups = POPUPS.with(|ps| ps.borrow().iter().map(|p| p.hwnd).collect::<Vec<_>>());
+        for hwnd in popups {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+    });
 }
 
 pub(super) fn show(
@@ -81,62 +143,60 @@ pub(super) fn show(
     message: &str,
     title: &str,
     body: &str,
-    sound: bool,
 ) {
     let handle = app.clone();
     let route = message_route(space, chat, message);
     let chat = format!("{space}/{chat}");
     let (message, title, body) = (message.to_owned(), title.to_owned(), body.to_owned());
     let _ = app.run_on_main_thread(move || {
-        if POPUPS.with(|ps| {
-            ps.borrow()
-                .iter()
-                .any(|p| p.message == message && p.chat == chat)
-        }) {
+        if !RECENT.with(|r| r.borrow_mut().first(&chat, &message, Instant::now()))
+            || is_in_foreground(&handle)
+        {
             return;
         }
         let app_id = HSTRING::from(handle.config().identifier.as_str());
-        let setting =
-            ToastNotificationManager::CreateToastNotifierWithId(&app_id).and_then(|n| n.Setting());
-        if setting.is_ok_and(|s| s != NotificationSetting::Enabled) {
-            return;
-        }
-        let policy = display();
-        if policy == Display::System {
-            // Do not override the user's Focus / DND rules or surface a private window.
-            if sound {
-                let _ = handle
-                    .notification()
-                    .builder()
-                    .title(title)
-                    .body(body)
-                    .show();
+        let enabled = ToastNotificationManager::CreateToastNotifierWithId(&app_id)
+            .and_then(|n| n.Setting())
+            .is_ok_and(|s| s == NotificationSetting::Enabled);
+        let mode = display();
+        let audio = handle
+            .state::<super::NotificationSound>()
+            .0
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // Check real focus at presentation, not when enqueueing from the network.
+        match delivery(is_in_foreground(&handle), enabled, mode, audio) {
+            Alert::Suppressed => {}
+            Alert::CenterOnly => {
+                // An explicitly silent OS-owned history item. Never fall back
+                // to the default Windows chime when quiet or policy is unknown.
+                let _ = center_only(&app_id, &title, &body);
             }
-            return;
-        }
-        if sound {
-            // The system sounds session honors its volume, mute and chosen scheme.
-            // Play exactly once on arrival. The timer below only reveals the visual.
-            let _ = unsafe {
-                PlaySoundW(
-                    w!("Notification.Default"),
-                    None,
-                    SND_ALIAS | SND_ASYNC | SND_SYSTEM | SND_NODEFAULT | SND_NOSTOP,
-                )
-            };
-        }
-        if let Err(error) = show_popup(
-            chat,
-            message,
-            title,
-            body,
-            policy == Display::Later,
-            move || {
-                super::show_main(&handle);
-                let _ = handle.emit("deep-link://new-url", [route]);
-            },
-        ) {
-            eprintln!("Windows notification: {error}");
+            Alert::Popup { defer, sound } => {
+                if sound {
+                    let _ = unsafe {
+                        PlaySoundW(
+                            PCWSTR(MYCEL_CHIME.0.as_ptr().cast()),
+                            None,
+                            SND_MEMORY | SND_ASYNC | SND_SYSTEM | SND_NODEFAULT | SND_NOSTOP,
+                        )
+                    };
+                }
+                let focus = handle.clone();
+                if let Err(error) = show_popup(
+                    chat,
+                    message,
+                    title,
+                    body,
+                    defer,
+                    move || is_in_foreground(&focus),
+                    move || {
+                        super::show_main(&handle);
+                        let _ = handle.emit("deep-link://new-url", [route]);
+                    },
+                ) {
+                    eprintln!("Windows notification: {error}");
+                }
+            }
         }
     });
 }
@@ -218,6 +278,7 @@ fn show_popup(
     title: String,
     body: String,
     defer: bool,
+    foreground: impl Fn() -> bool + 'static,
     open: impl FnOnce() + 'static,
 ) -> Result<()> {
     unsafe {
@@ -262,6 +323,7 @@ fn show_popup(
                 title,
                 body,
                 waiting: defer.then(Instant::now),
+                foreground: Rc::new(foreground),
                 open: Box::new(open),
             });
             (ps.len() > LIMIT).then(|| ps[0].hwnd)
@@ -286,9 +348,9 @@ fn timer(hwnd: HWND) {
         ps.borrow()
             .iter()
             .find(|p| p.hwnd == hwnd)
-            .and_then(|p| p.waiting)
+            .and_then(|p| p.waiting.map(|since| (since, Rc::clone(&p.foreground))))
     });
-    if waiting.is_some_and(|since| since.elapsed() < DEFER_LIMIT) {
+    if waiting.is_some_and(|(since, foreground)| !foreground() && since.elapsed() < DEFER_LIMIT) {
         match display() {
             Display::Later => return,
             Display::Now => {
@@ -467,6 +529,7 @@ fn native_popup_accepts_click_without_activating() {
         "Тестовый отправитель".into(),
         "Сообщение".into(),
         false,
+        || false,
         move || {
             clicked.set(true);
         },
@@ -489,6 +552,7 @@ fn native_popup_accepts_click_without_activating() {
             "Test".into(),
             "Body".into(),
             false,
+            || false,
             || {},
         )
         .unwrap();
@@ -518,6 +582,7 @@ fn native_popup_accepts_click_without_activating() {
         "Test".into(),
         "Body".into(),
         true,
+        || false,
         || {},
     )
     .unwrap();

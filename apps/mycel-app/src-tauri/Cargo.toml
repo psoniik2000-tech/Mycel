@@ -47,7 +47,7 @@ keyring = { version = "3", features = ["async-secret-service", "async-io", "cryp
 
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-updater = "2"
-windows = { version = "0.62", features = ["Foundation", "Media_MediaProperties", "Media_Transcoding", "Storage", "Storage_FileProperties", "Storage_Search", "Storage_Streams", "UI_Notifications", "UI_Shell", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "Media_MediaProperties", "Media_Transcoding", "Storage", "Storage_FileProperties", "Storage_Search", "Storage_Streams", "UI_Notifications", "UI_Shell", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
