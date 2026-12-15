@@ -1,0 +1,175 @@
+name: Mycel 0.5.6 native Windows WebView2 QA
+on:
+  push:
+    branches: [qa/mycel-0.5.6-native-14c67d8]
+    paths:
+      - .github/workflows/mycel-056-native-windows.yml
+      - scripts/qa/mycel056/windows_smoke.mjs
+      - scripts/qa/mycel056/windows_counters.ps1
+      - scripts/qa/mycel056/desktop_fixture.rs
+      - scripts/qa/mycel056/blank/**
+      - scripts/qa/mycel056/package*.json
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUSTUP_TOOLCHAIN: stable
+  GIT_TERMINAL_PROMPT: "0"
+  EXPECTED_SOURCE: 14c67d8abd94eb211e7c5b8ba5bfa7712f4670bb
+  EXPECTED_TREE: 8442c80382577e151773e41429d1f9e5c2d68fd2
+  CONTROL_SOURCE: d21dacc91f555c73ac8b11f5c4672eb287b260eb
+
+jobs:
+  windows-native:
+    if: github.event_name == 'push' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/qa/mycel-0.5.6-native-14c67d8'
+    runs-on: windows-2025
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - name: Pin exact source trees and runtime without signing or checkout credentials
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = $env:EXPECTED_SOURCE
+          $baseline = $env:CONTROL_SOURCE
+          if ((git rev-parse "$sha^{tree}") -cne $env:EXPECTED_TREE) { throw 'Wrong candidate product tree' }
+          if ((git rev-parse "$sha^") -cne $baseline) { throw 'Wrong baseline ancestry' }
+          git merge-base --is-ancestor $sha HEAD
+          if ($LASTEXITCODE) { throw 'Unchecked QA checkout ancestry' }
+          git diff --quiet $sha HEAD -- Cargo.toml Cargo.lock apps crates docs
+          if ($LASTEXITCODE) { throw 'QA ran different product source' }
+          if ($env:TAURI_SIGNING_PRIVATE_KEY -or $env:ANDROID_KEY_BASE64) { throw 'Secrets are forbidden in QA' }
+          $runtimeRoot = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft\EdgeWebView\Application'
+          $runtime = Get-ChildItem -LiteralPath $runtimeRoot -Directory | Where-Object { $_.Name -match '^(\d+\.){3}\d+$' -and (Test-Path (Join-Path $_.FullName msedgewebview2.exe)) } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$runtime) { throw 'No installed Evergreen WebView2 Runtime on this runner' }
+          "MYCEL_WEBVIEW_RUNTIME=$($runtime.FullName)" >> $env:GITHUB_ENV
+          "MYCEL_CONTROL_TREE=$env:RUNNER_TEMP\mycel-055-source" >> $env:GITHUB_ENV
+          "MYCEL_CANDIDATE_TREE=$env:RUNNER_TEMP\mycel-056-source" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP\mycel-compare-target" >> $env:GITHUB_ENV
+          "MYCEL_QA_ROOT=$env:RUNNER_TEMP\mycel-056-fixtures" >> $env:GITHUB_ENV
+          "Windows $([Environment]::OSVersion.VersionString); installed WebView2 Runtime $($runtime.Name)" >> $env:GITHUB_STEP_SUMMARY
+          "No publication. Exact comparison sources: $baseline → $sha" >> $env:GITHUB_STEP_SUMMARY
+      - name: Prepare common locked Windows toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC C++ toolchain not found' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          foreach ($name in 'INCLUDE','LIB','LIBPATH') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { "$name=$value" >> $env:GITHUB_ENV }
+          }
+          $llvm = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$llvm\libclang.dll")) { throw 'LLVM runtime missing' }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          if (Test-Path 'C:\Strawberry\perl\bin\perl.exe') { 'C:\Strawberry\perl\bin' >> $env:GITHUB_PATH }
+          else { Get-Command perl -ErrorAction Stop | Out-Null }
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "Compiler: $(rustc -V)" >> $env:GITHUB_STEP_SUMMARY
+      - name: Compile both exact Windows native binaries, without bundles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bins=Join-Path $env:RUNNER_TEMP 'mycel-qa-native'
+          New-Item -ItemType Directory -Path $bins | Out-Null
+          $plan=@(
+            @('control',$env:CONTROL_SOURCE,$env:MYCEL_CONTROL_TREE),
+            @('candidate',$env:EXPECTED_SOURCE,$env:MYCEL_CANDIDATE_TREE)
+          )
+          $digests=@()
+          foreach($item in $plan){
+            $kind,$sha,$folder=$item
+            git worktree add --detach $folder $sha
+            if ($LASTEXITCODE) { throw 'Untrusted comparison checkout' }
+            if ((git -C $folder rev-parse HEAD) -cne $sha) { throw 'Comparison checkout mismatch' }
+            Push-Location (Join-Path $folder 'apps\mycel-app')
+            try {
+              npm ci
+              if ($LASTEXITCODE) { throw "npm ci failed for $kind" }
+              npx tauri build --debug --no-bundle --ci -- --locked
+              if ($LASTEXITCODE) { throw "Non-bundled native build failed for $kind" }
+            } finally { Pop-Location }
+            git -C $folder diff --quiet HEAD
+            if ($LASTEXITCODE) { throw "Build changed product source or lockfile: $kind" }
+            $file=Join-Path $env:CARGO_TARGET_DIR 'debug\mycel-app.exe'
+            if (!(Test-Path $file)) { throw 'Native binary not found' }
+            $dest=Join-Path $bins $kind
+            New-Item -ItemType Directory -Path $dest | Out-Null
+            $exe=Join-Path $dest 'mycel-app.exe'
+            Copy-Item -LiteralPath $file -Destination $exe
+            $digest=(Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
+            $digests+=$digest
+            "$($kind.ToUpperInvariant()) SHA-256 $digest" >> $env:GITHUB_STEP_SUMMARY
+            "MYCEL_$($kind.ToUpperInvariant())_EXE=$exe" >> $env:GITHUB_ENV
+          }
+          if ($digests[0] -ceq $digests[1]) { throw 'Same executable cannot be an A/B sample' }
+      - name: Build a minimal native blank WebView2 window
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet publish scripts/qa/mycel056/blank/BlankWebView.csproj -c Release -r win-x64 --self-contained false -o "$env:RUNNER_TEMP\mycel-empty-webview"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe="$env:RUNNER_TEMP\mycel-empty-webview\BlankWebView.exe"
+          if (!(Test-Path $exe)) { throw 'No empty native window baseline' }
+          "MYCEL_EMPTY_EXE=$exe" >> $env:GITHUB_ENV
+      - name: Local encrypted fixture and real loopback peer
+        id: fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root=$env:MYCEL_QA_ROOT
+          New-Item -ItemType Directory -Path $root | Out-Null
+          'This directory contains only synthetic test accounts' > (Join-Path $root 'qa-runner-fixture-marker')
+          $qa=Join-Path $env:GITHUB_WORKSPACE 'scripts\qa\mycel056'
+          Push-Location $qa
+          try {
+            npm ci --ignore-scripts --no-audit --no-fund
+            if ($LASTEXITCODE) { throw 'Pinned browser test client not installed' }
+            node windows_smoke.mjs images
+            if ($LASTEXITCODE) { throw 'Synthetic media generation failed' }
+          } finally { Pop-Location }
+          $fixture = Join-Path $env:MYCEL_CANDIDATE_TREE 'crates\mycel-core\tests\desktop_fixture.rs'
+          if (Test-Path $fixture) { throw 'Unexpected pre-existing fixture' }
+          Copy-Item -LiteralPath (Join-Path $qa 'desktop_fixture.rs') -Destination $fixture
+          $proc=Start-Process -FilePath (Get-Command cargo).Source -ArgumentList @('test','--locked','-p','mycel-core','--test','desktop_fixture','--','--nocapture') -WorkingDirectory $env:MYCEL_CANDIDATE_TREE -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $root 'setup-private.stdout.log') -RedirectStandardError (Join-Path $root 'setup-private.stderr.log')
+          "MYCEL_QA_FIXTURE_PROCESS=$($proc.Id)" >> $env:GITHUB_ENV
+          try {
+            for($i=0;$i -lt 260;$i++){
+              if (Test-Path (Join-Path $root 'ready')) { break }
+              if ($proc.HasExited) { throw "Synthetic fixture exited before ready (code $($proc.ExitCode))" }
+              Start-Sleep -Seconds 2
+            }
+            if (!(Test-Path (Join-Path $root 'ready'))) { throw 'Synthetic fixture timed out' }
+          } catch {
+            throw $_
+          }
+      - name: Windows user path, real linked peer and old crash control
+        id: ui
+        shell: pwsh
+        run: node scripts/qa/mycel056/windows_smoke.mjs features
+      - name: Same-runner three paired memory repetitions
+        if: always() && steps.fixtures.outcome == 'success'
+        shell: pwsh
+        run: node scripts/qa/mycel056/windows_smoke.mjs memory
+      - name: Stop only the disposable fixture
+        if: always() && steps.fixtures.outcome == 'success'
+        shell: pwsh
+        run: |
+          Set-Content -LiteralPath (Join-Path $env:MYCEL_QA_ROOT 'stop') -Value 'finished'
+          $pidValue=[int]$env:MYCEL_QA_FIXTURE_PROCESS
+          Wait-Process -Id $pidValue -Timeout 16 -ErrorAction SilentlyContinue
