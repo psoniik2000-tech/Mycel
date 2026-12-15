@@ -206,33 +206,88 @@ def open_space():
     check(top() == APP, "Offline encrypted local profile created through the installed app")
 
 
+def publish_fixture_photo(photo):
+    # The Android system picker reads the indexed media collection, not arbitrary
+    # files just copied through adb. Only a single synthetic row may exist in this
+    # disposable, offline emulator. Do not broaden Mycel's storage permissions.
+    collection = "content://media/external_primary/images/media"
+    projection = "_id:_display_name:mime_type:is_pending"
+    before = sh("content", "query", "--uri", collection, "--projection", projection)
+    assert "Row:" not in before, "The disposable emulator did not start with an empty image index"
+    sh("content", "insert", "--uri", collection,
+       "--bind", "_display_name:s:QA-Portrait.png", "--bind", "mime_type:s:image/png",
+       "--bind", "relative_path:s:Pictures/Mycel-QA/", "--bind", "is_pending:i:0")
+    rows = sh("content", "query", "--uri", collection, "--projection", projection)
+    ids = [
+        int(line.group(1)) for line in re.finditer(
+            r"^Row: \d+ _id=(\d+), _display_name=QA-Portrait\.png, mime_type=image/png, is_pending=0$",
+            rows, re.M)
+    ]
+    assert len(ids) == 1, "Android MediaStore did not create the single synthetic image"
+    item = collection + "/" + str(ids[0])
+    data = photo.read_bytes()
+    put = sp.run(["adb", "shell", "-T", "content", "write", "--uri", item], input=data,
+                 stdout=sp.PIPE, stderr=sp.PIPE, timeout=30)
+    assert put.returncode == 0 and not put.stderr, "Android MediaStore could not store the prepared image"
+    assert adb("exec-out", "content", "read", "--uri", item, binary=True) == data, "Synthetic media bytes do not match"
+    ready = sh("content", "query", "--uri", collection, "--projection", projection)
+    assert "QA-Portrait.png, mime_type=image/png, is_pending=0" in ready and ready.count("Row:") == 1, "Synthetic image is not published and unique in MediaStore"
+    check(True, "One synthetic portrait is indexed in Android MediaStore and its bytes match")
+
+
+def picker_thumbnail(nodes, foreground):
+    if not re.fullmatch(r"com(?:\.google)?\.android\.providers\.media(?:\.module)?", foreground):
+        return None
+    # Android CTS fixture selector, scoped to the system picker process.
+    entries = [n for n in nodes if visible(n) and n.get("package") == foreground and
+               n.get("resource-id") == foreground + ":id/icon_thumbnail"]
+    if not entries:
+        entries = [n for n in nodes if visible(n) and n.get("package") == foreground and
+                   n.get("clickable") == "true" and re.match(r"^(?:Media|Photo)(?!s)(?:$|[ ,(])",
+                   n.get("content-desc", ""))]
+    return entries[0] if len(entries) == 1 else None
+
+
 def profile_photo():
     png = Path(os.environ["RUNNER_TEMP"]) / "QA-Portrait.png"
     png.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAALgAAADECAIAAACjsXwqAAAC6ElEQVR42u3dwU1cQRBF0U+rI2HlrUMhJkIgEEJxBo7FeywLBjG43utz90Z0caZ6vgHx8OP55ZLeaxmBQBEoAkWgCBSBIoEiUASKQBEoAkWgSKAIFIEiUASKQBEoEigCRaAIFIEiUASKBIpAESgCRaAIFNW3Tz786+OvW//J0++foJBx80c4x82G46s+eDeaDQc0J0L5L0T+9Wk0cdl8fMNnVSBmI2LBlEOJIFLDZSOCSyGUaCLRXBYlTtSzUfqIxK2WRYkzNkA5QUnESbfBuYaCN8qBSoaffZmUCURCoWTmHJbpsBIGhZLJM1kmwkoMFErmz2eZAisBUChJmZVfANN4KNZJ0MQWJazMhUJJ3PS8R9FUKNZJ4gwXJay4epQJxTrJnaeNomFQrJPoqdoomgTFOkmfrY2iMVCsk4IJ2ygCRUFQ3Dsdt4+NIlCUAsW9U3P72CgCRRFQ3DtNt4+NIlAEikARKALFI0/3g4+NIlAEikARKAJFoEigCBSBIlAEikARKNL9oAT9Mfmy7jR5G0WgCBSBIlAEigef4kceG0WgKAiK26fj3rFRBIqyoLh9Cu4dG0WgKA6K26dgwjaKJkGxVNJna6NoGBRLJXqqNormQbFUcudpo2gkFEsldJKr/oSUuHrUDsVSiZveOuq0lERePawETcx7FCVAsVRSZrUOPz8lSVcPK/Pns8yCkrA3s6xMnskyF0oiH49ZmTmHZUYmkArlcCszz76Hz+uov3Y6+eWxzM5JG6AcYmX+GXfQHCuvoZSXwTJTJ+rZKH2rJQ79zp1yKJfQvbjTX5RBXKKvzmAoQVwK3l3FQ3nzlRglpund9766GrJg+h7Q2qD8/XX6NjTd/zG4r/buiuac7zDs66TefF0/4ebYb2vv6+D84MvH8wtgAkWgCBSBIlAEigSKQBEoAkWgCBSBIoEiUASKQBEoAkWgSKAIFIEiUASKQBEoEigCRaAIFIEiUASKBIpAESgCRWP7AwHhAGU7DMcKAAAAAElFTkSuQmCC"))
-    adb("push", png, "/sdcard/Download/QA-Portrait.png")
+    publish_fixture_photo(png)
     menu()
     tap(wait("QAAndroidFixture", prefix=True))
     tap(wait("Выбрать фото профиля"))
-    for _ in range(6):
-        ui = tree(None)
-        p = find(ui, "QA-Portrait.png")
-        if p:
-            tap(p)
+    saw_picker = False
+    chosen = False
+    for i in range(10):
+        ui, front = tree(None), top()
+        if chosen and front == APP:
             break
+        if front != APP:
+            saw_picker = True
+        p = find(ui, "QA-Portrait.png") or picker_thumbnail(ui, front)
+        if p and not chosen and front != APP:
+            tap(p)
+            chosen = True
+            continue
+        confirm = (find(ui, "Add", prefix=True) or find(ui, "Добавить", prefix=True) or
+                   find(ui, "Select", prefix=True) or find(ui, "Выбрать", prefix=True))
+        if chosen and confirm and front != APP:
+            tap(confirm)
+            continue
         choose_files = find(ui, "Обзор") or find(ui, "Browse")
         root = find(ui, "Показать корневые папки") or find(ui, "Show roots")
-        downloads = find(ui, "Download") or find(ui, "Downloads")
-        next_step = choose_files or downloads or root
-        if next_step:
+        images = find(ui, "Images") or find(ui, "Изображения") or find(ui, "Mycel-QA")
+        next_step = choose_files or images or root
+        if next_step and front != APP and not chosen:
             tap(next_step)
-        elif _ == 0:
-            # OEM picker can implement the Files route under its three-dot menu.
-            more = find(ui, "More options")
+        elif i <= 1 and front != APP:
+            more = find(ui, "More options") or find(ui, "Ещё")
             if more:
                 tap(more)
         time.sleep(0.8)
     else:
-        raise AssertionError("Android file picker did not expose the prepared synthetic photo")
+        raise AssertionError("System photo picker selection did not finish: opened=%s, mediaChosen=%s, returned=%s" %
+                             (saw_picker, chosen, top() == APP))
+    assert saw_picker and chosen and top() == APP, "Failed to select the synthetic photo through the real system picker"
     wait("Фото профиля")
     tap(wait("Сохранить профиль"))
     wait("Убрать фото", prefix=True)
@@ -283,14 +338,23 @@ def notification_flow():
         scroll_settings()
     else:
         raise AssertionError("Android system notification control not visible after scrolling the correct page")
-    for _ in range(6):
-        dump = sh("dumpsys", "notification")
-        if re.search(r"NotificationRecord[^\r\n]*?(?:pkg|package)=org\.mycel\.app\b", dump):
+    wait("Откройте другое приложение или домашний экран.", prefix=True, rounds=4)
+    key("KEYCODE_HOME")
+    assert top() != APP, "The native test notification must be observed outside Mycel"
+    # The live code posts after five seconds. Match only the exact test-alert
+    # tag/ID from Android's own notification manager, not any Mycel notification.
+    time.sleep(5.5)
+    expected = re.compile(r"^\s*NotificationRecord\([^\r\n]*?\bpkg=org\.mycel\.app\s+[^\r\n]*?\bid=1\s+tag=test-alert\b", re.M)
+    for _ in range(8):
+        if expected.search(sh("dumpsys", "notification")):
             break
-        time.sleep(0.6)
+        time.sleep(0.9)
     else:
-        raise AssertionError("Android OS did not post the self-test notification")
-    check(True, "Settings use real Android notification service (sound and OEM behavior not measured)")
+        raise AssertionError("Android OS did not post the exact delayed Mycel test alert outside the app")
+    check(True, "Real delayed system test notification posted outside Mycel (sound and OEM behavior not measured)")
+    result = sh("am", "start", "-W", "-a", "android.intent.action.MAIN", "-c",
+                "android.intent.category.LAUNCHER", "-n", APP + "/.MainActivity")
+    assert "Status: ok" in result and top() == APP, "Could not return normally from the Android home screen"
     key("KEYCODE_BACK")
     wait("Закрыть настройки")
     assert not find(tree(), "К разделам настроек"), "Android Back did not return to settings groups"
