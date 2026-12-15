@@ -19,7 +19,7 @@ BASE = "http://127.0.0.1:1454/"
 BRIDGE = r"""
 ;(() => {
   const ipc = window.__TAURI_INTERNALS__, invoke = ipc.invoke;
-  const state = window.testState = {active: false, calls: 0, concurrent: 0, links: []};
+  const state = window.testState = {active: false, calls: 0, concurrent: 0, links: [], keyboard: [], shown: false};
   ipc.invoke = async (command, args, options) => {
     if (command === "status") {
       const status = await invoke(command, args, options);
@@ -36,6 +36,18 @@ BRIDGE = r"""
       if (window.scenario === "missing") throw "no saved password";
       state.active = true;
       return true;
+    }
+    if (command === "plugin:event|listen" && args.event === "composer-ime") {
+      state.insets = (shown) => {
+        state.shown = shown;
+        ipc.runCallback(args.handler, {event: args.event, payload: shown, id: args.handler});
+      };
+      return args.handler;
+    }
+    if (command === "composer_ime") {
+      if (args.show === null) return state.shown;
+      state.keyboard.push(args.show);
+      return true; // Dispatch alone must not toggle the button.
     }
     if (command === "open_link") { state.links.push(args.url); return; }
     if (command === "history" && args.chat === "b2c4") {
@@ -58,6 +70,90 @@ def route(request):
         request.fulfill(response=original, body=original.text() + "\n" + BRIDGE)
     else:
         request.continue_()
+
+
+def menu(page, mobile):
+    entry = page.locator(".menu-toggle:visible").first
+    sheet = page.get_by_role("dialog", name="Главное меню")
+    entry.click()
+    sheet.wait_for()
+    assert 270 <= sheet.bounding_box()["width"] <= 292
+    assert sheet.locator(".nav").first.bounding_box()["height"] == (48 if mobile else 39)
+    assert sheet.locator(".sheet-profile .avatar").is_visible()
+    assert sheet.locator(".sheet-profile b").inner_text()
+    assert sheet.locator(".net").is_visible()
+    dark = sheet.get_by_role("switch", name="Ночная тема")
+    initial = page.evaluate("document.documentElement.dataset.theme")
+    checked = dark.get_attribute("aria-checked")
+    dark.click()
+    assert dark.get_attribute("aria-checked") != checked
+    dark.click()
+    assert page.evaluate("document.documentElement.dataset.theme") == initial
+    page.keyboard.press("End")
+    assert dark.evaluate("b => b === document.activeElement")
+    page.keyboard.press("Tab")
+    assert sheet.locator(".sheet-profile").evaluate("b => b === document.activeElement")
+    if mobile:
+        page.go_back()
+    else:
+        page.keyboard.press("Escape")
+    sheet.wait_for(state="detached")
+    assert entry.evaluate("b => b === document.activeElement")
+    entry.click()
+    sheet.get_by_role("button", name="Закрыть меню").click()
+    sheet.wait_for(state="detached")
+    entry.click()
+    sheet.wait_for()
+    page.mouse.click(page.viewport_size["width"] - 5, 80)
+    sheet.wait_for(state="detached")
+
+
+def keyboard(page, mobile):
+    # This verifies the DOM/IPC contract. Actual IME visibility needs an Android device.
+    button = page.locator(".ime-toggle")
+    if not mobile:
+        assert not button.count()
+        assert page.evaluate("!testState.insets")
+        return
+    edit = page.locator(".composer textarea")
+    assert button.get_attribute("aria-label") == "Показать клавиатуру"
+    assert page.evaluate("testState.keyboard") == []
+    edit.fill("Черновик сообщения")
+    edit.evaluate("el => el.setSelectionRange(2,6,'backward')")
+    button.tap()
+    assert page.evaluate("testState.keyboard") == [True]
+    assert button.get_attribute("aria-pressed") == "false"
+    page.evaluate("testState.insets(true)")
+    assert button.get_attribute("aria-label") == "Скрыть клавиатуру"
+    button.tap()
+    assert page.evaluate("testState.keyboard") == [True, False]
+    assert button.get_attribute("aria-pressed") == "true"
+    page.evaluate("testState.insets(false)")
+    assert edit.get_attribute("inputmode") == "none"
+    assert edit.evaluate("e => document.activeElement===e && !e.disabled && !e.readOnly")
+    edit.evaluate("el => el.blur()")
+    button.tap()
+    assert page.evaluate("testState.keyboard") == [True, False, True]
+    assert edit.get_attribute("inputmode") is None
+    assert edit.evaluate("el => [el.selectionStart,el.selectionEnd,el.selectionDirection,document.activeElement === el]") == [2, 6, "backward", True]
+    page.evaluate("testState.insets(true); testState.insets(false)")  # system Back
+    assert button.get_attribute("aria-pressed") == "false"
+    assert edit.input_value() == "Черновик сообщения"
+    assert edit.is_visible()
+    page.evaluate("testState.insets(true)")
+    button.tap()
+    page.evaluate("testState.insets(false)")
+    edit.tap()
+    assert edit.get_attribute("inputmode") is None
+    assert page.evaluate("testState.keyboard") == [True, False, True, False, True]
+    assert edit.input_value() == "Черновик сообщения"
+    assert page.locator(".msg").filter(has_text="Черновик сообщения").count() == 0
+    page.set_viewport_size({"width": 320, "height": 568})
+    button_box = button.bounding_box()
+    attach = page.locator(".composer .attach-trigger").bounding_box()
+    assert button_box["width"] >= 44 and button_box["height"] >= 44
+    assert button_box["x"] + button_box["width"] <= attach["x"]
+    assert edit.bounding_box()["width"] >= 95
 
 
 def check(browser, mobile, scenario):
@@ -90,6 +186,8 @@ def check(browser, mobile, scenario):
                 document.dispatchEvent(new Event('visibilitychange'));
               }
             }""")
+        page.locator(".chat-row").first.wait_for()
+        menu(page, mobile)
         page.locator(".chat-row").filter(has_text="Анна").first.click()
         url = page.locator(".msg[data-id=last] .ext")
         url.wait_for()
@@ -118,6 +216,7 @@ def check(browser, mobile, scenario):
             page.keyboard.press("Escape")
         page.locator(".selbar").wait_for(state="detached")
         assert page.locator(".chat .composer").is_visible()
+        keyboard(page, mobile)
     assert not errors, errors
     ctx.close()
     print("PASS", "touch" if mobile else "desktop", scenario, flush=True)

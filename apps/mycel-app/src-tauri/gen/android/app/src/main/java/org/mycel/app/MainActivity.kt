@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,6 +27,7 @@ class MainActivity : TauriActivity() {
     Multicast.hold(this)
     // Edge-to-edge: keep the WebView clear of the bars, the notch and the keyboard (no adjustResize here).
     ViewCompat.setOnApplyWindowInsetsListener(findViewById<View>(android.R.id.content)) { v, insets ->
+      ComposerIme.observe(this, insets)
       val i = insets.getInsets(
         WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
       v.setPadding(i.left, i.top, i.right, i.bottom)
@@ -33,8 +36,19 @@ class MainActivity : TauriActivity() {
     Push.fetchToken(this)
   }
 
+  override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+    if (event.actionMasked == MotionEvent.ACTION_DOWN) ComposerIme.onUserInput()
+    return super.dispatchTouchEvent(event)
+  }
+
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (event.action == KeyEvent.ACTION_DOWN) ComposerIme.onUserInput()
+    return super.dispatchKeyEvent(event)
+  }
+
   override fun onResume() {
     super.onResume()
+    ComposerIme.resume(this)
     Push.setActivityVisible(true)
     FloatingMessage.dismiss()
     runCatching { Push.clearFallback(this) }
@@ -81,6 +95,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onPause() {
+    ComposerIme.pause(this)
     Push.setActivityVisible(false)
     super.onPause()
   }

@@ -520,6 +520,18 @@ extern "system" fn Java_org_mycel_app_Push_activityVisibilityChanged(
     }
 }
 
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_mycel_app_ComposerIme_visibilityChanged(
+    _env: jni::JNIEnv<'_>,
+    _cls: jni::objects::JClass<'_>,
+    visible: jni::sys::jboolean,
+) {
+    if let Some(app) = android_app() {
+        let _ = app.emit("composer-ime", visible != 0);
+    }
+}
+
 /// A push came (Push.kt). A space open in this process pulls now: it shows the message itself and
 /// confirms delivery. 0 → no node here, 1 → sync finished, 2 → retry after timeout.
 #[cfg(target_os = "android")]
@@ -3303,6 +3315,27 @@ fn vibrate(ms: u32) {
     let _ = ms;
 }
 
+/// None reads the last observed window insets. A request only acknowledges
+/// dispatch; Android reports actual visibility separately via composer-ime.
+#[tauri::command]
+fn composer_ime(show: Option<bool>) -> R<bool> {
+    #[cfg(target_os = "android")]
+    return vault::with_class("org.mycel.app.ComposerIme", |env, class, _| {
+        use jni::objects::JValue;
+        match show {
+            Some(value) => env
+                .call_static_method(class, "request", "(Z)Z", &[JValue::Bool(value.into())])?
+                .z(),
+            None => env.call_static_method(class, "visible", "()Z", &[])?.z(),
+        }
+    });
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = show;
+        Ok(false)
+    }
+}
+
 #[tauri::command]
 fn android_notification_settings(action: String) -> R<String> {
     #[cfg(target_os = "android")]
@@ -4293,6 +4326,7 @@ pub fn run() {
             ptt_key,
             save_download,
             vibrate,
+            composer_ime,
             android_notification_settings,
             android_background_mode,
             status,
