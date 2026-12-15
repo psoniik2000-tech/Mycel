@@ -1,59 +1,28 @@
 name: CI
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  check:
-    strategy:
-      matrix:
-        # Windows tests are the slowest job: only for release commits ("Mycel X.Y.Z: ...") or a manual run.
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Mycel ')) && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --exclude mycel-app --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude mycel-app
-
-  app:
-    runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: apps/mycel-app
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-          cache-dependency-path: apps/mycel-app/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: npm ci
-      - run: npm run build
-      - run: cargo clippy -p mycel-app -- -D warnings
-
   android:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/release/mycel-0.5.6-988c291e'
+    outputs:
+      sha256: ${{ steps.signed.outputs.sha256 }}
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: apps/mycel-app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: lts/*
           cache: npm
@@ -65,6 +34,15 @@ jobs:
         with:
           key: android
       - run: npm ci
+      - name: Confirm official compile SDK API 37.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          "$sdkmanager" --install "platforms;android-37.0"
+          test -s "$ANDROID_HOME/platforms/android-37.0/android.jar"
+          grep -Eq '^AndroidVersion[.]ApiLevel[[:space:]]*=[[:space:]]*37([.]0)?[[:space:]]*$' "$ANDROID_HOME/platforms/android-37.0/source.properties"
       # Release key from secrets if set; otherwise the APK is debug-signed (still installs on phones).
       - name: Signing key
         env:
@@ -81,6 +59,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then test -s src-tauri/gen/android/keystore.properties; fi
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           export RANLIB_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib"
           export RANLIB_armv7_linux_androideabi="$RANLIB_aarch64_linux_android"
@@ -89,15 +68,35 @@ jobs:
           # GGML_NATIVE=OFF alone leaves plain ARMv8 (no dot product / fp16): several times slower.
           # ARMv8.2 = phones from ~2018 on (Snapdragon 845+); whisper is not built for 32-bit ARM.
           export GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
-          npx tauri android build --apk --target aarch64 armv7
-      - uses: actions/upload-artifact@v4
+          set -euo pipefail
+          test -x "$RANLIB_aarch64_linux_android"
+          buildlog="$RUNNER_TEMP/mycel-android-build.log"
+          build() { npx --no-install tauri android build --ci --apk --target aarch64 armv7 -- --locked 2>&1 | tee "$buildlog"; }
+          if ! build; then
+            # Allow one bounded cooldown only for a transient HTTP rate limit at
+            # the approved official Maven repository. Never modify coordinates.
+            if ! grep -E 'repo[.]maven[.]apache[.]org' "$buildlog" | grep -E '429|Too Many Requests' >/dev/null; then exit 1; fi
+            echo 'Official Maven Central HTTP 429; waiting 85 seconds before one retry.'
+            sleep 85
+            build
+          fi
+          git diff --exit-code HEAD -- Cargo.toml Cargo.lock ../..
+      - id: signed
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk)
+          test "${#files[@]}" = 1
+          test -s "${files[0]}"
+          printf 'sha256=%s\n' "$(sha256sum "${files[0]}" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mycel-android-apk
           path: apps/mycel-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
 
   # Ready-to-run anchor for a VPS or a PC without a screen: Actions → this run → Artifacts.
   anchor:
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/release/mycel-0.5.6-988c291e'
     strategy:
       matrix:
         include:
@@ -109,13 +108,257 @@ jobs:
             file: target/release/mycel-anchor.exe
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: anchor
-      - run: cargo build --release -p mycel-anchor
-      - uses: actions/upload-artifact@v4
+      - run: cargo build --release --locked -p mycel-anchor
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ matrix.name }}
           path: ${{ matrix.file }}
+
+  # Staging only. Builds and verifies artifacts; does not create a tag or a release.
+  windows-release:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/release/mycel-0.5.6-988c291e'
+    runs-on: windows-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: apps/mycel-app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-release
+      - run: npm ci
+        working-directory: apps/mycel-app
+      - name: Prepare MSVC, Perl and LLVM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC C++ toolchain not found' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          foreach ($name in 'INCLUDE','LIB','LIBPATH') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { "$name=$value" >> $env:GITHUB_ENV }
+          }
+          $llvm = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$llvm\libclang.dll")) { throw 'LLVM runtime missing' }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          if (Test-Path 'C:\Strawberry\perl\bin\perl.exe') { 'C:\Strawberry\perl\bin' >> $env:GITHUB_PATH }
+          else { Get-Command perl -ErrorAction Stop }
+      - name: NSIS with the existing updater signing key
+        working-directory: apps/mycel-app
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Required signing material unavailable' }
+          npx --no-install tauri build --ci --bundles nsis -- --locked
+      - name: Create updater manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content apps/mycel-app/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($version -ne '0.5.6') { throw 'Unexpected release version' }
+          $files = @(Get-ChildItem "target/release/bundle/nsis/*_0.5.6_x64-setup.exe")
+          if ($files.Count -ne 1) { throw 'Expected one NSIS installer' }
+          ./scripts/latest-json.ps1 -Version $version
+          $manifest = Get-Content latest.json -Raw | ConvertFrom-Json
+          $manifest | Add-Member -NotePropertyName notes -NotePropertyValue 'Исправлен сбой при частой смене темы. Настройки переработаны, уведомления вынесены в отдельный раздел, аккаунты можно переключать из меню. Добавлены фото профиля, улучшено отображение изображений. Сохранение аватара на физическом Android ещё не подтверждено.'
+          New-Item -ItemType Directory -Path desktop-output | Out-Null
+          $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path desktop-output/latest.json -Encoding utf8NoBOM
+          Copy-Item $files[0].FullName desktop-output/Mycel-0.5.6-windows-setup.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mycel-windows-updater
+          path: desktop-output/
+          if-no-files-found: error
+
+  verify-release:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/release/mycel-0.5.6-988c291e'
+    needs: [windows-release, android, anchor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: release-input
+      - name: Verify Windows updater, APK signing lineage, ABIs and server targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mapfile -t files < <(git diff --name-only HEAD^ HEAD)
+          test "${#files[@]}" = 2
+          test "${files[0]}" = ".github/workflows/ci.yml"
+          test "${files[1]}" = "scripts/qa/mycel056/android_release_smoke.py"
+          source_sha=$(git rev-parse HEAD^)
+          test "$source_sha" = "988c291e6b3701b455c5f818a7476866b5aea4cc"
+          test "$(git rev-parse "$source_sha^{tree}")" = "5f6e4bb76e54a7692ee3caec254d1f852423dfa5"
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y minisign
+          mkdir -p release-output evidence
+          cp release-input/mycel-windows-updater/{latest.json,Mycel-0.5.6-windows-setup.exe} release-output/
+          cp release-input/mycel-anchor-linux-x64/mycel-anchor release-output/mycel-server-linux
+          cp release-input/mycel-anchor-windows-x64/mycel-anchor.exe release-output/mycel-server-win.exe
+          chmod +x release-output/mycel-server-linux
+          cp release-input/mycel-android-apk/*.apk release-output/Mycel-0.5.6-android.apk
+          cd release-output
+          windows=Mycel-0.5.6-windows-setup.exe
+          apk=Mycel-0.5.6-android.apk
+          jq -e '.version == "0.5.6" and .platforms["windows-x86_64"].url == "https://github.com/psoniik2000-tech/Mycel/releases/download/v0.5.6/Mycel-0.5.6-windows-setup.exe" and (.platforms["windows-x86_64"].signature | length > 0) and (.notes | length > 0)' latest.json >/dev/null
+          jq -r '.plugins.updater.pubkey' ../apps/mycel-app/src-tauri/tauri.conf.json | base64 -d > ../public-key
+          jq -r '.platforms["windows-x86_64"].signature' latest.json | base64 -d > ../installer.minisig
+          minisign -Vm "$windows" -p ../public-key -x ../installer.minisig 2>&1 | tee ../evidence/windows-signature.txt
+          file "$windows" mycel-server-linux mycel-server-win.exe | tee ../evidence/formats.txt
+          file "$windows" | grep -q 'PE32'
+          file mycel-server-linux | grep -Eq 'ELF 64-bit.*x86-64'
+          file mycel-server-win.exe | grep -Eq 'PE32\+.*x86-64'
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          test -x "$tools/apksigner" && test -x "$tools/aapt"
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --silent --show-error https://github.com/psoniik2000-tech/Mycel/releases/download/v0.5.5/Mycel-0.5.5-android.apk -o ../previous.apk
+          echo '36c75691862b156c5f63edb38921c98f40b87a8c970c56fc706a70e5f0528ce5  ../previous.apk' | sha256sum -c -
+          inspect() {
+            "$tools/apksigner" verify --print-certs "$1" > "$2.cert"
+            "$tools/aapt" dump badging "$1" > "$2.badging"
+            # apksigner 37 prefixes the signer by verification scheme rather than by number.
+            # Normalize both formats. Reject unknown lines, extra signers and short fingerprints.
+            awk '/certificate SHA-256 digest:/ {
+              if ($0 !~ /^(Signer #[0-9]+|V[0-9]+([.][0-9]+)? Signer:) certificate SHA-256 digest: [0-9A-Fa-f]+$/ || length($NF) != 64) exit 1
+              print tolower($NF)
+              seen=1
+            } END { if (!seen) exit 1 }' "$2.cert" | sort -u > "$2.fingerprint"
+            test "$(cat "$2.fingerprint")" = 'd3a19174003f4abe45f3a00cd07ba8766653bd094c52e439b97e11c05da68f1d'
+            grep -q "^package: name='org.mycel.app'" "$2.badging"
+          }
+          inspect ../previous.apk ../previous
+          inspect "$apk" ../current
+          cmp ../previous.fingerprint ../current.fingerprint
+          test "$(cat ../current.fingerprint)" = d3a19174003f4abe45f3a00cd07ba8766653bd094c52e439b97e11c05da68f1d
+          if grep -iq 'Android Debug' ../current.cert || grep -q '^application-debuggable' ../current.badging; then exit 1; fi
+          code() { sed -n "s/^package: .* versionCode='\([0-9][0-9]*\)'.*/\1/p" "$1"; }
+          test "$(code ../current.badging)" -gt "$(code ../previous.badging)"
+          test "$(code ../current.badging)" = 5006
+          test "$(code ../previous.badging)" = 5005
+          grep -q "versionName='0.5.6'" ../current.badging
+          unzip -Z1 "$apk" > ../entries
+          grep -Eq '^lib/arm64-v8a/[^/]+\.so$' ../entries
+          grep -Eq '^lib/armeabi-v7a/[^/]+\.so$' ../entries
+          { grep -E '^package:|^native-code:' ../{previous,current}.badging; cat ../current.fingerprint; } | tee ../evidence/android.txt
+          printf 'Build SHA: %s\nSource SHA: %s\n' "$GITHUB_SHA" "$source_sha" > ../evidence/source.txt
+          sha256sum latest.json "$windows" "$apk" mycel-server-linux mycel-server-win.exe | tee ../evidence/SHA256SUMS
+          cat ../evidence/{source.txt,formats.txt,android.txt,SHA256SUMS} >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mycel-0.5.6-verified
+          path: release-output/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mycel-0.5.6-verification
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
+
+  android-offline:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/release/mycel-0.5.6-988c291e'
+    needs: [android, verify-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mycel-0.5.6-verified
+          path: candidate
+      - name: Re-check signed exact APK before emulator launch
+        shell: bash
+        env:
+          EXPECTED_APK: ${{ needs.android.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_APK" =~ ^[0-9a-f]{64}$ ]]
+          apk="$RUNNER_TEMP/mycel-056-release.apk"
+          install -m 0644 candidate/Mycel-0.5.6-android.apk "$apk"
+          echo "$EXPECTED_APK  $apk" | sha256sum -c -
+          printf 'Native offline suite uses signed APK SHA-256: %s\n' "$EXPECTED_APK"
+      - name: Actual APK launch and Android accessibility/IME/system permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_USER_HOME="$RUNNER_TEMP/mycel-avd/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          mkdir -p "$ANDROID_AVD_HOME"
+          sdkmanager --install "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64" > "$RUNNER_TEMP/qa-sdk.log"
+          avdmanager create avd --name mycel_qa --device pixel_5 --package 'system-images;android-35;google_apis;x86_64' --path "$ANDROID_AVD_HOME/mycel_qa.avd" --force <<<no
+          test -s "$ANDROID_AVD_HOME/mycel_qa.avd/config.ini"
+          sed -i 's/^hw.keyboard[ ]*=.*/hw.keyboard=yes/' "$ANDROID_AVD_HOME/mycel_qa.avd/config.ini"
+          if [[ ! -s "$ANDROID_AVD_HOME/mycel_qa.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$ANDROID_AVD_HOME/mycel_qa.avd" > "$ANDROID_AVD_HOME/mycel_qa.ini"
+          fi
+          granted=0
+          cleanup() {
+            status=$?
+            if [[ $status != 0 ]]; then
+              printf 'Android QA stopped before completion. Filtered crash categories (no trace):\n'
+              timeout 10s adb logcat -d -b crash | grep -oE 'SIG(ABRT|ILL|SEGV)|FATAL EXCEPTION|UnsatisfiedLinkError' | sort | uniq -c || true
+            fi
+            timeout 10s adb emu kill >/dev/null 2>&1 || true
+            if [[ $granted == 1 ]]; then sudo -n setfacl -x "u:$(id -un)" /dev/kvm; fi
+          }
+          trap cleanup EXIT
+          accel=off
+          if [[ -c /dev/kvm ]]; then
+            if [[ ! -w /dev/kvm ]] && command -v getfacl >/dev/null && ! getfacl -cp /dev/kvm | grep -q "^user:$(id -un):" && sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm; then granted=1; fi
+            if [[ -w /dev/kvm && -r /dev/kvm ]]; then accel=on; fi
+          fi
+          echo "API 35 x86_64 native emulator, acceleration=$accel"
+          emulator -avd mycel_qa -no-window -no-snapshot -no-boot-anim -noaudio -no-metrics -gpu software -camera-back none -camera-front none -accel "$accel" -cores 2 -memory 3072 > "$RUNNER_TEMP/qa-emulator.log" 2>&1 &
+          emulator_pid=$!
+          adb start-server
+          for _ in $(seq 1 180); do
+            kill -0 "$emulator_pid" 2>/dev/null || { echo 'Emulator exited before activity launch'; exit 1; }
+            [[ "$(timeout 4s adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" != 1 ]] || break
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell cmd connectivity airplane-mode enable
+          adb shell svc data disable
+          adb shell svc wifi disable
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          printf 'Emulator supported ABIs: '
+          adb shell getprop ro.product.cpu.abilist | tr -d '\r'
+          adb install "$RUNNER_TEMP/mycel-056-release.apk"
+          adb shell pm grant org.mycel.app android.permission.POST_NOTIFICATIONS
+          adb shell am start -W -f 0x10200000 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n org.mycel.app/.MainActivity > "$RUNNER_TEMP/qa-launch.txt"
+          grep -q 'Status: ok' "$RUNNER_TEMP/qa-launch.txt"
+          sleep 8
+          python3 -u scripts/qa/mycel056/android_release_smoke.py | tee "$RUNNER_TEMP/qa-results.txt"
+          grep '^PASS ' "$RUNNER_TEMP/qa-results.txt" >> "$GITHUB_STEP_SUMMARY"
