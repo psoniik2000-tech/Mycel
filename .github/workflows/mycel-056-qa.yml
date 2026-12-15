@@ -1,4 +1,4 @@
-name: Mycel 0.5.6 QA
+name: Mycel 0.5.6 QA after presence fix
 on:
   push:
     branches: [qa/mycel-0.5.6-native-14c67d8]
@@ -16,8 +16,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   RUSTUP_TOOLCHAIN: stable
   GIT_TERMINAL_PROMPT: "0"
-  EXPECTED_SOURCE: 14c67d8abd94eb211e7c5b8ba5bfa7712f4670bb
-  EXPECTED_TREE: 8442c80382577e151773e41429d1f9e5c2d68fd2
+  EXPECTED_SOURCE: 988c291e6b3701b455c5f818a7476866b5aea4cc
+  EXPECTED_TREE: 5f6e4bb76e54a7692ee3caec254d1f852423dfa5
 
 jobs:
   workspace:
@@ -32,14 +32,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 2
-      - name: Verify exact product tree and bounded QA file
+          fetch-depth: 0
+      - name: Verify exact fixed product tree and QA-only difference
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$EXPECTED_SOURCE"
-          test "$(git rev-parse HEAD^^{tree})" = "$EXPECTED_TREE"
-          test "$(git diff --name-only "$EXPECTED_SOURCE" HEAD)" = .github/workflows/mycel-056-qa.yml
+          test "$(git rev-parse "$EXPECTED_SOURCE^{tree}")" = "$EXPECTED_TREE"
+          git merge-base --is-ancestor "$EXPECTED_SOURCE" HEAD
+          git diff --quiet "$EXPECTED_SOURCE" HEAD -- Cargo.toml Cargo.lock apps crates docs
+          test -z "$(git diff --name-only "$EXPECTED_SOURCE" HEAD | grep -Ev '^(\.github/workflows/mycel-056-.*\.yml|scripts/qa/mycel056/.*)$' || true)"
           test -z "$(git status --porcelain)"
           echo "Product source $EXPECTED_SOURCE"
       - name: Available compiler and format hooks
@@ -47,6 +48,8 @@ jobs:
           rustup toolchain install stable --profile minimal -c rustfmt -c clippy
           rustc -V
           cargo fmt --all --check
+      - name: Original privacy regression test without fixture or timeout changes
+        run: cargo test --locked -p mycel-core --test privacy presence_and_privacy
       - name: Locked workspace lint
         run: cargo clippy --locked --workspace --exclude mycel-app --all-targets -- -D warnings
       - name: Locked workspace tests
@@ -59,14 +62,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 2
-      - name: Verify exact product tree and bounded QA file
+          fetch-depth: 0
+      - name: Verify exact fixed product tree and QA-only difference
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$EXPECTED_SOURCE"
-          test "$(git rev-parse HEAD^^{tree})" = "$EXPECTED_TREE"
-          test "$(git diff --name-only "$EXPECTED_SOURCE" HEAD)" = .github/workflows/mycel-056-qa.yml
+          test "$(git rev-parse "$EXPECTED_SOURCE^{tree}")" = "$EXPECTED_TREE"
+          git merge-base --is-ancestor "$EXPECTED_SOURCE" HEAD
+          git diff --quiet "$EXPECTED_SOURCE" HEAD -- Cargo.toml Cargo.lock apps crates docs
+          test -z "$(git diff --name-only "$EXPECTED_SOURCE" HEAD | grep -Ev '^(\.github/workflows/mycel-056-.*\.yml|scripts/qa/mycel056/.*)$' || true)"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
