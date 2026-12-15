@@ -6,6 +6,7 @@ on:
       - .github/workflows/mycel-056-native-windows.yml
       - scripts/qa/mycel056/windows_smoke.mjs
       - scripts/qa/mycel056/windows_counters.ps1
+      - scripts/qa/mycel056/windows_uia_probe.ps1
       - scripts/qa/mycel056/desktop_fixture.rs
       - scripts/qa/mycel056/blank/**
       - scripts/qa/mycel056/package*.json
@@ -23,6 +24,7 @@ env:
   EXPECTED_SOURCE: 988c291e6b3701b455c5f818a7476866b5aea4cc
   EXPECTED_TREE: 5f6e4bb76e54a7692ee3caec254d1f852423dfa5
   CONTROL_SOURCE: d21dacc91f555c73ac8b11f5c4672eb287b260eb
+  MYCEL_QA_LOCAL_CDP_PORT: "9867"
 
 jobs:
   windows-webview-preflight:
@@ -110,7 +112,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "Compiler: $(rustc -V)" >> $env:GITHUB_STEP_SUMMARY
-      - name: Compile both exact Windows native binaries, without bundles
+      - name: Compile both pinned Windows sources with the same isolated WebView2 QA configuration
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -126,11 +128,21 @@ jobs:
             git worktree add --detach $folder $sha
             if ($LASTEXITCODE) { throw 'Untrusted comparison checkout' }
             if ((git -C $folder rev-parse HEAD) -cne $sha) { throw 'Comparison checkout mismatch' }
+            $tauriConfig=Join-Path $folder 'apps\mycel-app\src-tauri\tauri.conf.json'
+            $windows=@((Get-Content -LiteralPath $tauriConfig -Raw | ConvertFrom-Json -AsHashtable).app.windows)
+            if ($windows.Count -ne 1 -or $windows[0].label -cne 'main' -or $windows[0].ContainsKey('additionalBrowserArgs')) {
+              throw 'Unexpected window configuration; do not override existing browser arguments'
+            }
+            # WebView2 can prefer the explicit Wry options over its environment variable.
+            # Keep the exact pinned Wry default options. Only the disposable runner receives this file.
+            $windows[0]['additionalBrowserArgs']='--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-background-networking --remote-debugging-address=127.0.0.1 --remote-debugging-port='+$env:MYCEL_QA_LOCAL_CDP_PORT
+            $qaConfig=Join-Path $env:RUNNER_TEMP "mycel-$kind-test-only-config.json"
+            @{app=@{windows=$windows}} | ConvertTo-Json -Depth 20 -Compress | Set-Content -LiteralPath $qaConfig -Encoding utf8
             Push-Location (Join-Path $folder 'apps\mycel-app')
             try {
               npm ci
               if ($LASTEXITCODE) { throw "npm ci failed for $kind" }
-              npx tauri build --debug --no-bundle --ci -- --locked
+              npx tauri build --debug --no-bundle --ci --config $qaConfig -- --locked
               if ($LASTEXITCODE) { throw "Non-bundled native build failed for $kind" }
             } finally { Pop-Location }
             git -C $folder diff --quiet HEAD
@@ -147,6 +159,7 @@ jobs:
             "MYCEL_$($kind.ToUpperInvariant())_EXE=$exe" >> $env:GITHUB_ENV
           }
           if ($digests[0] -ceq $digests[1]) { throw 'Same executable cannot be an A/B sample' }
+          "Identical loopback-only test WebView2 flags applied at build time; unsigned desktop binaries are not shipped." >> $env:GITHUB_STEP_SUMMARY
       - name: Build a minimal native blank WebView2 window
         shell: pwsh
         run: |

@@ -57,6 +57,8 @@ const preflight=mode==="preflight";
 const relay=preflight?"":readFileSync(join(base,"relay.txt"),"utf8").trim();
 assert(preflight||/^http:\/\/127\.0\.0\.1:\d+$/.test(relay), "Fixture relay not strictly loopback");
 const ports={n:9851};
+const appPort=Number(process.env.MYCEL_QA_LOCAL_CDP_PORT);
+assert(preflight||appPort===9867, "Unexpected test-only port configuration");
 const p5=process.env.MYCEL_CONTROL_EXE;
 const p6=process.env.MYCEL_CANDIDATE_EXE;
 const p0=process.env.MYCEL_EMPTY_EXE;
@@ -100,20 +102,23 @@ async function open(exe, label, source, blank=false){
   if(!blank){
     cpSync(join(base,source),lab,{recursive:true,errorOnExist:true,force:false});
   }
-  const port=ports.n++;
+  const port=blank?ports.n++:appPort;
+  const uri="http://127.0.0.1:"+port;
+  let present=false;
+  try{await fetch(uri+"/json/version",{signal:AbortSignal.timeout(1100)});present=true;}catch{}
+  assert(!present,"The throwaway loopback port is not exclusively owned by this app launch");
   const blankReady=join(root,"webview-initialization.txt");
-  const flags="--remote-debugging-port="+port+" --disable-background-networking";
+  const flags="--remote-debugging-address=127.0.0.1 --remote-debugging-port="+port+" --disable-background-networking";
   const childEnv={...process.env, MYCEL_DIR:lab,WEBVIEW2_USER_DATA_FOLDER:ud,MYCEL_QA_BLANK_READY:blankReady,
     MYCEL_QA_WEBVIEW_OPTIONS:flags};
   // Use the same supported default Evergreen resolver as an installed app.
   delete childEnv.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER;
-  if(blank)delete childEnv.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
-  else childEnv.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=flags;
+  // The apps receive identical options via Tauri's per-build QA configuration.
+  delete childEnv.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
   const child=spawn(exe,[],{windowsHide:false,stdio:"ignore",env:childEnv});
   const s={child,ud,browser:null,port,spawnError:null};
   child.on("error",e=>{s.spawnError=e.code||"spawn-error"});
   try{
-    const uri="http://127.0.0.1:"+port;
     const meta=await waitFor(async()=>{
       if(!alive(s))return false;
       const r=await fetch(uri+"/json/version",{signal:AbortSignal.timeout(1200)});
@@ -156,6 +161,16 @@ async function open(exe, label, source, blank=false){
       console.log("Native window proof "+label+" "+observed.width+"x"+observed.height+" roles="+observed.processes.map(x=>x.role).sort().join(","));
     }catch(e){
       console.log("No complete native window proof for "+label+"; category "+String(e?.code||e?.name||"unobserved"));
+    }
+    if(!blank && alive(s)){
+      try{
+        const {stdout}=await run("pwsh.exe",["-NoLogo","-NoProfile","-File",join(dir,"windows_uia_probe.ps1"),
+          "-RootProcessId",String(s.child.pid)],{windowsHide:true,timeout:11000});
+        const a=JSON.parse(stdout.trim());
+        console.log("Independent native accessibility for "+label+
+          ": WebView document "+a.documents+"; masked editor "+a.maskedEditors+
+          "; displayed open button "+a.openButtons+"; displayed main menu "+a.mainMenus+".");
+      }catch{console.log("Independent native accessibility controls not observable for "+label+".");}
     }
     await stop(s);
     throw Error("Native startup failed for "+label+"; "+phase+"; "+init+"; process "+exit);
@@ -254,11 +269,11 @@ async function memory(){
         .map(([h,f])=>mib(med(rows.map(r=>total(r,h,f))))).join(" | ")+" |");
     }
   }
-  note("Private, passive per-PID counters, not shared RSS. Exact source debug binaries, synthetic profiles, no linked device in both RAM cohorts. Empty host is separate WinForms minimal WebView2.");
+  note("Private, passive per-PID counters, not shared RSS. Pinned-source debug binaries with identical isolated QA-only browser options, synthetic profiles, no linked device in either RAM cohort. Empty host is separate WinForms minimal WebView2.");
 }
 
 async function features(){
-  let old;
+  let old,oldProblem;
   try{
     old=await open(p5,"old-linked","control");
     await jump(old.page,"QA Linked Contact");
@@ -273,6 +288,9 @@ async function features(){
     }else{
       note("Windows linked control 0.5.5 did not exit on initial click; this is not a native crash reproduction.");
     }
+  }catch(e){
+    oldProblem=e;
+    note("Windows 0.5.5 linked control inconclusive: "+String(e.message).split("\n")[0].slice(0,200));
   }finally{await stop(old);}
 
   let s;
@@ -292,9 +310,12 @@ async function features(){
 
     await sheet.getByRole("button",{name:"Настройки",exact:true}).click();
     const dialog=page.locator(".settings-dialog");
-    const wh=await dialog.boundingBox();
+    await dialog.waitFor({state:"visible"});
     const viewport=await page.evaluate(()=>({w:innerWidth,h:innerHeight}));
-    assert(wh&&Math.abs(2*wh.x+wh.width-viewport.w)<=3&&Math.abs(2*wh.y+wh.height-viewport.h)<=3,"Uncentered native modal");
+    await waitFor(async()=>{
+      const wh=await dialog.boundingBox();
+      return wh&&Math.abs(2*wh.x+wh.width-viewport.w)<=3&&Math.abs(2*wh.y+wh.height-viewport.h)<=3;
+    },3500,"Uncentered native modal");
     assert.equal(await dialog.getByRole("button",{name:"Закрыть настройки",exact:true}).count(),1);
     await dialog.getByRole("button",{name:/^Уведомления/}).click();
     const sound=dialog.getByRole("checkbox",{name:"Звук входящих сообщений"});
@@ -331,6 +352,7 @@ async function features(){
     assert(alive(s));
     note("PASS Windows switch to second encrypted account, no stale chat from the first profile.");
   }finally{await stop(s);}
+  if(oldProblem)throw Error("Windows control was inconclusive; candidate observations above are separate");
 }
 
 try{
