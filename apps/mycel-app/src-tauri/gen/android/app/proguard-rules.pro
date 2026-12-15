@@ -34,3 +34,5 @@
 -keep class org.mycel.app.Push { *; }
 # Update.install is called from Rust over JNI by name (update.rs).
 -keep class org.mycel.app.Update { *; }
+# Queried via JNI; reports actual Android keyboard insets to the composer.
+-keep class org.mycel.app.ComposerIme { *; }

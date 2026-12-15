@@ -8,8 +8,9 @@ import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import {
   ArrowLeft, Bell, BellOff, EllipsisVertical, Camera, Check, CheckCheck, ChevronDown, ChevronUp, CircleCheck, Clock, Contact, Copy, Forward, Hash, Link, Lock as LockIcon, LogOut, MessageCircle, Mic, MicOff, Paperclip, Pencil, Phone, PhoneMissed, PhoneOff, Pin, PinOff, Plus, Reply, Search, Send,
   Settings, ShieldAlert, Smile, ShieldCheck, Trash2, UserMinus, UserPlus, ScreenShare, ScreenShareOff, Users, Video, VideoOff, X, ChevronRight, Database, Layers, Monitor, Palette, Wifi, Archive, ArchiveRestore, Smartphone, Timer, SwitchCamera,
-  Eye, EyeOff, ChartBar, Menu, SquarePen, Image as ImageIcon, File as FileIcon,
+  Eye, EyeOff, ChartBar, Menu, Moon, Keyboard as KeyboardIcon, KeyboardOff, SquarePen, Image as ImageIcon, File as FileIcon,
 } from "lucide-solid";
+import { useComposerIme } from "./composer-ime";
 import { useFolders } from "./folders";
 import { type Poll, PollCard, PollDialog } from "./poll";
 import logo from "../app-icon.svg";
@@ -2225,6 +2226,14 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   const titles = { chats: "Чаты", people: "Контакты", groups: "Группы", calls: "Звонки", settings: "Настройки" };
   const [drawer, setDrawer] = createSignal(false);
   let chatFilter: HTMLInputElement | undefined;
+  let menuTrigger: HTMLButtonElement | undefined;
+  let closeMenu: () => void = () => setDrawer(false);
+  const openMenu = (e: MouseEvent & { currentTarget: HTMLButtonElement }) => {
+    menuTrigger = e.currentTarget;
+    setDrawer(true);
+  };
+  // Remember the previous appearance so a round trip can restore System or AMOLED.
+  let priorTheme: string | undefined;
   const go = (target: Tab) => {
     setDrawer(false);
     setTab(target);
@@ -2238,7 +2247,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
       if (e.key === "Escape" && drawer()) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        setDrawer(false);
+        closeMenu();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k" && !document.querySelector(".overlay, .modal")) {
@@ -2250,43 +2259,91 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     addEventListener("keydown", shortcut, true);
     onCleanup(() => removeEventListener("keydown", shortcut, true));
   });
-  const navItem = (t: Tab, label: string, Icon: typeof Users) => (
-    <button classList={{ nav: true, active: tab() === t }} aria-current={tab() === t ? "page" : undefined} onClick={() => go(t)} title={label}>
+  const navItem = (t: Tab, label: string, Icon: typeof Users, navigate = go) => (
+    <button classList={{ nav: true, active: tab() === t }} aria-current={tab() === t ? "page" : undefined} onClick={() => navigate(t)} title={label}>
       <Icon size={23} aria-hidden="true" />
       <span>{label}</span>
       <Show when={t === "chats" && unread()}><b class="badge">{unread()}</b></Show>
     </button>
   );
-  const destinations = () => <>
-    {navItem("chats", "Чаты", MessageCircle)}
+  const conversations = (navigate = go) => <>
+    {navItem("chats", "Чаты", MessageCircle, navigate)}
     <Show when={!archiveOnly()}>
-      {navItem("people", titles.people, Contact)}
-      {navItem("groups", titles.groups, Users)}
-      {navItem("calls", titles.calls, Phone)}
+      {navItem("people", titles.people, Contact, navigate)}
+      {navItem("groups", titles.groups, Users, navigate)}
+      {navItem("calls", titles.calls, Phone, navigate)}
     </Show>
-    {navItem("settings", titles.settings, Settings)}
   </>;
-  return (
-    <div class="app" classList={{ "chat-open": chatOpen() }}>
-      <nav class="rail" aria-label="Разделы">{destinations()}</nav>
-      <Show when={drawer()}>
-        <div class="overlay nav-shade" onClick={() => setDrawer(false)}>
-          <nav class="navigation-sheet" aria-label="Главное меню" onClick={(e) => e.stopPropagation()}
-            ref={(el) => queueMicrotask(() => el.querySelector<HTMLButtonElement>(".nav.active")?.focus())} onKeyDown={menuKeys}>
-            <Show when={android}><BackLayer close={() => setDrawer(false)} /></Show>
-            <div class="sheet-brand">
-              <img src={logo} alt="" width={42} height={42} />
-              <div class="grow"><b>Mycel</b><Show when={!archiveOnly()}><NetDot n={peers()} /></Show></div>
-              <button class="icon" aria-label="Закрыть меню" onClick={() => setDrawer(false)}><X size={21} /></button>
-            </div>
-            {destinations()}
+  function MainMenu() {
+    let sheet!: HTMLDivElement;
+    let next: (() => void) | undefined;
+    const finish = () => {
+      setDrawer(false);
+      if (next) next();
+      else menuTrigger?.focus({ preventScroll: true });
+    };
+    // Pop this layer before the destination can push its own Back entry.
+    const pop = android ? useBack(finish) : finish;
+    closeMenu = () => pop();
+    const navigate = (t: Tab, after?: () => void) => {
+      next = () => { go(t); after?.(); };
+      pop();
+    };
+    const me = () => members().find((m) => m.me);
+    const system = matchMedia("(prefers-color-scheme: dark)");
+    const [systemDark, setSystemDark] = createSignal(system.matches);
+    const changed = () => setSystemDark(system.matches);
+    const dark = (t: string) => t === "dark" || t === "amoled" || (t === "system" && systemDark());
+    const toggleTheme = () => {
+      const current = p.theme;
+      const target = priorTheme && dark(priorTheme) !== dark(current) ? priorTheme : dark(current) ? "light" : "dark";
+      priorTheme = current;
+      look(target, p.accent);
+    };
+    onMount(() => {
+      system.addEventListener("change", changed);
+      sheet.querySelector<HTMLButtonElement>(".nav.active")?.focus({ preventScroll: true });
+      onCleanup(() => {
+        system.removeEventListener("change", changed);
+        closeMenu = () => setDrawer(false);
+      });
+    });
+    return (
+      <div class="overlay nav-shade" onClick={closeMenu}>
+        <div ref={sheet} class="navigation-sheet" role="dialog" aria-modal="true" aria-label="Главное меню"
+          onClick={(e) => e.stopPropagation()} onKeyDown={menuKeys}>
+          <div class="sheet-head">
+            <button class="sheet-profile" disabled={archiveOnly()} title={archiveOnly() ? undefined : "Профиль"}
+              onClick={() => navigate("settings", () => openSub("Профиль"))}>
+              <Show when={!archiveOnly() && me()} fallback={<img src={logo} alt="" width={52} height={52} />}>
+                {(m) => <Avatar id={m().id} />}
+              </Show>
+              <b class="ellipsis">{archiveOnly() ? p.space.name : me()?.name || "Без имени"}</b>
+              <Show when={!archiveOnly()} fallback={<span class="muted small">Только чтение</span>}><NetDot n={peers()} /></Show>
+            </button>
+            <button class="icon" aria-label="Закрыть меню" onClick={closeMenu}><X size={20} /></button>
+          </div>
+          <nav aria-label="Разделы">
+            {conversations(navigate)}
             <Show when={archived().length}>
-              <button class="nav" onClick={() => { go("chats"); openArch(); }}><Archive size={22}/><span>Архив</span></button>
+              <button class="nav" onClick={() => navigate("chats", openArch)}><Archive size={20} aria-hidden="true"/><span>Архив</span></button>
             </Show>
           </nav>
+          <div class="sheet-actions">
+            {navItem("settings", titles.settings, Settings, navigate)}
+            <button class="nav" role="switch" aria-checked={dark(p.theme)} onClick={toggleTheme}>
+              <Moon size={20} aria-hidden="true" /><span>Ночная тема</span><i class="sheet-switch" aria-hidden="true" />
+            </button>
+          </div>
+          <div class="sheet-brand"><img src={logo} alt="" width={20} height={20} />Mycel</div>
         </div>
-      </Show>
-
+      </div>
+    );
+  }
+  return (
+    <div class="app" classList={{ "chat-open": chatOpen() }}>
+      <nav class="rail" aria-label="Разделы">{conversations()}{navItem("settings", titles.settings, Settings)}</nav>
+      <Show when={drawer()}><MainMenu /></Show>
 
       <section class="panel">
         <Show when={android && notifySetup()}><NotifySetup /></Show>
@@ -2303,7 +2360,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
         </Show>
         <header class="bar panel-head" classList={{ "list-head": tab() === "chats" && !arch() }}>
           <Show when={(tab() === "settings" && sub()) || (tab() === "chats" && arch())} fallback={
-            <button class="icon menu-toggle desktop-only" aria-label="Главное меню" aria-expanded={drawer()} onClick={() => setDrawer(true)}><Menu size={23} /></button>
+            <button class="icon menu-toggle desktop-only" aria-label="Главное меню" aria-expanded={drawer()} aria-haspopup="dialog" onClick={openMenu}><Menu size={23} /></button>
           }>
             <button class="icon" onClick={() => history.back()} title="Назад"><ArrowLeft size={22} /></button>
           </Show>
@@ -2317,7 +2374,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
               <img width={32} height={32} src={logo} alt="" />
               <h2>Mycel</h2>
               <Show when={!archiveOnly()}><NetDot n={peers()} /></Show>
-              <button class="icon menu-toggle" aria-label="Главное меню" aria-expanded={drawer()} onClick={() => setDrawer(true)}><EllipsisVertical size={22} /></button>
+              <button class="icon menu-toggle" aria-label="Главное меню" aria-expanded={drawer()} aria-haspopup="dialog" onClick={openMenu}><EllipsisVertical size={22} /></button>
             </div>
             <div class="chat-find">
               <Search size={18} aria-hidden="true" />
@@ -3514,6 +3571,8 @@ function Chat(p: {
   };
   let list!: HTMLDivElement;
   let input!: HTMLTextAreaElement;
+  const ime = useComposerIme(android && !p.readOnly, () => input);
+  const imeLabel = () => ime.visible() ? "Скрыть клавиатуру" : "Показать клавиатуру";
   // Stay at the bottom if already there (or on own send); otherwise count what came for the ↓ button.
   const near = () => list.scrollHeight - list.scrollTop - list.clientHeight < 80;
   const toBottom = (smooth = true) => list.scrollTo({ top: list.scrollHeight, behavior: smooth ? "smooth" : "instant" });
@@ -4067,6 +4126,15 @@ function Chat(p: {
               send();
             }
           }} />
+          <Show when={android && !rec()}>
+            <button type="button" class="icon ime-toggle" title={imeLabel()} aria-label={imeLabel()}
+              aria-pressed={ime.visible()} onPointerDown={keepInputFocus}
+              onClick={() => { setEmo(undefined); ime.toggle(); }}>
+              <Show when={ime.visible()} fallback={<KeyboardIcon size={21} aria-hidden="true" />}>
+                <KeyboardOff size={21} aria-hidden="true" />
+              </Show>
+            </button>
+          </Show>
         </div>
         {mention.view()}
         <Show when={emoShown() !== undefined}>
