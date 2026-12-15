@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 0 # product SHA remains pinned across QA-only commits
       - name: Pin product source; no production signing
         shell: bash
         run: |
