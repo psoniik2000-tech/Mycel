@@ -1,121 +1,86 @@
 name: CI
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
+permissions: {}
 jobs:
-  check:
-    strategy:
-      matrix:
-        # Windows tests are the slowest job: only for release commits ("Mycel X.Y.Z: ...") or a manual run.
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Mycel ')) && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --exclude mycel-app --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude mycel-app
-
-  app:
+  core-comparison:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/verify/mycel-0.5.5-core-comparison-d21dacc9'
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: apps/mycel-app
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-          cache-dependency-path: apps/mycel-app/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: npm ci
-      - run: npm run build
-      - run: cargo clippy -p mycel-app -- -D warnings
-
-  android:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/mycel-app
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-          cache-dependency-path: apps/mycel-app/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: android
-      - run: npm ci
-      # Release key from secrets if set; otherwise the APK is debug-signed (still installs on phones).
-      - name: Signing key
-        env:
-          KEY: ${{ secrets.ANDROID_KEY_BASE64 }}
-          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        if: env.KEY != ''
-        run: |
-          echo "$KEY" | base64 -d > $RUNNER_TEMP/mycel.jks
-          printf 'storeFile=%s\nkeyAlias=%s\npassword=%s\n' "$RUNNER_TEMP/mycel.jks" "$ALIAS" "$PASS" > src-tauri/gen/android/keystore.properties
-      # openssl-src (vendored, for sqlcipher) calls <target>-ranlib, which the NDK no longer ships.
-      # Signing key: bundle.createUpdaterArtifacts is set for the Windows updater.
-      - env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          export RANLIB_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib"
-          export RANLIB_armv7_linux_androideabi="$RANLIB_aarch64_linux_android"
-          # whisper-rs: its bundled bindings fit 64-bit Linux/Android, so no libclang is needed.
-          export WHISPER_DONT_GENERATE_BINDINGS=1
-          # GGML_NATIVE=OFF alone leaves plain ARMv8 (no dot product / fp16): several times slower.
-          # ARMv8.2 = phones from ~2018 on (Snapdragon 845+); whisper is not built for 32-bit ARM.
-          export GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
-          npx tauri android build --apk --target aarch64 armv7
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mycel-android-apk
-          path: apps/mycel-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
-
-  # Ready-to-run anchor for a VPS or a PC without a screen: Actions → this run → Artifacts.
-  anchor:
-    if: github.event_name == 'push'
+    timeout-minutes: 48
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            name: mycel-anchor-linux-x64
-            file: target/release/mycel-anchor
-          - os: windows-latest
-            name: mycel-anchor-windows-x64
-            file: target/release/mycel-anchor.exe
-    runs-on: ${{ matrix.os }}
+          - version: '0.5.4'
+            sha: '2868f033622094f707d36873e3a9ec2fe95bba4b'
+            lock: '38f1b6ac928f887e61ce203c2316bf3bd4cf3c79'
+          - version: '0.5.5'
+            sha: 'd21dacc91f555c73ac8b11f5c4672eb287b260eb'
+            lock: 'f5c4b865a3d1ac65b10c7911ae195599e8010501'
+    env:
+      EXPECTED_SHA: ${{ matrix.sha }}
+      EXPECTED_LOCK: ${{ matrix.lock }}
+      EXPECTED_VERSION: ${{ matrix.version }}
+      GIT_TERMINAL_PROMPT: '0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: anchor
-      - run: cargo build --release -p mycel-anchor
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: ${{ matrix.file }}
+      - name: Pin original public source, core, test, dependency lock and CI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git init -q --initial-branch=control
+          if($LASTEXITCODE){throw 'Cannot initialize'}
+          git -c credential.helper= fetch --no-tags --depth=1 https://github.com/psoniik2000-tech/Mycel.git $env:EXPECTED_SHA
+          if($LASTEXITCODE){throw 'Failed to fetch public source'}
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+          if($LASTEXITCODE){throw 'Cannot read control commit'}
+          if((git rev-parse HEAD) -cne $env:EXPECTED_SHA -or
+             (git rev-parse HEAD:crates) -cne '460622dff468dbb2dff499c8e87fe45cb560ded1' -or
+             (git rev-parse HEAD:crates/mycel-core) -cne '3307bdcff4f6402e15e885c1f68d855cda23fa65' -or
+             (git rev-parse HEAD:crates/mycel-core/src/dir/offline.rs) -cne 'df184b49fe04c865d754fd2a02ac324cebdb00f1' -or
+             (git rev-parse HEAD:Cargo.lock) -cne $env:EXPECTED_LOCK -or
+             (git rev-parse HEAD:.github/workflows/ci.yml) -cne '50de3edb2f55759d7ea04c225e9653a41a72eaaf' -or
+             (git status --porcelain)){throw 'Control source is not exact'}
+          "CONTROL version=$env:EXPECTED_VERSION source=$env:EXPECTED_SHA core=3307bdcff4f6402e15e885c1f68d855cda23fa65"
+          rustc +stable -V
+          if($LASTEXITCODE){throw 'Rust stable missing'}
+          cargo +stable --version
+          if($LASTEXITCODE){throw 'Cargo stable missing'}
+      - name: Compile the same workspace unit tests without changing Cargo.lock
+        shell: pwsh
+        run: |
+          cargo +stable test --locked --workspace --exclude mycel-app --lib --no-run
+          if($LASTEXITCODE){throw 'Workspace did not compile'}
+      - name: Sample fixed rounds, unmodified test deadlines and default libtest concurrency
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $case='dir::offline::tests::offline_search_delivers_first_message_after_both_clients_restart'
+          $env:RUST_LIB_BACKTRACE='1'
+          $failed=0
+          # Fixed sample count, not a retry-until-green: every failure fails the job.
+          foreach($round in 1..4){
+            $mode=if($round -eq 3){'isolated'}else{'suite'}
+            $spec=@('+stable','test','--locked','--workspace','--exclude','mycel-app','--lib')
+            if($mode -eq 'isolated'){$spec+=@($case,'--','--exact')}
+            $file=Join-Path $env:RUNNER_TEMP "comparison-$round.log"
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            cargo @spec *> $file
+            $code=$LASTEXITCODE
+            $timer.Stop()
+            $out=Get-Content -LiteralPath $file -Raw
+            $ok=$out.Contains("test $case ... ok")
+            $bad=$out.Contains("test $case ... FAILED")
+            $deadline=$out.Contains('Error: deadline has elapsed')
+            $phase=([regex]::Matches($out,'(?i)dir[/\\]offline\.rs:\d+(?::\d+)?')|ForEach-Object{$_.Value}|Select-Object -Unique)-join ','
+            "RESULT version=$env:EXPECTED_VERSION round=$round mode=$mode seconds=$([math]::Round($timer.Elapsed.TotalSeconds,1)) exit=$code pass=$ok failed=$bad timeout=$deadline phase=$phase"
+            if($code -or !$ok -or $bad){
+              $failed++
+              Get-Content -LiteralPath $file | Where-Object {$_ -cmatch '^(?:test [A-Za-z0-9_:.]+ \.\.\. FAILED|Error: deadline has elapsed|test result: FAILED)'} | Select-Object -First 6
+            }
+            git diff --quiet HEAD
+            if($LASTEXITCODE){throw 'Input changed'}
+          }
+          "TOTAL version=$env:EXPECTED_VERSION rounds=4 failures=$failed"
+          if($failed){throw 'Not all offline delivery checks passed'}
