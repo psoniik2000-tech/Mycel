@@ -1,0 +1,104 @@
+name: Mycel 0.5.6 QA
+on:
+  push:
+    branches: [qa/mycel-0.5.6-native-14c67d8]
+
+permissions:
+  contents: read
+concurrency:
+  group: mycel-056-native-qa-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUSTUP_TOOLCHAIN: stable
+  GIT_TERMINAL_PROMPT: "0"
+  EXPECTED_SOURCE: 14c67d8abd94eb211e7c5b8ba5bfa7712f4670bb
+  EXPECTED_TREE: 8442c80382577e151773e41429d1f9e5c2d68fd2
+
+jobs:
+  workspace:
+    if: github.event_name == 'push' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/qa/mycel-0.5.6-native-14c67d8'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact product tree and bounded QA file
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^^{tree})" = "$EXPECTED_TREE"
+          test "$(git diff --name-only "$EXPECTED_SOURCE" HEAD)" = .github/workflows/mycel-056-qa.yml
+          test -z "$(git status --porcelain)"
+          echo "Product source $EXPECTED_SOURCE"
+      - name: Available compiler and format hooks
+        run: |
+          rustup toolchain install stable --profile minimal -c rustfmt -c clippy
+          rustc -V
+          cargo fmt --all --check
+      - name: Locked workspace lint
+        run: cargo clippy --locked --workspace --exclude mycel-app --all-targets -- -D warnings
+      - name: Locked workspace tests
+        run: cargo test --locked --workspace --exclude mycel-app
+  windows-integration:
+    if: github.event_name == 'push' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/qa/mycel-0.5.6-native-14c67d8'
+    runs-on: windows-2025
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact product tree and bounded QA file
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^^{tree})" = "$EXPECTED_TREE"
+          test "$(git diff --name-only "$EXPECTED_SOURCE" HEAD)" = .github/workflows/mycel-056-qa.yml
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - name: Prepare MSVC, Perl and LLVM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC C++ toolchain not found' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          foreach ($name in 'INCLUDE','LIB','LIBPATH') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { "$name=$value" >> $env:GITHUB_ENV }
+          }
+          $llvm = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$llvm\libclang.dll")) { throw 'LLVM runtime missing' }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          if (Test-Path 'C:\Strawberry\perl\bin\perl.exe') { 'C:\Strawberry\perl\bin' >> $env:GITHUB_PATH }
+          else { Get-Command perl -ErrorAction Stop | Out-Null }
+      - name: Build frontend and run existing regressions
+        shell: pwsh
+        working-directory: apps/mycel-app
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node voice-check.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node recovery-check.mjs
+      - name: Native app unit/integration tests
+        run: cargo test --locked -p mycel-app --lib -- --test-threads=1
+      - name: Locked native lint
+        run: cargo clippy --locked -p mycel-app --tests -- -D warnings
