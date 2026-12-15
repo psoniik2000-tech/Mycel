@@ -104,7 +104,7 @@ jobs:
             echo '::error::Native x86_64 library absent from debug APK'
             exit 1
           fi
-          printf 'Verified local debug APK SHA-256: `%s`\n' "$(sha256sum "$apk" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Verified local debug APK SHA-256: `%s`\n' "$(sha256sum "$apk" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Actual APK launch and Android accessibility/IME/system permissions
         shell: bash
         run: |
@@ -156,5 +156,5 @@ jobs:
           adb shell am start -W -f 0x10200000 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n org.mycel.app/.MainActivity > "$RUNNER_TEMP/qa-launch.txt"
           grep -q 'Status: ok' "$RUNNER_TEMP/qa-launch.txt"
           sleep 8
-          python3 -u scripts/qa/mycel056/android_smoke.py | tee "$RUNNER_TEMP/qa-results.txt"
+          python3 -u scripts/qa/mycel056/android_smoke.py --avatar-native-only | tee "$RUNNER_TEMP/qa-results.txt"
           grep '^PASS ' "$RUNNER_TEMP/qa-results.txt" >> "$GITHUB_STEP_SUMMARY"

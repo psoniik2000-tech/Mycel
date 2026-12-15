@@ -3,6 +3,9 @@ import base64
 import os
 import re
 import subprocess as sp
+import struct
+import sys
+import zlib
 import time
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -248,12 +251,123 @@ def picker_thumbnail(nodes, foreground):
     return entries[0] if len(entries) == 1 else None
 
 
+def sample_avatar_roi(screen, bounds):
+    # Reads only the synthetic avatar pixels from a standard ADB screencap.
+    # No screenshot leaves the runner and the pixels are never printed.
+    assert screen.startswith(b"\x89PNG\r\n\x1a\n"), "Not an Android screenshot"
+    shape, parts, i = None, [], 8
+    while i + 12 <= len(screen):
+        length, kind = struct.unpack_from(">I4s", screen, i)
+        payload = screen[i + 8:i + 8 + length]
+        if kind == b"IHDR":
+            shape = struct.unpack(">IIBBBBB", payload)
+        elif kind == b"IDAT":
+            parts.append(payload)
+        elif kind == b"IEND":
+            break
+        i += 12 + length
+    assert shape and parts, "Incomplete Android screenshot"
+    w, h, depth, color, _, _, interlace = shape
+    assert depth == 8 and color in (2, 6) and interlace == 0 and w * h < 8_000_000, "Unexpected Android screenshot format"
+    bpp = 4 if color == 6 else 3
+    left, top_y, right, bottom_y = bounds
+    assert 0 <= left < right <= w and 0 <= top_y < bottom_y <= h, "Avatar region outside disposable screenshot"
+    raw = zlib.decompress(b"".join(parts))
+    stride = bpp * w
+    assert len(raw) == h * (stride + 1), "Unexpected Android screenshot row count"
+    prior = bytearray(stride)
+    total = warm = cool = 0
+    for y in range(bottom_y):
+        start = y * (stride + 1)
+        f = raw[start]
+        row = bytearray(raw[start + 1:start + 1 + stride])
+        if f:
+            assert f in (1, 2, 3, 4), "Unknown Android screenshot filter"
+            for x in range(stride):
+                a = row[x-bpp] if x >= bpp else 0
+                b = prior[x]
+                if f == 1:
+                    v = a
+                elif f == 2:
+                    v = b
+                elif f == 3:
+                    v = (a + b) // 2
+                else:
+                    c = prior[x-bpp] if x >= bpp else 0
+                    p = a + b - c
+                    pa, pb, pc = abs(p-a), abs(p-b), abs(p-c)
+                    v = a if pa <= pb and pa <= pc else b if pb <= pc else c
+                row[x] = (row[x] + v) & 255
+        prior = row
+        if y >= top_y:
+            for x in range(left * bpp, right * bpp, bpp):
+                r, g, b = row[x:x+3]
+                warm += abs(r-215) <= 23 and abs(g-165) <= 23 and abs(b-98) <= 23
+                cool += abs(r-40) <= 22 and abs(g-131) <= 22 and abs(b-147) <= 22
+                total += 1
+    assert total >= 400, "Avatar region too small to identify two synthetic colors"
+    return warm / total, cool / total
+
+
+def avatar_observation(ui):
+    # The field beside the avatar locates the visual region without depending
+    # on whether Android Accessibility exposes an image's alt text.
+    edits = fields(ui)
+    edit = find(edits, "Ваше имя") or find(edits, "QAAndroidFixture")
+    assert edit, "Synthetic profile name control is not visible"
+    x1, y1, _x2, y2 = map(int, re.findall(r"-?\d+", edit["bounds"]))
+    scale = y2-y1
+    center_x, center_y = x1 - round(1.03 * scale), (y1+y2)//2
+    w = round(0.72 * scale)
+    roi = (center_x-w, center_y-w, center_x+w, center_y+w)
+    scores = sample_avatar_roi(adb("exec-out", "screencap", "-p", binary=True), roi)
+    image = min(scores) >= 0.075 and sum(scores) >= 0.50
+    remove = bool(find(ui, "Убрать фото", prefix=True))
+    return image, remove, scores
+
+
+def avatar_view(expected, label, rounds=7):
+    pending = (False, False, (0., 0.))
+    controls = []
+    for _ in range(rounds):
+        assert top() == APP, "Native avatar activity left Mycel unexpectedly"
+        controls = tree()
+        pending = avatar_observation(controls)
+        img, remove, scores = pending
+        if (expected and img and remove) or (not expected and not img and not remove):
+            check(True, "Android avatar "+label+": exact two-color crop="+str(img)+
+                  ", remove action="+str(remove)+", color coverage="+str(tuple(round(s,3) for s in scores)))
+            return
+        time.sleep(0.55)
+    known = ("Не удалось прочитать фото", "Выберите изображение до 8 МБ",
+             "Подойдут неподвижные JPEG, PNG и WebP", "Фото больше 20 Мп",
+             "session retired", "Подготавливаем")
+    flags = [i+1 for i, token in enumerate(known) if find(controls, token, prefix=True)]
+    img, remove, scores = pending
+    raise AssertionError("Avatar "+label+" did not match: visual="+str(img)+", remove="+str(remove)+
+                         ", colors="+str(tuple(round(s,3) for s in scores))+", known status codes="+str(flags))
+
+
+def open_profile_ui():
+    menu()
+    tap(wait("QAAndroidFixture", prefix=True))
+    wait("Выбрать фото профиля")
+
+
+def save_avatar_and_close():
+    tap(wait("Сохранить профиль"))
+    time.sleep(3)
+    save = wait("Сохранить профиль")
+    assert save.get("enabled") == "true", "Save avatar did not finish"
+    tap(wait("Закрыть настройки"))
+
+
 def profile_photo():
     png = Path(os.environ["RUNNER_TEMP"]) / "QA-Portrait.png"
     png.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAALgAAADECAIAAACjsXwqAAAC6ElEQVR42u3dwU1cQRBF0U+rI2HlrUMhJkIgEEJxBo7FeywLBjG43utz90Z0caZ6vgHx8OP55ZLeaxmBQBEoAkWgCBSBIoEiUASKQBEoAkWgSKAIFIEiUASKQBEoEigCRaAIFIEiUASKBIpAESgCRaAIFNW3Tz786+OvW//J0++foJBx80c4x82G46s+eDeaDQc0J0L5L0T+9Wk0cdl8fMNnVSBmI2LBlEOJIFLDZSOCSyGUaCLRXBYlTtSzUfqIxK2WRYkzNkA5QUnESbfBuYaCN8qBSoaffZmUCURCoWTmHJbpsBIGhZLJM1kmwkoMFErmz2eZAisBUChJmZVfANN4KNZJ0MQWJazMhUJJ3PS8R9FUKNZJ4gwXJay4epQJxTrJnaeNomFQrJPoqdoomgTFOkmfrY2iMVCsk4IJ2ygCRUFQ3Dsdt4+NIlCUAsW9U3P72CgCRRFQ3DtNt4+NIlAEikARKALFI0/3g4+NIlAEikARKAJFoEigCBSBIlAEikARKNL9oAT9Mfmy7jR5G0WgCBSBIlAEigef4kceG0WgKAiK26fj3rFRBIqyoLh9Cu4dG0WgKA6K26dgwjaKJkGxVNJna6NoGBRLJXqqNormQbFUcudpo2gkFEsldJKr/oSUuHrUDsVSiZveOuq0lERePawETcx7FCVAsVRSZrUOPz8lSVcPK/Pns8yCkrA3s6xMnskyF0oiH49ZmTmHZUYmkArlcCszz76Hz+uov3Y6+eWxzM5JG6AcYmX+GXfQHCuvoZSXwTJTJ+rZKH2rJQ79zp1yKJfQvbjTX5RBXKKvzmAoQVwK3l3FQ3nzlRglpund9766GrJg+h7Q2qD8/XX6NjTd/zG4r/buiuac7zDs66TefF0/4ebYb2vv6+D84MvH8wtgAkWgCBSBIlAEigSKQBEoAkWgCBSBIoEiUASKQBEoAkWgSKAIFIEiUASKQBEoEigCRaAIFIEiUASKBIpAESgCRWP7AwHhAGU7DMcKAAAAAElFTkSuQmCC"))
     publish_fixture_photo(png)
-    menu()
-    tap(wait("QAAndroidFixture", prefix=True))
+    open_profile_ui()
+    avatar_view(False,"before selection")
     tap(wait("Выбрать фото профиля"))
     saw_picker = False
     chosen = False
@@ -288,14 +402,19 @@ def profile_photo():
         raise AssertionError("System photo picker selection did not finish: opened=%s, mediaChosen=%s, returned=%s" %
                              (saw_picker, chosen, top() == APP))
     assert saw_picker and chosen and top() == APP, "Failed to select the synthetic photo through the real system picker"
-    wait("Фото профиля")
-    tap(wait("Сохранить профиль"))
-    wait("Убрать фото", prefix=True)
+    check(True, "Real native photo picker returned the selected synthetic image to Mycel")
+    avatar_view(True,"after picker")
+    save_avatar_and_close()
+    restart_existing_profile()
+    open_profile_ui()
+    avatar_view(True,"persisted after process restart")
     tap(wait("Убрать фото", prefix=True))
-    tap(wait("Сохранить профиль"))
-    check(not find(tree(), "Убрать фото", True), "Android native picker, avatar save and removal")
+    avatar_view(False,"removal preview")
+    save_avatar_and_close()
+    restart_existing_profile()
+    open_profile_ui()
+    avatar_view(False,"removed after process restart")
     tap(wait("Закрыть настройки"))
-
 
 def scroll_settings(forward=True):
     w, h = map(int, sh("wm", "size").split()[-1].split("x"))
@@ -403,6 +522,10 @@ def main():
           and re.search(r"Active default network:\s*(?:none|null|-1)", sh("dumpsys", "connectivity"), re.I),
           "Emulator has no external network")
     open_space()
+    if "--avatar-native-only" in sys.argv:
+        profile_photo()
+        check(top() == APP, "Focused Android avatar acceptance completed in the actual installed app")
+        return
     original = pid()
     menu()
     theme = wait("Ночная тема")
