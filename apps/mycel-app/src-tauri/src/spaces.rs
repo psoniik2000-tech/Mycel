@@ -13,6 +13,15 @@ pub struct Space {
     /// Imported history without its original MLS group; it must remain read-only.
     #[serde(default, rename = "archiveOnly")]
     pub archive_only: bool,
+    /// Personal profile under which this group was created or joined. Legacy
+    /// groups did not record that association; None leaves them separately
+    /// openable from the account picker, never guessed into a profile.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "profileOwner"
+    )]
+    pub profile_owner: Option<String>,
     /// Chats without notifications on this device (the UI's chat ids).
     #[serde(default)]
     pub muted: Vec<String>,
@@ -95,6 +104,7 @@ impl List {
                         id: "main".into(),
                         name: "Моё пространство".into(),
                         archive_only: false,
+                        profile_owner: None,
                         muted: vec![],
                         pinned: vec![],
                         archived: vec![],
@@ -119,6 +129,31 @@ impl List {
 
     pub fn space(&self, id: &str) -> Option<&Space> {
         self.spaces.iter().find(|s| s.id == id)
+    }
+
+    pub fn profile(&self, id: &str) -> Option<&str> {
+        let space = self.space(id)?;
+        if space.archive_only {
+            return None;
+        }
+        if space.name == "Личные чаты" {
+            return Some(&space.id);
+        }
+        let p = self.space(space.profile_owner.as_deref()?)?;
+        (p.name == "Личные чаты" && !p.archive_only).then_some(p.id.as_str())
+    }
+
+    /// Auto-open or forward only within the same account. Explicitly opening
+    /// another local space remains available from the account picker.
+    pub fn same_profile(&self, a: &str, b: &str) -> bool {
+        match (self.profile(a), self.profile(b)) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => [a, b].iter().all(|id| {
+                self.space(id)
+                    .is_some_and(|s| !s.archive_only && s.profile_owner.is_none())
+            }),
+            _ => false,
+        }
     }
 
     pub fn muted(&self, space: &str, chat: &str) -> bool {
@@ -205,6 +240,38 @@ impl List {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_profile_list_keeps_identity_last_space_and_unassigned_groups() {
+        let old = r#"{"last":"a","n0":false,"spaces":[
+            {"id":"a","name":"Личные чаты","muted":["1011"],"pinned":["1112"]},
+            {"id":"b","name":"Личные чаты","archived":["2022"]},
+            {"id":"legacy","name":"Неизвестный прежний владелец"},
+            {"id":"archive","name":"Личные чаты","archiveOnly":true}
+        ]}"#;
+        let mut records: List = serde_json::from_str(old).unwrap();
+        assert_eq!(records.last.as_deref(), Some("a"));
+        assert_eq!(records.profile("a"), Some("a"));
+        assert_eq!(records.profile("b"), Some("b"));
+        assert_eq!(records.profile("legacy"), None);
+        assert_eq!(records.profile("archive"), None);
+        assert!(records.muted("a", "1011"));
+        assert!(!records.muted("b", "1011"));
+        assert!(!records.same_profile("a", "b"));
+        assert!(!records.same_profile("a", "legacy"));
+        // Old groups stay in the explicit picker; their owner is not guessed.
+        assert!(records.space("legacy").is_some());
+        let new: Space =
+            serde_json::from_str(r#"{"id":"new","name":"New Group","profileOwner":"b"}"#).unwrap();
+        records.spaces.push(new);
+        let reloaded: List =
+            serde_json::from_slice(&serde_json::to_vec(&records).unwrap()).unwrap();
+        assert!(reloaded.same_profile("b", "new"));
+        assert!(!reloaded.same_profile("a", "new"));
+        assert_eq!(reloaded.space("a").unwrap().pinned, ["1112"]);
+        assert_eq!(reloaded.space("b").unwrap().archived, ["2022"]);
+        assert!(!reloaded.same_profile("archive", "legacy"));
+    }
 
     #[test]
     fn moves_old_data_into_main_and_drops_orphans() {

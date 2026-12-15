@@ -191,6 +191,13 @@ pub enum EventBody {
     VoicePlayed {
         target: EventId,
     },
+    /// A compact profile photo, sent like Profile to this user's encrypted
+    /// conversations. A missing image removes it. Re-sends retain the original
+    /// timestamp so an older device cannot resurrect a previous photo.
+    ProfilePhoto {
+        changed_ms: u64,
+        image: Option<Vec<u8>>,
+    },
 }
 
 /// A sticker is a `Text` whose text is its emoji and whose first mention is this tag plus the id

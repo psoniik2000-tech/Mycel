@@ -244,7 +244,18 @@ impl Node {
 
     /// A setting our other devices share (the app's own keys, e.g. "muted"); the later change wins.
     pub fn set_setting(&self, key: &str, value: Vec<u8>) -> Result<()> {
-        self.st.lock().unwrap().put_setting(key, now_ms()?, value)?;
+        let changed = {
+            let st = self.st.lock().unwrap();
+            if st.setting(key)?.as_ref() == Some(&value) {
+                false
+            } else {
+                st.put_setting(key, now_ms()?, value)?;
+                true
+            }
+        };
+        if !changed {
+            return Ok(());
+        }
         self.send_presence();
         Ok(())
     }
@@ -307,7 +318,8 @@ impl Node {
             Ok(out) => {
                 for (addr, msg) in out {
                     let net = self.net.clone();
-                    tokio::spawn(async move { net.send(addr, &msg).await });
+                    self.runtime
+                        .spawn(async move { net.send(addr, &msg).await });
                 }
             }
             Err(e) => eprintln!("mycel: presence failed: {e}"),

@@ -205,6 +205,15 @@ impl App {
         self.0.lock().unwrap().as_ref().is_some_and(|o| o.id == id)
     }
 
+    fn node_in(&self, id: &str) -> R<Arc<Node>> {
+        let (node, current) = self.open()?;
+        if current == id {
+            Ok(node)
+        } else {
+            Err("session retired".into())
+        }
+    }
+
     /// Closes the open node, if any; one in a call moves to the background slot instead.
     async fn close(&self) {
         let Some(o) = self.0.lock().unwrap().take() else {
@@ -971,6 +980,7 @@ struct CallSignal {
 /// `typing` event for the UI: someone is typing (`voice`: recording) in `chat`.
 #[derive(Serialize, Clone)]
 struct TypingSignal {
+    space: String,
     chat: String,
     author: String,
     voice: bool,
@@ -1016,6 +1026,8 @@ struct SpaceRow {
     remembered: bool,
     #[serde(rename = "archiveOnly")]
     archive_only: bool,
+    #[serde(rename = "profileOwner")]
+    profile_owner: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1028,6 +1040,8 @@ struct Member {
     /// From the member's profile; None until they set one.
     name: Option<String>,
     avatar: String,
+    #[serde(rename = "photoRevision")]
+    photo_revision: Option<String>,
     color: Option<u8>,
     /// "direct" / "relay" / None (no connection right now).
     link: Option<&'static str>,
@@ -1542,6 +1556,7 @@ async fn status(app: AppHandle, st: State<'_, App>) -> R<Status> {
                     || (current.as_deref() == Some(s.id.as_str()) && archive_only),
                 id: s.id,
                 name: s.name,
+                profile_owner: s.profile_owner,
             })
             .collect(),
         last: list.last,
@@ -1597,6 +1612,7 @@ async fn unlock(
                 id: id.clone(),
                 name: name.trim().to_string(),
                 archive_only: false,
+                profile_owner: None,
                 muted: vec![],
                 pinned: vec![],
                 archived: vec![],
@@ -1774,41 +1790,65 @@ async fn unlock(
         Arc::downgrade(&node),
         space.clone(),
     ));
-    let (mut stored, app2, node2) = (node.stored_events(), app.clone(), node.clone());
+    let (mut stored, app2, weak, owner) = (
+        node.stored_events(),
+        app.clone(),
+        Arc::downgrade(&node),
+        space.clone(),
+    );
     tauri::async_runtime::spawn(async move {
         while stored.changed().await.is_ok() {
+            let Some(node) = weak.upgrade() else { break };
             #[cfg(target_os = "android")]
             let app2 = android_app().unwrap_or_else(|| app2.clone());
+            if !app2.state::<App>().is_open(&owner) {
+                break;
+            }
             let chat = *stored.borrow_and_update();
-            let _ = app2.emit("status", statuses(&node2, &chat));
+            let _ = app2.emit("status", (&owner, statuses(&node, &chat)));
         }
     });
-    let (mut updated, app2) = (node.history_updates(), app.clone());
+    let (mut updated, app2, owner) = (node.history_updates(), app.clone(), space.clone());
     tauri::async_runtime::spawn(async move {
         while updated.changed().await.is_ok() {
             #[cfg(target_os = "android")]
             let app2 = android_app().unwrap_or_else(|| app2.clone());
-            let _ = app2.emit("history-changed", ());
+            if !app2.state::<App>().is_open(&owner) {
+                break;
+            }
+            let _ = app2.emit("history-changed", &owner);
         }
     });
-    let (mut typing, app2, node2) = (node.typing_events(), app.clone(), node.clone());
+    let (mut typing, app2, weak, owner) = (
+        node.typing_events(),
+        app.clone(),
+        Arc::downgrade(&node),
+        space.clone(),
+    );
     tauri::async_runtime::spawn(async move {
         while let Some(t) = typing.recv().await {
+            let Some(node) = weak.upgrade() else { break };
             #[cfg(target_os = "android")]
             let app2 = android_app().unwrap_or_else(|| app2.clone());
+            if !app2.state::<App>().is_open(&owner) {
+                break;
+            }
             let _ = app2.emit(
                 "typing",
                 TypingSignal {
+                    space: owner.clone(),
                     chat: chat_id(&t.chat),
-                    author: who(&node2, &t.from),
+                    author: who(&node, &t.from),
                     voice: t.voice,
                     done: false,
                 },
             );
         }
     });
+    let weak = Arc::downgrade(&node);
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
+            let Some(node) = weak.upgrade() else { break };
             #[cfg(target_os = "android")]
             let app = android_app().unwrap_or_else(|| app.clone());
             // Another space was opened since: its own loop reports; this one (in a call) only
@@ -1842,7 +1882,17 @@ async fn unlock(
                 && !st.call_node().is_ok_and(|n| n.call_id().is_some())
                 && !node.call_busy().await
                 && !st.call_node().is_ok_and(|n| n.call_id().is_some());
+            // Preserve background alerts for a call in another group of
+            // this profile, but do not display the retired account's preview
+            // if a switch occurred while evaluating a call offer.
+            let owns_preview = is(st.node())
+                || (is(st.call_node())
+                    && st.open().is_ok_and(|(_, active)| {
+                        spaces::List::load(&root)
+                            .is_ok_and(|list| list.same_profile(&space, &active))
+                    }));
             if (!offer || ring)
+                && owns_preview
                 && let Some((who, text)) = note(&node, &ev, &chat)
                 && (!spaces::List::arrived(&root, &space, &chat_id(&chat))
                     || (!cfg!(windows) && node.mentions_me(&ev)))
@@ -1888,6 +1938,7 @@ async fn unlock(
                 let _ = app.emit(
                     "typing",
                     TypingSignal {
+                        space: space.clone(),
                         chat: chat_id(&chat),
                         author: who(&node, &ev.author_device),
                         voice: false,
@@ -1898,10 +1949,10 @@ async fn unlock(
             // The UI reloads on `message` / `changed` (payload: the chat); receipts only move the ticks.
             let _ = match ev.body.msg() {
                 EventBody::Text { .. } | EventBody::Media { .. } | EventBody::Poll { .. } => {
-                    app.emit("message", chat_id(&chat))
+                    app.emit("message", (&space, chat_id(&chat)))
                 }
-                EventBody::Receipt { .. } => app.emit("status", statuses(&node, &chat)),
-                _ => app.emit("changed", chat_id(&chat)),
+                EventBody::Receipt { .. } => app.emit("status", (&space, statuses(&node, &chat))),
+                _ => app.emit("changed", (&space, chat_id(&chat))),
             };
         }
     });
@@ -2399,15 +2450,36 @@ fn set_muted(app: AppHandle, st: State<App>, chat: String, on: bool) -> R<()> {
 
 /// Theme and accent shared with our other devices ("theme accent"); the later change wins.
 #[tauri::command]
-fn set_look(st: State<App>, v: String) -> R<()> {
-    let (n, _) = st.open()?;
-    n.set_setting("look", v.into_bytes()).map_err(err)
+async fn set_look(st: State<'_, App>, space: String, v: String) -> R<()> {
+    let valid = v.split_once(' ').is_some_and(|(theme, accent)| {
+        ["light", "dark", "system", "amoled"].contains(&theme)
+            && ["amber", "blue", "green", "red", "purple", "pink"].contains(&accent)
+    });
+    if !valid {
+        return Err("invalid appearance".into());
+    }
+    let _owner = session::ACCESS.foreground().await;
+    let (n, current) = st.open()?;
+    if current != space {
+        return Err("session retired".into());
+    }
+    // Do not block the WebView's command thread on encrypted storage or on
+    // the presence fan-out to every connected peer.
+    tokio::task::spawn_blocking(move || n.set_setting("look", v.into_bytes()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
 }
 
 #[tauri::command]
-fn get_look(st: State<App>) -> R<Option<String>> {
-    let (n, _) = st.open()?;
-    Ok(n.setting("look").and_then(|m| String::from_utf8(m).ok()))
+async fn get_look(st: State<'_, App>, space: String) -> R<Option<String>> {
+    let (n, current) = st.open()?;
+    if current != space {
+        return Err("session retired".into());
+    }
+    tokio::task::spawn_blocking(move || n.setting("look").and_then(|m| String::from_utf8(m).ok()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Pinned and archived chats of the list, on this device only, like `set_muted`.
@@ -2435,15 +2507,22 @@ fn set_archived(app: AppHandle, st: State<App>, chat: String, on: bool) -> R<()>
 /// «Удалить чат»: erases it here and leaves it out of the list until a new message;
 /// `contact` also removes the person from «Люди».
 #[tauri::command]
-async fn delete_chat(app: AppHandle, st: State<'_, App>, chat: String, contact: bool) -> R<()> {
-    let (n, space) = &st.open()?;
+async fn delete_chat(
+    app: AppHandle,
+    st: State<'_, App>,
+    space: String,
+    chat: String,
+    contact: bool,
+) -> R<()> {
+    let _session = session::ACCESS.foreground().await;
+    let n = &st.node_in(&space)?;
     let c = chat_of(n, &chat)?;
     n.delete_chat(&c).map_err(err)?;
     if let Some(peer) = c.filter(|_| contact) {
         n.forget_contact(&peer).map_err(err)?;
     }
     spaces::List::edit(&data_dir(&app)?, |l| {
-        if let Some(s) = l.spaces.iter_mut().find(|s| s.id == *space) {
+        if let Some(s) = l.spaces.iter_mut().find(|s| s.id == space) {
             s.pinned.retain(|c| *c != chat);
             s.hidden.retain(|c| *c != chat);
             s.removed.retain(|c| *c != chat);
@@ -2478,18 +2557,111 @@ async fn open_dm(app: AppHandle, st: State<'_, App>, peer: String) -> R<()> {
     .map_err(|e| e.to_string())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", content = "bytes", rename_all = "lowercase")]
+enum PhotoChange {
+    Set(Vec<u8>),
+    Remove,
+}
+
 #[tauri::command]
-async fn set_profile(st: State<'_, App>, name: String, avatar: String, color: u8) -> R<()> {
-    st.node()?
-        .set_profile(&name, &avatar, color)
-        .map(|_| ())
-        .map_err(err)
+async fn set_profile(
+    st: State<'_, App>,
+    space: String,
+    name: String,
+    avatar: String,
+    color: u8,
+    photo: Option<PhotoChange>,
+) -> R<()> {
+    let image = match photo {
+        Some(PhotoChange::Set(bytes)) => {
+            mycel_media::validate_avatar_thumb(&bytes).map_err(err)?;
+            Some(Some(bytes))
+        }
+        Some(PhotoChange::Remove) => Some(None),
+        None => None,
+    };
+    let _session = session::ACCESS.foreground().await;
+    let n = st.node_in(&space)?;
+    n.set_profile(&name, &avatar, color).map_err(err)?;
+    if let Some(image) = image {
+        n.set_profile_photo(image).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Native decoder, used for the actual selected file on desktop and Android.
+/// Never write the original, and don't accept an arbitrary file path from JS.
+#[tauri::command]
+async fn prepare_avatar(
+    st: State<'_, App>,
+    request: tauri::ipc::Request<'_>,
+) -> R<tauri::ipc::Response> {
+    let space = request
+        .headers()
+        .get("space")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("session retired")?;
+    drop(st.node_in(space)?);
+    let bytes = body(&request)?;
+    if bytes.is_empty() || bytes.len() > mycel_media::MAX_AVATAR_INPUT {
+        return Err("Выберите изображение до 8 МБ".into());
+    }
+    let bytes = bytes.into_owned();
+    let data = tokio::task::spawn_blocking(move || mycel_media::avatar_thumb(&bytes))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)?;
+    drop(st.node_in(space)?);
+    Ok(tauri::ipc::Response::new(data))
+}
+
+#[tauri::command]
+async fn profile_avatar(
+    st: State<'_, App>,
+    space: String,
+    member: String,
+    revision: String,
+) -> R<tauri::ipc::Response> {
+    if member.len() != 8
+        || revision.len() != 64
+        || !member
+            .bytes()
+            .chain(revision.bytes())
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("unknown avatar".into());
+    }
+    let n = st.node_in(&space)?;
+    let mut people = n.members();
+    people.push(n.account());
+    people.extend(n.contacts().map_err(err)?);
+    let mut matches: Vec<_> = people
+        .iter()
+        .map(|d| n.account_of(d))
+        .filter(|d| short(d) == member)
+        .collect();
+    matches.sort_unstable();
+    matches.dedup();
+    let [account] = matches.as_slice() else {
+        return Err("unknown avatar".into());
+    };
+    let bytes = n
+        .profile_photo_bytes(account, &revision)
+        .map_err(err)?
+        .ok_or("unknown avatar")?;
+    if !st.is_open(&space) {
+        return Err("session retired".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
 /// Returns the new event's id (the UI swaps its pending bubble for it).
+#[allow(clippy::too_many_arguments)]
 async fn send(
     st: State<'_, App>,
+    space: String,
     chat: String,
     text: String,
     reply_to: Option<String>,
@@ -2498,7 +2670,7 @@ async fn send(
     preview: Option<bool>,
 ) -> R<String> {
     do_send(
-        &st.node()?,
+        &st.node_in(&space)?,
         chat,
         text,
         reply_to,
@@ -2609,7 +2781,7 @@ async fn scheduled_loop(app: AppHandle, node: std::sync::Weak<Node>, space: Stri
             // Not lost: the chat may be gone or the node closing; retried on the next round.
             let _ = sched_edit(&n, |v| v.extend(failed));
         }
-        let _ = app.emit("scheduled-changed", ());
+        let _ = app.emit("scheduled-changed", &space);
         drop(n);
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
     }
@@ -2935,13 +3107,14 @@ fn video_prepare(from: &Path, to: &Path, poster: &Path) -> Result<String, String
 #[tauri::command]
 async fn send_files(
     st: State<'_, App>,
+    space: String,
     chat: String,
     paths: Vec<String>,
     original: bool,
     caption: String,
     sticker: Option<bool>,
 ) -> R<String> {
-    let n = &st.node()?;
+    let n = &st.node_in(&space)?;
     let chat = &chat_of(n, &chat)?;
     let mut files = vec![];
     let sent = async {
@@ -2960,6 +3133,9 @@ async fn send_files(
         let mut caption = Some(caption.trim().to_owned()).filter(|c| !c.is_empty());
         let (mut album, mut last) = (String::new(), None);
         for (i, f) in files.iter().enumerate() {
+            if !st.is_open(&space) {
+                return Err("session retired".into());
+            }
             let mut meta = f.meta.clone();
             // A lone item (one picked, or the 11th) is not an album.
             if i < media && media.min(i / 10 * 10 + 10) - i / 10 * 10 > 1 {
@@ -3002,7 +3178,12 @@ fn set_notification_sound(app: AppHandle, enabled: bool) {
 }
 
 #[tauri::command]
-fn set_open_chat(app: AppHandle, chat: String) {
+fn set_open_chat(app: AppHandle, st: State<App>, space: String, chat: String) {
+    if !st.is_open(&space)
+        || (!chat.is_empty() && chat.split_once('/').is_none_or(|(s, _)| s != space))
+    {
+        return;
+    }
     #[cfg(windows)]
     if !chat.is_empty() {
         windows_notifications::dismiss(&app, chat.clone(), None);
@@ -3040,12 +3221,12 @@ async fn privacy(st: State<'_, App>) -> R<Privacy> {
 
 #[tauri::command]
 async fn set_privacy(app: AppHandle, st: State<'_, App>, privacy: Privacy) -> R<()> {
-    let n = st.node()?;
+    let (n, space) = st.open()?;
     let refresh = n.privacy().read_receipts != privacy.read_receipts;
     n.set_privacy(privacy).map_err(err)?;
     if refresh {
         // Hide existing DM confirmations now, rather than waiting for the next message.
-        let _ = app.emit("history-changed", ());
+        let _ = app.emit("history-changed", &space);
     }
     Ok(())
 }
@@ -3133,7 +3314,6 @@ fn my_sticker_remove(app: AppHandle, path: String) -> R<()> {
 /// A recording from the WebView (raw body); headers: chat, kind (voice|videonote), mime, duration, wave (csv).
 #[tauri::command]
 async fn send_rec(st: State<'_, App>, request: tauri::ipc::Request<'_>) -> R<String> {
-    let n = &st.node()?;
     let data = &body(&request)?;
     let h = |k: &str| {
         request
@@ -3143,6 +3323,7 @@ async fn send_rec(st: State<'_, App>, request: tauri::ipc::Request<'_>) -> R<Str
             .unwrap_or("")
             .to_string()
     };
+    let n = &st.node_in(&h("space"))?;
     let kind = if h("kind") == "videonote" {
         MediaKind::VideoNote
     } else {
@@ -3171,23 +3352,25 @@ async fn send_rec(st: State<'_, App>, request: tauri::ipc::Request<'_>) -> R<Str
 
 #[derive(Serialize, Clone)]
 struct Progress {
+    space: String,
     id: String,
     done: u64,
 }
 
 /// Downloads (resuming) and decrypts a media message; emits `progress`; returns the file path.
 #[tauri::command]
-async fn fetch_media(app: AppHandle, st: State<'_, App>, id: String) -> R<String> {
-    let n = &st.node()?;
+async fn fetch_media(app: AppHandle, st: State<'_, App>, space: String, id: String) -> R<String> {
+    let n = &st.node_in(&space)?;
     let (ev, b) = find_media(n, &id)?;
     let mut last = 0;
     n.fetch(&b, ev.author_device, |done| {
         // ~1% steps keep the IPC quiet.
-        if done - last > b.size / 100 {
+        if done.saturating_sub(last) > b.size / 100 && st.is_open(&space) {
             last = done;
             let _ = app.emit(
                 "progress",
                 Progress {
+                    space: space.clone(),
                     id: id.clone(),
                     done,
                 },
@@ -3196,6 +3379,10 @@ async fn fetch_media(app: AppHandle, st: State<'_, App>, id: String) -> R<String
     })
     .await
     .map_err(err)?;
+    let _session = session::ACCESS.foreground().await;
+    if !st.is_open(&space) {
+        return Err("session retired".into());
+    }
     let p = n.media_path(&b).await.map_err(err)?;
     Ok(p.display().to_string())
 }
@@ -3690,6 +3877,7 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
                 admin: admins.contains(m) || (*m == me && admins.contains(&n.device_id())),
                 owner: Some(if *m == me { n.device_id() } else { *m }) == owner,
                 avatar: p.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
+                photo_revision: n.profile_photo_revision(m).ok().flatten(),
                 color: p.as_ref().map(|p| p.2),
                 name: p.map(|p| p.0).or_else(|| n.directory_contact_name(m)),
             }
@@ -4036,6 +4224,7 @@ async fn restore_backup(app: AppHandle, path: String, password: String, phrase: 
                     id: id.clone(),
                     name: name.into(),
                     archive_only: !full,
+                    profile_owner: None,
                     muted: vec![],
                     pinned: vec![],
                     archived: vec![],
@@ -4380,6 +4569,8 @@ pub fn run() {
             set_admin,
             delete_chat,
             set_profile,
+            prepare_avatar,
+            profile_avatar,
             send,
             edit,
             delete,

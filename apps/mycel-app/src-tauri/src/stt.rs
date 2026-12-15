@@ -6,7 +6,7 @@ use crate::{App, R, data_dir, err};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// A file under `stt/`: name, URL, SHA-256, size. Whisper models as in the git-lfs pointers of
 /// huggingface.co/ggerganov/whisper.cpp; Vosk 0.54 (zipformer transducer, Russian, Apache-2.0,
@@ -161,15 +161,25 @@ pub fn stt_delete(app: AppHandle) -> R<()> {
 
 /// The saved text of a message, if it was recognised before.
 #[tauri::command]
-pub fn transcript(st: State<'_, App>, id: String) -> R<Option<String>> {
-    st.node()?.transcript(&id).map_err(err)
+pub fn transcript(st: State<'_, App>, space: String, id: String) -> R<Option<String>> {
+    st.node_in(&space)?.transcript(&id).map_err(err)
 }
 
 /// The decrypted media file (`…/view/…`) as raw bytes for decoding: no asset-protocol/CORS in the way.
 #[tauri::command(async)]
-pub fn read_media(path: String) -> R<tauri::ipc::Response> {
-    let p = Path::new(&path);
-    if p.parent().and_then(|d| d.file_name()) != Some("view".as_ref()) {
+pub fn read_media(
+    app: AppHandle,
+    st: State<'_, App>,
+    space: String,
+    path: String,
+) -> R<tauri::ipc::Response> {
+    drop(st.node_in(&space)?);
+    let allowed = crate::spaces::dir(&crate::data_dir(&app)?, &space)
+        .join("view")
+        .canonicalize()
+        .map_err(es)?;
+    let p = Path::new(&path).canonicalize().map_err(es)?;
+    if p.parent() != Some(allowed.as_path()) {
         return Err("not a media file".into());
     }
     Ok(tauri::ipc::Response::new(std::fs::read(p).map_err(es)?))
@@ -183,8 +193,9 @@ pub async fn transcribe(
     st: State<'_, App>,
     request: tauri::ipc::Request<'_>,
 ) -> R<String> {
-    let n = st.node()?;
     let h = |k| request.headers().get(k).and_then(|v| v.to_str().ok());
+    let space = h("space").ok_or("session retired")?.to_owned();
+    let n = st.node_in(&space)?;
     let id = h("id").ok_or("no id")?.to_string();
     let (dir, model) = (dir(&app)?, h("model").unwrap_or("").to_string());
     let pcm: Vec<f32> = crate::body(&request)?
@@ -200,7 +211,9 @@ pub async fn transcribe(
             text: text.trim().into(),
             pct,
         };
-        let _ = emit.emit("stt-segment", s);
+        if emit.state::<App>().is_open(&space) {
+            let _ = emit.emit("stt-segment", (&space, s));
+        }
     };
     let text = tauri::async_runtime::spawn_blocking(move || run(&dir, &model, &pcm, progress))
         .await

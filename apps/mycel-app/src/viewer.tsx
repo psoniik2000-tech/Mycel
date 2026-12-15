@@ -13,27 +13,40 @@ type Point = { x: number; y: number };
 
 // Open full-screen layers, the top one last. One listener, added at import: window listeners run in
 // the order added (capture or not), so only the first can keep Back from what lies under a layer.
-const layers: (() => void)[] = [];
+type BackLayer = { onClose: () => void; onBack?: () => boolean; closing: boolean };
+const layers: BackLayer[] = [];
 let silent = 0; // history entries still to take back for layers already gone
 addEventListener("popstate", (e) => {
-  const top = silent ? (silent--, () => {}) : layers.pop();
-  if (top) e.stopImmediatePropagation(), top();
+  if (silent) {
+    silent--;
+    e.stopImmediatePropagation();
+    return;
+  }
+  const top = layers.pop();
+  if (!top) return;
+  e.stopImmediatePropagation();
+  // A hierarchical dialog may handle Back without closing. The browser has
+  // already popped its entry, so replace that one layer, not the full stack.
+  if (!top.closing && top.onBack?.()) {
+    history.pushState(null, "");
+    layers.push(top);
+  } else top.onClose();
 }, true);
 
 /** For a full-screen layer: Android's Back (history) closes it. Returns close(). */
-export function useBack(onClose: () => void): () => void {
-  let closing = false;
+export function useBack(onClose: () => void, onBack?: () => boolean): () => void {
+  const layer = { onClose, onBack, closing: false };
   const close = () => {
-    if (!closing) history.back();
-    closing = true;
+    if (!layer.closing) history.back();
+    layer.closing = true;
   };
   onMount(() => {
     (document.activeElement as HTMLElement | null)?.blur(); // Enter must not reach the field underneath
     history.pushState(null, "");
-    layers.push(onClose);
+    layers.push(layer);
   });
   onCleanup(() => {
-    const i = layers.indexOf(onClose);
+    const i = layers.indexOf(layer);
     if (i < 0) return; // Back closed it
     // Removed some other way (the chat changed, the call ended): still take our history entry back, silently.
     layers.splice(i, 1);

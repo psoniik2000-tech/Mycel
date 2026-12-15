@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, XChaCha20Poly1305};
-use image::{DynamicImage, ImageDecoder, ImageReader, imageops::FilterType};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, imageops::FilterType};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -147,6 +147,78 @@ pub fn thumb(bytes: &[u8]) -> Result<Vec<u8>> {
     )
 }
 
+pub const MAX_AVATAR_INPUT: usize = 8 * 1024 * 1024;
+pub const MAX_AVATAR_THUMB: usize = 18 * 1024;
+const AVATAR_SIZE: u32 = 160;
+
+/// Normalize a chosen picture before it reaches a chat or a database. A
+/// centered square, upright, EXIF/GPS stripped, never SVG or an animation.
+pub fn avatar_thumb(bytes: &[u8]) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        !bytes.is_empty() && bytes.len() <= MAX_AVATAR_INPUT,
+        "Выберите изображение до 8 МБ"
+    );
+    let format = image::guess_format(bytes).map_err(|_| anyhow!("Не удалось прочитать фото"))?;
+    anyhow::ensure!(
+        matches!(
+            format,
+            ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
+        ) && !animated(bytes),
+        "Подойдут неподвижные JPEG, PNG и WebP"
+    );
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8_192);
+    limits.max_image_height = Some(8_192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    anyhow::ensure!(
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 20_000_000,
+        "Фото больше 20 Мп. Выберите уменьшенную копию"
+    );
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let rgba = image
+        .resize_to_fill(AVATAR_SIZE, AVATAR_SIZE, FilterType::Lanczos3)
+        .to_rgba8();
+    let encoder = webp::Encoder::from_rgba(rgba.as_raw(), AVATAR_SIZE, AVATAR_SIZE);
+    for quality in [82.0, 68.0, 52.0, 38.0] {
+        let data = encoder.encode(quality).to_vec();
+        if data.len() <= MAX_AVATAR_THUMB {
+            return Ok(data);
+        }
+    }
+    anyhow::bail!("Фото не удалось уменьшить. Выберите другое изображение")
+}
+
+/// Validation for the compact binary profile event. Don't let a peer supply
+/// arbitrary formats, URLs, animation, original photos, or a huge decode.
+pub fn validate_avatar_thumb(bytes: &[u8]) -> Result<()> {
+    anyhow::ensure!(
+        !bytes.is_empty()
+            && bytes.len() <= MAX_AVATAR_THUMB
+            && image::guess_format(bytes)? == ImageFormat::WebP
+            && !animated(bytes),
+        "invalid avatar thumbnail"
+    );
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::WebP);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(AVATAR_SIZE);
+    limits.max_image_height = Some(AVATAR_SIZE);
+    limits.max_alloc = Some(1024 * 1024);
+    reader.limits(limits);
+    let decoder = reader.into_decoder()?;
+    anyhow::ensure!(
+        decoder.dimensions() == (AVATAR_SIZE, AVATAR_SIZE),
+        "invalid avatar size"
+    );
+    DynamicImage::from_decoder(decoder)?;
+    Ok(())
+}
+
 fn blurhash_of(img: &DynamicImage) -> Result<String> {
     let small = img.thumbnail(32, 32).to_rgba8();
     blurhash::encode(4, 3, small.width(), small.height(), small.as_raw())
@@ -257,5 +329,49 @@ mod tests {
         assert!(!animated(&st));
         assert_eq!(image::load_from_memory(&st).unwrap().width(), 512);
         assert!(!animated(&photo(&src).unwrap().webp));
+    }
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+
+    fn format(format: ImageFormat) -> Vec<u8> {
+        let image = DynamicImage::ImageRgb8(ImageBuffer::from_fn(480, 240, |x, _| {
+            if x < 120 {
+                Rgb([245, 5, 0])
+            } else if x >= 360 {
+                Rgb([255, 245, 0])
+            } else {
+                Rgb([11, 76, 207])
+            }
+        }));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut buf, format).unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn portraits_square_without_surplus_source_data() {
+        for typ in [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP] {
+            let src = format(typ);
+            let raw = avatar_thumb(&src).unwrap();
+            validate_avatar_thumb(&raw).unwrap();
+            assert!(raw.len() <= MAX_AVATAR_THUMB);
+            let pix = image::load_from_memory(&raw).unwrap().to_rgb8();
+            assert_eq!(pix.dimensions(), (160, 160));
+            let [r, g, b] = pix.get_pixel(65, 78).0;
+            assert!(r < 30 && g > 60 && b > 180);
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_or_oversized_avatars() {
+        assert!(avatar_thumb(b"").is_err());
+        assert!(avatar_thumb(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_err());
+        assert!(avatar_thumb(&vec![0; MAX_AVATAR_INPUT + 1]).is_err());
+        assert!(validate_avatar_thumb(&format(ImageFormat::Png)).is_err());
+        assert!(validate_avatar_thumb(&format(ImageFormat::WebP)).is_err());
     }
 }

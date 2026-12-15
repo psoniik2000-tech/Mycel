@@ -23,14 +23,49 @@ export type Media = {
 };
 
 const [progress, setProgress] = createSignal<Record<string, number>>({});
-listen<{ id: string; done: number }>("progress", (e) => setProgress((p) => ({ ...p, [e.payload.id]: e.payload.done })));
-
-// One download per message at a time: its bubble and the viewer may both ask.
-const running: Record<string, Promise<string> | undefined> = {};
-// Paths got since the history was loaded.
-const got: Record<string, string | undefined> = {};
-const download = (id: string) =>
-  (running[id] ??= invoke<string>("fetch_media", { id }).then((p) => (got[id] = p)).finally(() => delete running[id]));
+let mediaScope = "";
+let mediaEpoch = 0;
+// One download per message and session: the bubble and viewer may both ask.
+const running = new Map<string, Promise<string>>();
+const cached = new Map<string, string>();
+export const setMediaScope = (space: string) => {
+  if (mediaScope === space) return;
+  mediaScope = space;
+  mediaEpoch++;
+  running.clear();
+  cached.clear();
+  setProgress({});
+  setSttLive(null);
+  setSttPct(null);
+};
+listen<{ space: string; id: string; done: number }>("progress", ({ payload }) => {
+  if (mediaScope === payload.space && running.has(payload.id))
+    setProgress((p) => ({ ...p, [payload.id]: payload.done }));
+});
+const download = (space: string, id: string) => {
+  if (!space || space !== mediaScope) return Promise.reject("session retired");
+  const pending = running.get(id);
+  if (pending) return pending;
+  const epoch = mediaEpoch;
+  const task = invoke<string>("fetch_media", { id, space }).then((p) => {
+    if (epoch !== mediaEpoch) throw "session retired";
+    cached.delete(id);
+    cached.set(id, p);
+    if (cached.size > 128) cached.delete(cached.keys().next().value!);
+    return p;
+  }).finally(() => {
+    if (epoch !== mediaEpoch) return;
+    running.delete(id);
+    setProgress((values) => {
+      if (!(id in values)) return values;
+      const next = { ...values };
+      delete next[id];
+      return next;
+    });
+  });
+  running.set(id, task);
+  return task;
+};
 
 const android = /Android/.test(navigator.userAgent);
 
@@ -53,15 +88,19 @@ export const label = (m: Media) =>
   ({ file: `📎 ${m.name ?? "Файл"}`, photo: m.mime.endsWith(";sticker") ? "Стикер" : m.mime.startsWith("image/gif") ? "🖼 GIF" : "🖼 Фото", video: "🎬 Видео", voice: "🎤 Голосовое" + (m.duration_ms ? " · " + clock(m.duration_ms) : ""), videonote: "📹 Видеосообщение" })[m.kind];
 
 function blurUrl(hash: string, w: number, h: number) {
-  const cw = 32, ch = Math.max(1, Math.round((32 * h) / w));
+  const fit = Math.max(w, h);
+  const cw = Math.max(1, Math.round(32 * w / fit)), ch = Math.max(1, Math.round(32 * h / fit));
   const c = document.createElement("canvas");
   c.width = cw;
   c.height = ch;
-  const ctx = c.getContext("2d")!;
-  const img = ctx.createImageData(cw, ch);
-  img.data.set(decode(hash, cw, ch));
-  ctx.putImageData(img, 0, 0);
-  return c.toDataURL();
+  const ctx = c.getContext("2d");
+  if (!ctx || hash.length > 166) return "";
+  try {
+    const img = ctx.createImageData(cw, ch);
+    img.data.set(decode(hash, cw, ch));
+    ctx.putImageData(img, 0, 0);
+    return c.toDataURL();
+  } catch { return ""; }
 }
 
 /** A thin spinning ring; the arc grows with the download. */
@@ -70,25 +109,41 @@ const Ring = (p: { pct: number }) => (
 );
 
 /** The file of a media message: downloads it (at once when `auto`) and shows the progress. */
-export function useMedia(id: string, m: Media, auto: boolean) {
-  const [path, setPath] = createSignal(m.path ?? got[id] ?? null);
+export function useMedia(id: string, m: Media, auto: boolean, near?: () => HTMLElement) {
+  const space = mediaScope, epoch = mediaEpoch;
+  const [path, setPath] = createSignal(m.path ?? cached.get(id) ?? null);
   const [busy, setBusy] = createSignal(false);
   const [err, setErr] = createSignal("");
   const src = () => (path() ? convertFileSrc(path()!) : "");
+  let disposed = false;
+  onCleanup(() => { disposed = true; });
   const fetch = async () => {
     if (busy()) return;
     setBusy(true);
     setErr("");
     try {
-      setPath(await download(id));
+      const result = await download(space, id);
+      if (!disposed && epoch === mediaEpoch) setPath(result);
     } catch (e) {
-      setErr("Не удалось скачать: никого с файлом нет на связи");
-      console.warn(e);
+      if (!disposed && epoch === mediaEpoch) {
+        setErr("Не удалось скачать: никого с файлом нет на связи");
+        console.warn(e);
+      }
     }
-    setBusy(false);
+    if (!disposed) setBusy(false);
   };
   onMount(() => {
-    if (!path() && auto) fetch();
+    if (path() || !auto) return;
+    const node = near?.();
+    if (!node || !("IntersectionObserver" in window)) { void fetch(); return; }
+    const observer = new IntersectionObserver((entries) => {
+      if (!disposed && entries.some((e) => e.isIntersecting)) {
+        observer.disconnect();
+        void fetch();
+      }
+    }, { rootMargin: "160px" });
+    observer.observe(node);
+    onCleanup(() => observer.disconnect());
   });
   const pct = () => Math.min(100, Math.round(((progress()[id] ?? 0) / Math.max(1, m.size)) * 100));
   // Telegram-style: a spinning ring while downloading, else a download button.
@@ -107,24 +162,30 @@ export function MediaView(p: {
   id: string; m: Media; onView: () => void; tile?: boolean;
   canReport?: boolean; played?: boolean; group?: boolean;
 }) {
-  // §8.3: photos and voice always, video and files up to 20 MB.
-  const { path, src, err, waiting, dlIcon, status, busy, pct, fetch } = useMedia(p.id, p.m, ["photo", "voice", "videonote"].includes(p.m.kind) || p.m.size <= 20 << 20);
-  const [w, h] = p.m.dims ?? [4, 3];
+  // Keep voice playback unchanged. Visual media well outside the scrollport
+  // shouldn't download/decode a whole chat's photos and videos at once.
+  let tile!: HTMLDivElement;
+  const near = ["photo", "video", "videonote"].includes(p.m.kind) ? () => tile : undefined;
+  const { path, src, err, waiting, dlIcon, status, busy, pct, fetch } = useMedia(p.id, p.m, ["photo", "voice", "videonote"].includes(p.m.kind) || p.m.size <= 20 << 20, near);
+  const dims = p.m.dims?.every((n) => Number.isInteger(n) && n > 0 && n <= 65_535) ? p.m.dims : null;
+  const [w, h] = dims ?? [4, 3];
+  const blur = p.m.blurhash ? blurUrl(p.m.blurhash, w, h) : "";
   // Not here yet: the blurred preview (or a grey box) of the right shape, the ring in the middle.
   const placeholder = () => (
     <div class="photo" style={p.tile ? {} : { "aspect-ratio": `${w} / ${h}` }}>
-      <Show when={p.m.blurhash}><img class="blur" src={blurUrl(p.m.blurhash!, w, h)} alt="" /></Show>
+      <Show when={blur}><img class="blur" src={blur} alt="" /></Show>
       <div class="over">{waiting()}</div>
     </div>
   );
   return (
-    <div class="media">
+    <div class="media" ref={tile}>
       <Switch>
         <Match when={p.m.kind === "photo"}>
           <Show when={path()} fallback={placeholder()}>
-            <div class="photo" style={p.tile ? {} : { "aspect-ratio": `${w} / ${h}` }}>
-              <img src={src()} alt="Фото" onClick={p.onView} />
-            </div>
+            <button type="button" class="photo photo-open" aria-label="Открыть фото целиком" onClick={p.onView}
+              style={p.tile ? {} : { "aspect-ratio": `${w} / ${h}` }}>
+              <img src={src()} alt="" loading="lazy" decoding="async" />
+            </button>
           </Show>
         </Match>
         <Match when={p.m.kind === "video"}>
@@ -401,12 +462,15 @@ export const setSttView = (v: string) => (setSttViewRaw(v), keep("stt_view")(v))
 let sttQueue: Promise<unknown> = Promise.resolve(); // one whisper at a time: auto mode may start many
 listen<{ done: number; total: number }>("stt-progress", (e) => setSttPct(Math.round((e.payload.done / Math.max(1, e.payload.total || sttMb() << 20)) * 100)));
 /** The voice being recognised: text so far and percent (one at a time, see sttQueue). */
-const [sttLive, setSttLive] = createSignal<{ id: string; text: string; pct: number } | null>(null);
-listen<{ id: string; text: string; pct: number }>("stt-segment", (e) => setSttLive(e.payload));
+type Segment = { id: string; text: string; pct: number };
+const [sttLive, setSttLive] = createSignal<Segment | null>(null);
+listen<[string, Segment]>("stt-segment", ({ payload: [space, segment] }) => {
+  if (space === mediaScope) setSttLive(segment);
+});
 
 /** Decode locally. Transcription needs 16 kHz; playback keeps the higher voice bandwidth. */
-async function decodeVoice(path: string, hz: number) {
-  const data = await invoke<ArrayBuffer>("read_media", { path });
+async function decodeVoice(path: string, hz: number, space = mediaScope) {
+  const data = await invoke<ArrayBuffer>("read_media", { space, path });
   const a = await new OfflineAudioContext(1, 1, hz).decodeAudioData(data).catch(() => {
     throw "Не удалось разобрать звук: формат не поддерживается этим устройством";
   });
@@ -414,17 +478,24 @@ async function decodeVoice(path: string, hz: number) {
 }
 
 function Transcript(p: { id: string; path: string }) {
+  const space = mediaScope, epoch = mediaEpoch;
+  let disposed = false;
+  const active = () => !disposed && epoch === mediaEpoch;
+  onCleanup(() => { disposed = true; });
   const [text, setText] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [err, setErr] = createSignal("");
   const [open, setOpen] = createSignal(false);
   const recognize = async () => {
+    if (!active()) return;
     setBusy(true);
-    const pcm = await decodeVoice(p.path, 16000);
+    const pcm = await decodeVoice(p.path, 16000, space);
+    if (!active()) return;
     try {
-      setText(await invoke<string>("transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers: { id: p.id, model: sttKind() } }));
+      const text = await invoke<string>("transcribe", new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), { headers: { space, id: p.id, model: sttKind() } });
+      if (active()) setText(text);
     } finally {
-      setSttLive(null);
+      if (active()) setSttLive(null);
     }
   };
   const live = () => (busy() && sttLive()?.id === p.id ? sttLive() : null);
@@ -434,7 +505,8 @@ function Transcript(p: { id: string; path: string }) {
     return job;
   };
   onMount(async () => {
-    const t = await invoke<string | null>("transcript", { id: p.id }).catch(() => null);
+    const t = await invoke<string | null>("transcript", { space, id: p.id }).catch(() => null);
+    if (!active()) return;
     setText(t);
     if (t === null && sttMode() === "auto" && (await invoke<boolean>("stt_model", { model: sttKind() }).catch(() => false)))
       queued().catch((e) => setErr(String(e))).finally(() => setBusy(false));

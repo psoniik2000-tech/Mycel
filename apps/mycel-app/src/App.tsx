@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createRenderEffect, createSignal, For, getOwner, Index, Match, on, onCleanup, onMount, runWithOwner, Show, Switch, untrack } from "solid-js";
+import { batch, createEffect, createMemo, createRenderEffect, createSignal, For, Index, Match, on, onCleanup, onMount, Show, Switch, untrack } from "solid-js";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
@@ -10,13 +10,16 @@ import {
   Settings, ShieldAlert, Smile, ShieldCheck, Trash2, UserMinus, UserPlus, ScreenShare, ScreenShareOff, Users, Video, VideoOff, X, ChevronRight, Database, Layers, Monitor, Palette, Wifi, Archive, ArchiveRestore, Smartphone, Timer, SwitchCamera,
   Eye, EyeOff, ChartBar, Menu, Moon, Keyboard as KeyboardIcon, KeyboardOff, SquarePen, Image as ImageIcon, File as FileIcon,
 } from "lucide-solid";
+import { SettingsShell } from "./settings-shell";
+import { appearanceSync, type Look, lookValue, parseLook } from "./appearance-sync";
+import { chooseProfilePhoto, photoUrl, useProfilePhoto } from "./profile-photo";
 import { useComposerIme } from "./composer-ime";
 import { useFolders } from "./folders";
 import { type Poll, PollCard, PollDialog } from "./poll";
 import logo from "../app-icon.svg";
 import { dismissAlerts, messageAlert, type MessageAlert, Toast, toast } from "./toast";
 import { createMutable } from "solid-js/store";
-import { label, Media, MediaView, setSttKind, setSttMode, setSttView, sttKind, sttMb, sttMode, sttView } from "./media";
+import { label, Media, MediaView, setMediaScope, setSttKind, setSttMode, setSttView, sttKind, sttMb, sttMode, sttView } from "./media";
 import { Album, albums } from "./album";
 import { Shot, useBack, Viewer } from "./viewer";
 import { EMOJI, emojiOnly, recentEmoji, useEmoji } from "./emoji";
@@ -31,7 +34,7 @@ import { groupTitle, mode, ModeChoice, ModeSettings, setMode, simple, SIMPLE_NAM
 import { Appearance, msgSize } from "./look";
 import { motionEnabled, lingering } from "./motion";
 import { messageSound, playSendSound, prepareSendSound, setMessageSound } from "./message-sound";
-import { Accounts, clearUsernames, DirSearch, JoinGroup, joinLink, keepRegistered, NewGroup, QuickStart, refreshRegistration, server, SpaceRows, Username, UsernameBanner, UsernameSettings, withBox, withServer } from "./directory";
+import { accountLabel, Accounts, clearUsernames, DirSearch, JoinGroup, joinLink, keepRegistered, NewGroup, QuickStart, refreshRegistration, server, SpaceRows, Username, UsernameBanner, UsernameSettings, withBox, withServer } from "./directory";
 import { lastSeen, PrivacySettings } from "./privacy";
 import { mentionIds, mentionText, useMention } from "./mention";
 import { ForwardList } from "./forward";
@@ -51,9 +54,9 @@ type CallSignal = { id: string; space: string; action: "offer" | "accept" | "rej
 type CallSession = { id: string; waiting_ms: number | null };
 const CALL_WAIT_MS = 180_000;
 type Active = { id: string; space: string; video: boolean; started: number; peers: string[]; chat: string; rejectedInvite?: CallSignal };
-type Member = { id: string; me: boolean; admin: boolean; owner: boolean; name: string | null; avatar: string; color: number | null; link: "direct" | "relay" | null; online: boolean; seen: number | null; hidden: boolean; removed: boolean };
+type Member = { id: string; me: boolean; admin: boolean; owner: boolean; name: string | null; avatar: string; photoRevision?: string | null; color: number | null; link: "direct" | "relay" | null; online: boolean; seen: number | null; hidden: boolean; removed: boolean };
 type ChatRow = { id: string; name?: string | null; readOnly?: boolean; last: Msg | null; unread: number; muted: boolean; mention: boolean; pin: number | null; archived: boolean };
-type Space = { id: string; name: string; remembered: boolean; archiveOnly?: boolean };
+type Space = { id: string; name: string; remembered: boolean; archiveOnly?: boolean; profileOwner?: string | null };
 type MessageNotification = { space: string; chat: string; message: string };
 type Status = { generation?: number; spaces: Space[]; last: string | null; current: string | null; dir: string; in_space: boolean };
 type Tab = "chats" | "people" | "groups" | "calls" | "settings";
@@ -77,6 +80,7 @@ const when = (ts: number) => {
 const hue = (id: string) => parseInt(id.slice(0, 4), 16) % 360;
 // Avatar colors a member can pick (profile `color` is an index here).
 const PALETTE = [210, 0, 25, 45, 130, 175, 265, 320];
+const PALETTE_LABELS = ["Синий", "Красный", "Оранжевый", "Жёлтый", "Зелёный", "Бирюзовый", "Фиолетовый", "Розовый"];
 // Members with their profiles, for names and avatars everywhere.
 const [people, setPeople] = createSignal<Member[]>([]);
 const memberOf = (id: string) => people().find((m) => m.id === id);
@@ -106,6 +110,12 @@ const [now, setNow] = createSignal(Date.now());
 setInterval(() => setNow(Date.now()), 15_000);
 const android = /Android/.test(navigator.userAgent);
 const windows = /Windows/.test(navigator.userAgent);
+const readLocal = (key: string) => { try { return localStorage.getItem(key); } catch { return null; } };
+const saveLocal = (key: string, value: string) => { try { localStorage.setItem(key, value); } catch {} };
+// Existing installs have two separate keys. These remain a fallback, not a
+// source of another profile's synchronized appearance when switching accounts.
+const defaultLook: Look = parseLook(`${readLocal("theme") ?? "system"} ${readLocal("accent") ?? "blue"}`)
+  ?? { theme: "system", accent: "blue" };
 const [incomingSound, setIncomingSound] = createSignal(localStorage.getItem("incomingSound") !== "off");
 const vib = (ms: number) => android && void invoke("vibrate", { ms }).catch(() => {});
 // n0, relays and the anchor are per space: the key carries the space id (a new space, not yet
@@ -161,17 +171,34 @@ async function setAnchor(id: string, on: boolean): Promise<string> {
 let spaceId = "";
 // Unsent text per space and chat, kept on this device (storage may be unavailable).
 // Who is typing, per chat: an entry lives 5 s after the last signal, or until their message.
-type TypingSignal = { chat: string; author: string; voice: boolean; done: boolean };
+type TypingSignal = { space?: string; chat: string; author: string; voice: boolean; done: boolean };
 type Typer = { author: string; voice: boolean; at: number };
 const [typers, setTypers] = createSignal<Record<string, Typer[]>>({});
+const typingTimeouts = new Set<number>();
+const clearTyping = () => {
+  for (const t of typingTimeouts) clearTimeout(t);
+  typingTimeouts.clear();
+  setTypers({});
+};
 const dropTyper = (chat: string, keep: (t: Typer) => boolean) =>
-  setTypers((all) => ({ ...all, [chat]: (all[chat] ?? []).filter(keep) }));
+  setTypers((all) => {
+    const remaining = (all[chat] ?? []).filter(keep);
+    if (remaining.length) return { ...all, [chat]: remaining };
+    if (!Object.hasOwn(all, chat)) return all;
+    const next = { ...all };
+    delete next[chat];
+    return next;
+  });
 const onTyping = (s: TypingSignal) => {
   const at = Date.now();
   dropTyper(s.chat, (t) => t.author !== s.author);
   if (s.done) return;
   setTypers((all) => ({ ...all, [s.chat]: [...(all[s.chat] ?? []), { author: s.author, voice: s.voice, at }] }));
-  setTimeout(() => dropTyper(s.chat, (t) => t.at !== at), 5000);
+  const id = window.setTimeout(() => {
+    typingTimeouts.delete(id);
+    dropTyper(s.chat, (t) => t.at !== at);
+  }, 5000);
+  typingTimeouts.add(id);
 };
 const typingText = (chat: string) => {
   const t = typers()[chat] ?? [];
@@ -227,10 +254,22 @@ const presence = (m?: Member) => (!m || m.me ? "личный чат" : m.online 
 
 function Avatar(p: { id: string; onClick?: () => void; dot?: boolean }) {
   const m = () => memberOf(p.id);
+  const photo = useProfilePhoto(() => spaceId, () => p.id, () => m()?.photoRevision);
   return (
     <div class="avatar" classList={{ link: !!p.onClick }} style={{ background: `hsl(${colorOf(p.id)} 45% 55%)` }}
-      onClick={(e) => p.onClick && (e.stopPropagation(), p.onClick())}>
-      {initials(p.id)}
+      aria-hidden={p.onClick ? undefined : "true"} role={p.onClick ? "button" : undefined}
+      tabindex={p.onClick ? "0" : undefined} aria-label={p.onClick ? `Открыть контакт: ${nameOf(p.id)}` : undefined}
+      onClick={(e) => p.onClick && (e.stopPropagation(), p.onClick())}
+      onKeyDown={(e) => {
+        if (p.onClick && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          e.stopPropagation();
+          p.onClick();
+        }
+      }}>
+      <Show when={photo()} fallback={initials(p.id)}>
+        <img class="avatar-photo" src={photo()} decoding="async" alt="" />
+      </Show>
       <Show when={p.dot && !m()?.me && m()?.online}><i class={`link-dot ${m()?.link ?? "direct"}`} title={linkText(m())} /></Show>
     </div>
   );
@@ -288,42 +327,105 @@ function Devices() {
 }
 
 function ProfileForm(p: { submit: string; onDone?: () => void }) {
+  const scope = spaceId;
   const me = () => people().find((m) => m.me);
   const [name, setName] = createSignal(me()?.name ?? "");
   const [avatar, setAvatar] = createSignal(me()?.avatar ?? "");
   const [color, setColor] = createSignal(me()?.color ?? Math.floor(Math.random() * PALETTE.length));
   const [err, setErr] = createSignal("");
   const [saved, setSaved] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+  const [preparing, setPreparing] = createSignal(false);
+  const [picked, setPicked] = createSignal<Uint8Array<ArrayBuffer> | null>();
+  const [preview, setPreview] = createSignal("");
+  const existing = useProfilePhoto(() => scope, () => me()?.id ?? "", () => me()?.photoRevision);
+  const picture = () => picked() === undefined ? existing() : preview();
+  let input!: HTMLInputElement;
+  let mounted = true, choice = 0, savedTimer = 0;
+  const isCurrent = () => mounted && scope === spaceId;
+  onCleanup(() => { mounted = false; clearTimeout(savedTimer); });
+  createEffect(() => {
+    const data = picked();
+    const url = data ? photoUrl(data) : "";
+    setPreview(url);
+    if (url) onCleanup(() => URL.revokeObjectURL(url));
+  });
+  const choose = async () => {
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || busy()) return;
+    const ticket = ++choice;
+    setPreparing(true);
+    setSaved(false);
+    setErr("");
+    try {
+      const bytes = await chooseProfilePhoto(file, scope);
+      if (isCurrent() && ticket === choice) setPicked(bytes);
+    } catch (e) {
+      if (isCurrent() && ticket === choice) setErr(errText(e));
+    } finally {
+      if (isCurrent() && ticket === choice) setPreparing(false);
+    }
+  };
   const save = async (e: Event) => {
     e.preventDefault();
+    if (!isCurrent() || busy() || preparing()) return;
+    setBusy(true);
+    setErr("");
+    const data = picked();
     try {
-      await invoke("set_profile", { name: name().trim(), avatar: avatar().trim(), color: color() });
-      setPeople(await invoke<Member[]>("members"));
-      setErr("");
-      setSaved(true);
-      setTimeout(() => setSaved(false), 1500);
-      p.onDone?.();
+      await invoke("set_profile", { space: scope, name: name().trim(), avatar: avatar().trim(), color: color(),
+        photo: data === undefined ? undefined : data === null ? { action: "remove" } : { action: "set", bytes: Array.from(data) },
+      });
+      const members = await invoke<Member[]>("members");
+      if (isCurrent()) {
+        setPeople(members);
+        setPicked(undefined);
+        setSaved(true);
+        clearTimeout(savedTimer);
+        savedTimer = window.setTimeout(() => setSaved(false), 1500);
+        p.onDone?.();
+      }
     } catch (e) {
-      setErr(errText(e));
+      if (isCurrent()) setErr(errText(e));
+    } finally {
+      if (isCurrent()) setBusy(false);
     }
   };
   const letter = () => avatar().trim() || name().trim().split(/\s+/).slice(0, 2).map((w) => [...w][0] ?? "").join("").toUpperCase() || "?";
   return (
     <form class="profile" onSubmit={save}>
       <div class="profile-top">
-        <div class="avatar big" style={{ background: `hsl(${PALETTE[color()]} 45% 55%)` }}>{letter()}</div>
-        <input placeholder="Ваше имя" maxLength={64} value={name()} onInput={(e) => setName(e.currentTarget.value)} autofocus />
+        <div class="avatar big" style={{ background: `hsl(${PALETTE[color()]} 45% 55%)` }}>
+          <Show when={picture()} fallback={letter()}><img class="avatar-photo" src={picture()} alt="Фото профиля" /></Show>
+        </div>
+        <input aria-label="Ваше имя" placeholder="Ваше имя" maxLength={64} value={name()} onInput={(e) => setName(e.currentTarget.value)} />
       </div>
+      <div class="actions profile-photo-actions">
+        <button type="button" disabled={busy() || preparing()} onClick={() => input.click()}>
+          <Camera size={18} aria-hidden="true" />{preparing() ? "Подготавливаем…" : "Выбрать фото профиля"}
+        </button>
+        <input ref={input} type="file" hidden accept="image/jpeg,image/png,image/webp" aria-label="Файл фото профиля" onChange={() => void choose()} />
+        <Show when={picked() || (picked() === undefined && me()?.photoRevision)}>
+          <button type="button" disabled={busy() || preparing()} onClick={() => {
+            ++choice;
+            setPicked(me()?.photoRevision ? null : undefined);
+            setErr("");
+            setSaved(false);
+          }}><Trash2 size={16} aria-hidden="true" /> Убрать фото</button>
+        </Show>
+      </div>
+      <p class="muted small">JPEG, PNG или WebP до 8 МБ. Mycel обрежет фото по центру и отправит контактам только уменьшенную копию без метаданных.</p>
       <div class="swatches">
         <For each={PALETTE}>
           {(h, i) => <button type="button" class="swatch" classList={{ active: color() === i() }} style={{ background: `hsl(${h} 45% 55%)` }}
-            onClick={() => setColor(i())} title="Цвет аватара" />}
+            onClick={() => setColor(i())} aria-pressed={color() === i()} aria-label={`Цвет аватара: ${PALETTE_LABELS[i()]}`} title={PALETTE_LABELS[i()]} />}
         </For>
-        <input class="letter" placeholder="Буква" maxLength={2} value={avatar()} onInput={(e) => setAvatar(e.currentTarget.value)}
+        <input class="letter" placeholder="Буква" aria-label="Буква или эмодзи на аватаре" maxLength={2} value={avatar()} onInput={(e) => setAvatar(e.currentTarget.value)}
           title="Буква или эмодзи на аватаре (пусто — инициалы)" />
       </div>
-      <Show when={err()}><p class="error">{err()}</p></Show>
-      <button class="primary" disabled={!name().trim()}>{saved() ? "Сохранено" : p.submit}</button>
+      <Show when={err()}><p class="error" role="alert">{err()}</p></Show>
+      <button class="primary" aria-label="Сохранить профиль" disabled={!name().trim() || busy() || preparing()}>{busy() ? "Сохраняем…" : saved() ? "Сохранено" : p.submit}</button>
     </form>
   );
 }
@@ -384,7 +486,8 @@ export default function App() {
     createEffect(() => stage() !== "main" && dismissAlerts());
     onMount(() => {
       const shown = listen<MessageAlert>("message-alert", ({ payload }) => {
-        if (stage() !== "main" || document.hidden || !status()?.spaces.some((s) => s.id === payload.space && !s.archiveOnly)) return;
+        if (stage() !== "main" || document.hidden || status()?.current !== payload.space
+          || status()?.spaces.find((s) => s.id === payload.space)?.archiveOnly) return;
         messageAlert(payload, () => setPendingNotification({ space: payload.space, chat: payload.chat, message: payload.message }));
       });
       const removed = listen<[string, string]>("dismiss-alert", ({ payload }) => dismissAlerts(payload[0], undefined, payload[1]));
@@ -396,22 +499,36 @@ export default function App() {
       });
     });
   }
-  const [theme, setTheme] = createSignal(localStorage.getItem("theme") ?? "system");
-  createEffect(() => {
-    document.documentElement.dataset.theme = theme();
-    localStorage.setItem("theme", theme());
-  });
-  const [accent, setAccent] = createSignal(localStorage.getItem("accent") ?? "blue");
-  createEffect(() => {
-    if (accent() === "amber") delete document.documentElement.dataset.accent;
-    else document.documentElement.dataset.accent = accent();
-    localStorage.setItem("accent", accent());
-  });
+  const [theme, setTheme] = createSignal<string>(defaultLook.theme);
+  const [accent, setAccent] = createSignal<string>(defaultLook.accent);
+  createEffect(on([theme, accent], ([themeValue, accentValue], before) => {
+    const root = document.documentElement;
+    // One palette change shouldn't create and blend a transition for every
+    // button and message. Ordinary hover/focus motion is unchanged.
+    if (before) root.dataset.paletteChange = "";
+    root.dataset.theme = themeValue;
+    if (accentValue === "amber") delete root.dataset.accent;
+    else root.dataset.accent = accentValue;
+    if (!before) return;
+    let next = requestAnimationFrame(() => {
+      next = requestAnimationFrame(() => delete root.dataset.paletteChange);
+    });
+    onCleanup(() => cancelAnimationFrame(next));
+  }));
+  onCleanup(() => delete document.documentElement.dataset.paletteChange);
+  let refreshTicket = 0;
   const refresh = async () => {
+    const ticket = ++refreshTicket;
     const s = await invoke<Status>("status");
+    if (ticket !== refreshTicket && status()) return status()!;
     if (spaceId !== (s.current ?? "")) {
       clearUsernames();
+      clearTyping();
+      dismissAlerts();
       setPeople([]);
+      const next = s.current;
+      setMediaScope(next ?? "");
+      setIncoming((c) => c?.space === next ? c : undefined);
     }
     spaceId = s.current ?? "";
     setStatus(s);
@@ -459,6 +576,12 @@ export default function App() {
     cancelOpening();
     setSpace(sp);
     setHow(h);
+    if (sp?.id !== status()?.current) {
+      dismissAlerts();
+      setIncoming((c) => c?.space === sp?.id ? c : undefined);
+      setPendingAnswer((c) => c?.space === sp?.id ? c : undefined);
+      setPendingNotification((n) => n?.space === sp?.id ? n : undefined);
+    }
     setUnlockError("");
     if (!sp?.remembered) {
       setStage(!sp && (!h || h === "password") ? "onboard" : "lock");
@@ -1267,27 +1390,20 @@ function NotifySetup() {
         </div>
         <Show when={hint()}><p class="muted small" role="status">{hint()}</p></Show>
         <button class="primary" onClick={closeNotifySetup}>Готово</button>
-        <p class="muted small">Позже: Настройки → Приложение → «Настроить уведомления».</p>
+        <p class="muted small">Позже: Настройки → Уведомления → «Настроить уведомления».</p>
       </div>
     </div>
   );
 }
 
-function AppSettings() {
-  const [on, setOn] = createSignal(false);
-  const [msg, setMsg] = createSignal("");
+function NotificationSettings() {
   const [notificationHint, setNotificationHint] = createSignal("");
   const [backgroundStatus, setBackgroundStatus] = createSignal("");
   const [continuousBackground, setContinuousBackground] = createSignal(false);
-  invoke<boolean>("autostart", { on: null }).then(setOn, () => {});
   if (android) invoke<string>("android_notification_settings", { action: "backgroundStatus" }).then(setBackgroundStatus, () => {});
   const backgroundMode = (enabled: boolean | null) =>
     invoke<boolean>("android_background_mode", { enabled }).then(setContinuousBackground, (e) => setNotificationHint(errText(e)));
   if (android) backgroundMode(null);
-  const [sttModel, setSttModel] = createSignal(0); // MB of downloaded models
-  // "auto" = base (counted under "fast") + Vosk 73 MB.
-  for (const [model, mb] of [["fast", 60], ["accurate", 190], ["auto", 73]] as const)
-    invoke<boolean>("stt_model", { model }).then((y) => y && setSttModel((n) => n + mb), () => {});
   const [vendorStatus, setVendorStatus] = createSignal("");
   if (android) invoke<string>("android_notification_settings", { action: "vendorStatus" }).then(setVendorStatus, () => {});
   const notificationSettings = async (action: "system" | "test" | "floating" | "autostart" | "battery") => {
@@ -1297,16 +1413,8 @@ function AppSettings() {
       setNotificationHint(errText(e));
     }
   };
-  const check = () => {
-    setMsg("Проверяю…");
-    checkUpdate().then((r) => {
-      setRelease(r);
-      setMsg(r ? "" : "Установлена последняя версия");
-    }, (e) => setMsg(errText(e)));
-  };
   return (
-    <>
-      <h3>Приложение</h3>
+    <div class="settings-preferences">
       <Show when={windows}>
         <label class="check">
           <input type="checkbox" checked={incomingSound()} onChange={(e) => setIncomingSound(e.currentTarget.checked)} />
@@ -1318,6 +1426,49 @@ function AppSettings() {
         <input type="checkbox" checked={messageSound()} onChange={(e) => setMessageSound(e.currentTarget.checked)} />
         Звук отправки сообщений
       </label>
+      <Show when={android}>
+        <h3>Уведомления Android</h3>
+        <button onClick={() => setNotifySetup(true)}>Настроить уведомления</button>
+        <button onClick={() => notificationSettings("system")}>Звук и баннеры в настройках Android</button>
+        <p class="muted small">Смахните плашку в любую сторону или нажмите ×. Звук зависит от выбранного канала и режима «Не беспокоить».</p>
+        <p class="muted">На Xiaomi: Настройки → Уведомления и строка состояния (или Центр управления) → Всплывающие уведомления → Mycel.</p>
+        <Show when={backgroundStatus()}><p class="muted">{backgroundStatus()}</p></Show>
+        <Show when={vendorStatus()}>
+          <p class="muted">{vendorStatus()}</p>
+          <button onClick={() => notificationSettings("autostart")}>Разрешить автозапуск</button>
+          <button onClick={() => notificationSettings("battery")}>Батарея: без ограничений</button>
+        </Show>
+        <label class="check">
+          <input type="checkbox" checked={continuousBackground()} onChange={(e) => backgroundMode(e.currentTarget.checked)} />
+          Постоянная связь в фоне
+        </label>
+        <p class="muted">Поддерживает прямую связь, пока система держит службу запущенной. Повышает расход батареи и трафика.</p>
+        <p class="muted">После принудительной остановки Mycel в настройках Android снова откройте приложение, чтобы получать уведомления.</p>
+        <button onClick={() => notificationSettings("test")}>Проверить системное уведомление</button>
+        <button onClick={() => notificationSettings("floating")}>Плашка Mycel поверх приложений (необязательно)</button>
+        <Show when={notificationHint()}><p class="muted" role="status">{notificationHint()}</p></Show>
+      </Show>
+    </div>
+  );
+}
+
+function AppSettings() {
+  const [on, setOn] = createSignal(false);
+  const [msg, setMsg] = createSignal("");
+  invoke<boolean>("autostart", { on: null }).then(setOn, () => {});
+  const [sttModel, setSttModel] = createSignal(0); // MB of downloaded models
+  // "auto" = base (counted under "fast") + Vosk 73 MB.
+  for (const [model, mb] of [["fast", 60], ["accurate", 190], ["auto", 73]] as const)
+    invoke<boolean>("stt_model", { model }).then((y) => y && setSttModel((n) => n + mb), () => {});
+  const check = () => {
+    setMsg("Проверяю…");
+    checkUpdate().then((r) => {
+      setRelease(r);
+      setMsg(r ? "" : "Установлена последняя версия");
+    }, (e) => setMsg(errText(e)));
+  };
+  return (
+    <>
       <label class="check">
         <input type="checkbox" checked={linkPreview()} onChange={(e) => (localStorage.setItem("link_preview", e.currentTarget.checked ? "1" : "0"))} />
         Предпросмотр ссылок
@@ -1347,28 +1498,6 @@ function AppSettings() {
       <p class="muted small">Автоматически — только когда модель уже скачана; голосовые расшифровываются по одному, на этом устройстве.</p>
       <Show when={sttModel()}>
         <button onClick={() => invoke("stt_delete").then(() => setSttModel(0), (e) => setMsg(errText(e)))}>Удалить модели расшифровки голосовых ({sttModel()} МБ)</button>
-      </Show>
-      <Show when={android}>
-        <h3>Уведомления Android</h3>
-        <button onClick={() => setNotifySetup(true)}>Настроить уведомления</button>
-        <button onClick={() => notificationSettings("system")}>Звук и баннеры в настройках Android</button>
-        <p class="muted small">Смахните плашку в любую сторону или нажмите ×. Звук зависит от выбранного канала и режима «Не беспокоить».</p>
-        <p class="muted">На Xiaomi: Настройки → Уведомления и строка состояния (или Центр управления) → Всплывающие уведомления → Mycel.</p>
-        <Show when={backgroundStatus()}><p class="muted">{backgroundStatus()}</p></Show>
-        <Show when={vendorStatus()}>
-          <p class="muted">{vendorStatus()}</p>
-          <button onClick={() => notificationSettings("autostart")}>Разрешить автозапуск</button>
-          <button onClick={() => notificationSettings("battery")}>Батарея: без ограничений</button>
-        </Show>
-        <label class="check">
-          <input type="checkbox" checked={continuousBackground()} onChange={(e) => backgroundMode(e.currentTarget.checked)} />
-          Постоянная связь в фоне
-        </label>
-        <p class="muted">Поддерживает прямую связь, пока система держит службу запущенной. Повышает расход батареи и трафика.</p>
-        <p class="muted">После принудительной остановки Mycel в настройках Android снова откройте приложение, чтобы получать уведомления.</p>
-        <button onClick={() => notificationSettings("test")}>Проверить системное уведомление</button>
-        <button onClick={() => notificationSettings("floating")}>Плашка Mycel поверх приложений (необязательно)</button>
-        <Show when={notificationHint()}><p class="muted" role="status">{notificationHint()}</p></Show>
       </Show>
       <Show when={!android}>
         <label class="check">
@@ -1747,7 +1876,7 @@ function Onboard(p: { how?: How; setHow: (h: How) => void; link: string; setLink
       await invoke(cmd, args);
       if (what === "join") localStorage.setItem("joined", p.link.trim()), p.setLink("");
       // Main asks again if this fails.
-      await invoke("set_profile", { name: name().trim(), avatar: "", color: Math.floor(Math.random() * PALETTE.length) }).catch(() => {});
+      await invoke("set_profile", { space: spaceId, name: name().trim(), avatar: "", color: Math.floor(Math.random() * PALETTE.length) }).catch(() => {});
       await p.onDone();
     } catch (e) {
       setErr(errText(e));
@@ -1815,21 +1944,34 @@ let callStarting = false;
 let callEnding = false;
 
 function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; accent: string; setAccent: (t: string) => void; space: Space; spaces: Space[]; onLeave: () => void; onRecover: () => Promise<void>; refresh: () => void; onEnter: (id: string) => void; onAdd: () => void; pendingAnswer?: CallSignal; onAnswerHandled: () => void; pendingNotification?: MessageNotification; onNotificationHandled: () => void }) {
-  // Theme and accent are shared with our other devices ("look" setting, "theme accent").
-  const look = (t: string, a: string) => {
-    p.setTheme(t);
-    p.setAccent(a);
-    invoke("set_look", { v: `${t} ${a}` }).catch(() => {});
+  // Theme and accent are local-first and sync only to devices of this profile.
+  const lookSpace = p.space.id;
+  const lookCache = `look:${lookSpace}`;
+  const applyLook = (v: Look) => batch(() => { p.setTheme(v.theme); p.setAccent(v.accent); });
+  const lookSync = appearanceSync({
+    apply: applyLook,
+    saveCache: (v, pending) => saveLocal(lookCache, (pending ? "!" : "") + lookValue(v)),
+    write: (v) => archiveOnly() ? Promise.resolve() : invoke("set_look", { space: lookSpace, v: lookValue(v) }),
+    read: () => archiveOnly() ? Promise.resolve(null) : invoke<string | null>("get_look", { space: lookSpace }),
+  });
+  const look = (theme: string, accent: string) => {
+    const value = parseLook(`${theme} ${accent}`);
+    if (value && (theme !== p.theme || accent !== p.accent)) lookSync.select(value);
   };
-  const pullLook = () =>
-    invoke<string | null>("get_look").then((v) => {
-      const [t, a] = (v ?? "").split(" ");
-      if (t && a && (t !== p.theme || a !== p.accent)) (p.setTheme(t), p.setAccent(a));
-    }, () => {});
   onMount(() => {
-    pullLook();
-    addEventListener("focus", pullLook);
-    onCleanup(() => removeEventListener("focus", pullLook));
+    const cached = readLocal(lookCache);
+    const value = parseLook(cached?.replace(/^!/, "") ?? null);
+    if (value && cached?.startsWith("!")) lookSync.select(value);
+    else {
+      applyLook(value ?? defaultLook);
+      void lookSync.pull();
+    }
+    const focus = () => void lookSync.pull();
+    addEventListener("focus", focus);
+    onCleanup(() => {
+      lookSync.dispose();
+      removeEventListener("focus", focus);
+    });
   });
   const [del, setDel] = createSignal(false);
   const [deleteAccount, setDeleteAccount] = createSignal<Space>();
@@ -1839,9 +1981,27 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   const [find, setFind] = createSignal<string>(); // chat list search, undefined = closed
   const [arch, setArch] = createSignal(false); // the chats tab shows the archive
   const openArch = () => (history.pushState(null, ""), setArch(true));
-  const [sub, setSub] = createSignal(""); // open settings page, "" = the list
+  const [sub, setSub] = createSignal("");
+  const [settings, setSettings] = createSignal(false);
+  let settingsFrom: HTMLElement | undefined;
+  const openSettings = (page = "") => {
+    if (!settings()) {
+      const from = document.activeElement;
+      settingsFrom = from instanceof HTMLElement && !from.closest(".navigation-sheet") ? from : menuTrigger;
+    }
+    setSub(page);
+    setSettings(true);
+  };
+  const closeSettings = () => {
+    setSettings(false);
+    setSub("");
+    requestAnimationFrame(() => {
+      const focus = settingsFrom?.isConnected && settingsFrom !== document.body ? settingsFrom : menuTrigger;
+      focus?.focus({ preventScroll: true });
+    });
+  };
   if (android && localStorage.getItem("notify_setup") !== "1") setNotifySetup(true);
-  const openSub = (s: string) => (history.pushState(null, ""), setSub(s));
+  const openSub = (page: string) => setSub(page);
   // The open chat: "" = the space chat, else the 1:1 partner's id.
   const [chat, setChat] = createSignal("");
   const [msgs, setMsgs] = createSignal<Msg[]>([]);
@@ -1853,12 +2013,26 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   const [visible, setVisible] = createSignal(!document.hidden);
   const wideQuery = matchMedia("(min-width: 900px)");
   const [wide, setWide] = createSignal(wideQuery.matches);
-  const chatVisible = () => (wide() || chatOpen()) && focused() && visible();
+  const chatVisible = () => (wide() || chatOpen()) && focused() && visible() && !settings();
   createRenderEffect(() => setOpenName(p.space.name));
-  const owner = getOwner();
+  const sessionSpace = p.space.id;
+  let disposed = false, membersRead = 0, chatRead = 0;
+  const isCurrent = () => !disposed && spaceId === sessionSpace;
+  onCleanup(() => {
+    disposed = true;
+    clearTimeout(rowTimer);
+    if (spaceId === sessionSpace) clearTyping();
+  });
   // The personal space has no common chat ("").
   const [loaded, setLoaded] = createSignal(false); // the chat list came at least once: no skeleton after that
-  const loadChats = () => invoke<ChatRow[]>("chats").then((r) => (setRows(personal() ? r.filter((x) => x.id) : r), setLoaded(true)));
+  const loadChats = async () => {
+    if (!isCurrent()) return;
+    const ticket = ++chatRead;
+    const data = await invoke<ChatRow[]>("chats");
+    if (!isCurrent() || ticket !== chatRead) return;
+    setRows(personal() ? data.filter((x) => x.id) : data);
+    setLoaded(true);
+  };
   // The anchor runs in spaces mode only: switching the mode applies that at once.
   createEffect(on(simple, () => reopen(p.space.id).then(loadChats, (e) => toast(errText(e))), { defer: true }));
   // Unread counts follow our Read receipts: reload them once the receipt is stored.
@@ -1874,9 +2048,9 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   createEffect(() => {
     const open = chatVisible() && !archiveOnly();
     if (android && open) dismissAlerts(p.space.id, chat());
-    void invoke("set_open_chat", { chat: open ? `${p.space.id}/${chat()}` : "" }).catch(() => {});
+    void invoke("set_open_chat", { space: sessionSpace, chat: open ? `${sessionSpace}/${chat()}` : "" }).catch(() => {});
   });
-  onCleanup(() => { void invoke("set_open_chat", { chat: "" }).catch(() => {}); });
+  onCleanup(() => { void invoke("set_open_chat", { space: sessionSpace, chat: "" }).catch(() => {}); });
   const sum = (rs: ChatRow[]) => rs.reduce((n, r) => n + r.unread, 0);
   const archived = () => rows().filter((r) => r.archived);
   const unread = () => sum(rows().filter((r) => !r.archived));
@@ -1918,15 +2092,29 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     setRowSwipe(undefined);
   };
 
-  const loadMembers = () => archiveOnly() ? Promise.resolve() : invoke<Member[]>("members").then(setPeople);
-  const loadCalls = () => invoke<CallView[]>("calls_list").then(setCallList);
+  const loadMembers = async () => {
+    if (!isCurrent() || archiveOnly()) return;
+    const ticket = ++membersRead;
+    const result = await invoke<Member[]>("members");
+    if (!isCurrent() || ticket !== membersRead) return;
+    setPeople((before) => before.length === result.length && result.every((m, i) => {
+      const old = before[i];
+      return Object.keys(m).every((k) => m[k as keyof Member] === old[k as keyof Member]);
+    }) ? before : result);
+  };
+  const loadCalls = async () => {
+    if (!isCurrent()) return;
+    const result = await invoke<CallView[]>("calls_list");
+    if (isCurrent()) setCallList(result);
+  };
   // Latest call wins; unchanged messages keep their objects, so their bubbles (and media) don't re-render.
   let seq = 0;
   const reload = async () => {
+    if (!isCurrent()) return;
     const s = ++seq;
     const c = chat();
     const fresh = await invoke<Msg[]>("history", { chat: c });
-    if (s !== seq || c !== chat()) return;
+    if (!isCurrent() || s !== seq || c !== chat()) return;
     const old = new Map(msgs().map((m) => [m.id, m]));
     setMsgs(fresh.map((m) => {
       const o = old.get(m.id);
@@ -1948,7 +2136,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
       : `Удалить чат с ${nameOf(id)}? Переписка удалится только на этом устройстве`;
     if (!(await ask(text, { title: contact ? "Удалить контакт" : "Удалить чат", kind: "warning", okLabel: "Удалить", cancelLabel: "Отмена" }))) return;
     try {
-      await invoke("delete_chat", { chat: id, contact });
+      await invoke("delete_chat", { space: sessionSpace, chat: id, contact });
     } catch (e) {
       return message("Не удалось удалить: " + errText(e), { kind: "error" });
     }
@@ -2017,6 +2205,54 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     if (r?.last) lastMsg.set(p.space.id, { text: preview(r), ts: r.last.ts });
     p.onEnter(id);
   });
+  const accountRows = () => p.spaces.filter((s) => s.name === SIMPLE_NAME && !s.archiveOnly);
+  const accountId = () => p.space.name === SIMPLE_NAME ? p.space.id : p.space.profileOwner;
+  const myName = () => members().find((m) => m.me)?.name;
+  createEffect(() => {
+    const name = myName();
+    if (!name || p.space.name !== SIMPLE_NAME || archiveOnly()) return;
+    try { localStorage.setItem(`acct_name:${p.space.id}`, name); } catch {}
+  });
+  const accountAction = (action: () => void) => {
+    if (active() || callStarting || callEnding) {
+      toast("Сначала завершите звонок, чтобы сменить аккаунт");
+      return;
+    }
+    action();
+  };
+  const switchAccount = (id: string) => {
+    if (!accountRows().some((a) => a.id === id) || id === p.space.id) return;
+    accountAction(() => p.onEnter(id));
+  };
+  const addAccount = () => accountAction(p.onAdd);
+  type SettingRow = [string, typeof Mic, string];
+  const settingsGroups = () => {
+    const make = (title: string, rows: SettingRow[]) => ({ title, rows });
+    return [
+      make("Основное", [
+        ["Оформление", Palette, "Тема, обои, текст и анимации"],
+        ["Уведомления", Bell, android ? "Звук, баннеры и фоновая связь" : "Звуки сообщений"],
+      ]),
+      make("Безопасность", [
+        ...(!archiveOnly() ? [["Аккаунты", Users, "Переключение и управление аккаунтами"] as SettingRow] : []),
+        ...(!archiveOnly() ? [
+          ["Конфиденциальность", EyeOff, "Время захода, звонки, прочтение, поиск"],
+          ["Устройства", Smartphone, "Телефон и ПК как один аккаунт"],
+        ] as SettingRow[] : []),
+        ["Вход", LockIcon, "Пароль и автоматический вход"],
+      ]),
+      ...(!archiveOnly() ? [make("Подключение", [
+        ["Голос и видео", Mic, "Микрофон, камера, громкость"],
+        ["Связь", Wifi, "Серверы и почтовый ящик" + (android || simple() ? "" : ", якорь")],
+      ])] : []),
+      make("Данные и приложение", [
+        ["Приложение", Monitor, "Обновления, ссылки и расшифровка голосовых"],
+        ["Резервная копия", Archive, "Копия, восстановление, экспорт чата"],
+        [simple() ? "Данные" : "Пространство", Database, "Хранение и удаление"],
+        ...(!archiveOnly() ? [["Другие способы", Layers, "Режим пространств и свой сервер"] as SettingRow] : []),
+      ]),
+    ];
+  };
   const spaceLast = (id: string) => {
     const l = lastMsg.get(id);
     return l && { text: l.text, time: when(l.ts) };
@@ -2088,7 +2324,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   };
   // A call is a lobby until its three-minute lifetime expires. The last participant leaving does
   // not end it, so another person can join from the active call line.
-  const pollPeers = () => invoke<number>("peers").then(setPeers);
+  const pollPeers = () => isCurrent() && invoke<number>("peers").then((n) => { if (isCurrent()) setPeers(n); }, () => {});
   let callSessionPoll = 0;
   const pollCallSession = () => {
     const before = active()?.id;
@@ -2104,45 +2340,63 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
       setCallWaiting(session.waiting_ms ?? undefined);
     }).catch(() => {});
   };
-  onMount(async () => {
-    loadMembers();
-    loadCalls();
-    loadChats();
-    pollPeers();
-    // A join comes as an MLS commit, not a message: poll members with peers.
-    const timer = setInterval(() => (pollPeers(), loadMembers()), 3000);
-    callSessionPoll = window.setInterval(pollCallSession, 3000);
-    // Listen before the first load, so nothing that arrives in between is lost.
-    const onMsg = (c: string) => (c === chat() ? reload() : loadChats());
-    const un = await listen<string>("message", (e) => onMsg(e.payload));
-    const unChanged = await listen<string>("changed", (e) => (onMsg(e.payload), loadMembers()));
-    const unHistory = await listen("history-changed", () => void Promise.allSettled([reload(), loadMembers()]));
-    const unCall = await listen<CallSignal>("call", (e) => onCall(e.payload));
-    const unTyping = await listen<TypingSignal>("typing", (e) => onTyping(e.payload));
-    const unStatus = await listen<[string, number][]>("status", (e) => {
-      const st = new Map(e.payload);
-      setMsgs((all) => all.map((m) => {
-        const status = st.get(m.id);
-        if (status === undefined || status === m.status) return m;
-        if (m.media?.kind !== "voice") return { ...m, status };
-        m.status = status;
-        return m;
-      }));
-      loadChats(); // the row's tick
+  onMount(() => {
+    const tasks: (() => void)[] = [];
+    const watch = <T,>(name: string, f: (payload: T) => void) =>
+      listen<T>(name, (e) => { if (isCurrent()) f(e.payload); }).then((unlisten) => {
+        if (disposed) unlisten();
+        else tasks.push(unlisten);
+      }, () => {});
+    const safe = (job: Promise<unknown>) => void job.catch(() => {});
+    const onMsg = ([source, c]: [string, string]) => {
+      if (source === sessionSpace) safe(c === chat() ? reload() : loadChats());
+    };
+    const watchers = [
+      watch<[string, string]>("message", onMsg),
+      watch<[string, string]>("changed", (event) => {
+        if (event[0] === sessionSpace) {
+          onMsg(event);
+          safe(loadMembers());
+        }
+      }),
+      watch<string>("history-changed", (source) => {
+        if (source === sessionSpace) void Promise.allSettled([reload(), loadMembers()]);
+      }),
+      watch<CallSignal>("call", onCall),
+      watch<TypingSignal>("typing", (e) => { if (e.space === sessionSpace) onTyping(e); }),
+      watch<[string, [string, number][]]>("status", ([source, values]) => {
+        if (source !== sessionSpace) return;
+        const st = new Map(values);
+        setMsgs((all) => all.map((m) => {
+          const status = st.get(m.id);
+          if (status === undefined || status === m.status) return m;
+          if (m.media?.kind !== "voice") return { ...m, status };
+          m.status = status;
+          return m;
+        }));
+        safe(loadChats());
+      }),
+    ];
+    void Promise.all(watchers).then(() => {
+      if (!isCurrent()) return;
+      void Promise.allSettled([reload(), loadMembers(), loadCalls()]);
+      pollPeers();
     });
-    await reload();
-    let disposed = false;
+    // MLS joins/presence aren't always chat events. Poll only for the active,
+    // visible account; come back immediately when the window returns.
+    const timer = setInterval(() => {
+      if (!document.hidden && isCurrent()) { pollPeers(); safe(loadMembers()); }
+    }, 3000);
+    callSessionPoll = window.setInterval(pollCallSession, 3000);
     const reconnect = singleFlight(async () => {
-      if (disposed || document.hidden || archiveOnly() || spaceId !== p.space.id) return;
-      const id = p.space.id;
+      if (!isCurrent() || document.hidden || archiveOnly()) return;
       try {
         await invoke("sync_now");
-        if (disposed || document.hidden || spaceId !== id) return;
-        await Promise.allSettled([reload(), loadMembers(), refreshRegistration(id)]);
+        if (!isCurrent() || document.hidden) return;
+        await Promise.allSettled([reload(), loadMembers(), refreshRegistration(sessionSpace)]);
       } catch (e) {
         // A transport outage alone does NOT invalidate the unlocked session.
-        if (!disposed && !document.hidden && spaceId === id && errText(e) === "locked")
-          await p.onRecover().catch(() => {});
+        if (isCurrent() && !document.hidden && errText(e) === "locked") await p.onRecover().catch(() => {});
       }
     });
     const onVis = () => {
@@ -2153,9 +2407,8 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     document.addEventListener("visibilitychange", onVis);
     addEventListener("online", reconnect);
     addEventListener("pageshow", reconnect);
-    // Android back closes the chat: opening it pushes a history entry.
     // On a wide screen the chat stays beside the list, so Back leaves the archive.
-    const onBack = () => (chatOpen() && !(wide() && arch()) ? setChatOpen(false) : (setSub(""), setArch(false)));
+    const onBack = () => (chatOpen() && !(wide() && arch()) ? setChatOpen(false) : setArch(false));
     addEventListener("popstate", onBack);
     const onWide = () => setWide(wideQuery.matches);
     const onFocus = () => setFocused(true);
@@ -2163,39 +2416,32 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     wideQuery.addEventListener("change", onWide);
     addEventListener("focus", onFocus);
     addEventListener("blur", onBlur);
-    // PC: "online" only while the window is in front and used (input within 5 min), as in Telegram.
     let lastInput = Date.now(), present: boolean | null = null;
     const updatePresent = () => {
-      if (android) return;
+      if (android || !isCurrent()) return;
       const v = !document.hidden && document.hasFocus() && Date.now() - lastInput < 5 * 60_000;
-      if (v !== present) { present = v; invoke("set_present", { v }).catch(() => {}); }
+      if (v !== present) { present = v; void invoke("set_present", { v }).catch(() => {}); }
     };
     const onInput = () => { lastInput = Date.now(); updatePresent(); };
     const presentEvents = ["focus", "blur", "visibilitychange", "pointermove", "pointerdown", "keydown", "wheel"];
-    for (const e of presentEvents) addEventListener(e, e === "focus" || e === "blur" || e === "visibilitychange" ? updatePresent : onInput, true);
+    const presentHandler = (e: string) => e === "focus" || e === "blur" || e === "visibilitychange" ? updatePresent : onInput;
+    for (const e of presentEvents) addEventListener(e, presentHandler(e), true);
     const presentTimer = setInterval(updatePresent, 30_000);
     updatePresent();
-    // After the awaits the owner is gone: without it the cleanup would never run.
-    runWithOwner(owner, () => onCleanup(() => {
+    onCleanup(() => {
       clearInterval(timer);
       clearInterval(callSessionPoll);
-      disposed = true;
+      clearInterval(presentTimer);
       document.removeEventListener("visibilitychange", onVis);
       removeEventListener("online", reconnect);
       removeEventListener("pageshow", reconnect);
       removeEventListener("popstate", onBack);
-      un();
-      unChanged();
-      unHistory();
-      unCall();
-      unTyping();
-      unStatus();
+      for (const unlisten of tasks) unlisten();
       wideQuery.removeEventListener("change", onWide);
       removeEventListener("focus", onFocus);
       removeEventListener("blur", onBlur);
-      for (const e of presentEvents) removeEventListener(e, e === "focus" || e === "blur" || e === "visibilitychange" ? updatePresent : onInput, true);
-      clearInterval(presentTimer);
-    }));
+      for (const e of presentEvents) removeEventListener(e, presentHandler(e), true);
+    });
   });
 
   const preview = (r: ChatRow) => {
@@ -2236,9 +2482,9 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   let priorTheme: string | undefined;
   const go = (target: Tab) => {
     setDrawer(false);
+    if (target === "settings") return openSettings();
     setTab(target);
     setChatOpen(false);
-    setSub("");
     setArch(false);
     setFind(undefined);
   };
@@ -2260,8 +2506,11 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     onCleanup(() => removeEventListener("keydown", shortcut, true));
   });
   const navItem = (t: Tab, label: string, Icon: typeof Users, navigate = go) => (
-    <button classList={{ nav: true, active: tab() === t }} aria-current={tab() === t ? "page" : undefined} onClick={() => navigate(t)} title={label}>
-      <Icon size={23} aria-hidden="true" />
+    <button classList={{ nav: true, active: t === "settings" ? settings() : tab() === t }}
+      aria-current={t !== "settings" && tab() === t ? "page" : undefined}
+      aria-haspopup={t === "settings" ? "dialog" : undefined}
+      onClick={() => navigate(t)} title={label}>
+      <Icon size={22} aria-hidden="true" />
       <span>{label}</span>
       <Show when={t === "chats" && unread()}><b class="badge">{unread()}</b></Show>
     </button>
@@ -2276,6 +2525,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   </>;
   function MainMenu() {
     let sheet!: HTMLDivElement;
+    const [accountsOpen, setAccountsOpen] = createSignal(false);
     let next: (() => void) | undefined;
     const finish = () => {
       setDrawer(false);
@@ -2288,6 +2538,12 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     const navigate = (t: Tab, after?: () => void) => {
       next = () => { go(t); after?.(); };
       pop();
+    };
+    const changeAccount = (id?: string) => {
+      accountAction(() => {
+        next = id ? () => switchAccount(id) : addAccount;
+        pop();
+      });
     };
     const me = () => members().find((m) => m.me);
     const system = matchMedia("(prefers-color-scheme: dark)");
@@ -2321,7 +2577,31 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
               <b class="ellipsis">{archiveOnly() ? p.space.name : me()?.name || "Без имени"}</b>
               <Show when={!archiveOnly()} fallback={<span class="muted small">Только чтение</span>}><NetDot n={peers()} /></Show>
             </button>
-            <button class="icon" aria-label="Закрыть меню" onClick={closeMenu}><X size={20} /></button>
+            <div class="sheet-head-controls">
+              <button class="icon" aria-label="Закрыть меню" onClick={closeMenu}><X size={20} /></button>
+              <Show when={!archiveOnly()}>
+                <button type="button" class="icon" aria-label="Аккаунты" aria-expanded={accountsOpen()}
+                  aria-controls="drawer-accounts" title="Переключить аккаунт" onClick={() => setAccountsOpen(!accountsOpen())}>
+                  <ChevronDown size={22} classList={{ rotated: accountsOpen() }} />
+                </button>
+              </Show>
+            </div>
+          </div>
+          <div id="drawer-accounts" class="sheet-accounts" role="group" aria-label="Аккаунты на этом устройстве"
+            hidden={!accountsOpen() || archiveOnly()}>
+            <Show when={accountsOpen() && !archiveOnly()}>
+              <For each={accountRows()}>
+                {(account, i) => (
+                  <button class="nav account-option" type="button" aria-current={account.id === accountId() ? "true" : undefined}
+                    disabled={account.id === p.space.id} onClick={() => changeAccount(account.id)}>
+                    <span class="account-letter" aria-hidden="true">{Array.from(accountLabel(account.id, i(), account.id === p.space.id ? myName() : null))[0]}</span>
+                    <b class="ellipsis">{accountLabel(account.id, i(), account.id === p.space.id ? myName() : null)}</b>
+                    <Show when={account.id === accountId()}><Check size={18} aria-hidden="true" /></Show>
+                  </button>
+                )}
+              </For>
+              <button class="nav account-option" type="button" onClick={() => changeAccount()}><Plus size={20} aria-hidden="true" /><span>Добавить аккаунт</span></button>
+            </Show>
           </div>
           <nav aria-label="Разделы">
             {conversations(navigate)}
@@ -2342,11 +2622,10 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   }
   return (
     <div class="app" classList={{ "chat-open": chatOpen() }}>
-      <nav class="rail" aria-label="Разделы">{conversations()}{navItem("settings", titles.settings, Settings)}</nav>
+      <nav class="rail" aria-label="Разделы" inert={settings() || drawer()}>{conversations()}{navItem("settings", titles.settings, Settings)}</nav>
       <Show when={drawer()}><MainMenu /></Show>
 
-      <section class="panel">
-        <Show when={android && notifySetup()}><NotifySetup /></Show>
+      <section class="panel" inert={settings() || drawer()}>
         <Show when={release()}>
           {(r) => (
             <div class="update-banner">
@@ -2359,14 +2638,14 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
           )}
         </Show>
         <header class="bar panel-head" classList={{ "list-head": tab() === "chats" && !arch() }}>
-          <Show when={(tab() === "settings" && sub()) || (tab() === "chats" && arch())} fallback={
+          <Show when={tab() === "chats" && arch()} fallback={
             <button class="icon menu-toggle desktop-only" aria-label="Главное меню" aria-expanded={drawer()} aria-haspopup="dialog" onClick={openMenu}><Menu size={23} /></button>
           }>
             <button class="icon" onClick={() => history.back()} title="Назад"><ArrowLeft size={22} /></button>
           </Show>
           <Show when={tab() === "chats" && !arch()} fallback={
             <>
-              <h2 class="ellipsis">{tab() === "settings" && sub() ? sub() : tab() === "chats" ? "Архив" : titles[tab()]}</h2>
+              <h2 class="ellipsis">{tab() === "chats" ? "Архив" : titles[tab()]}</h2>
               <Show when={!archiveOnly()}><NetDot n={peers()} /></Show>
             </>
           }>
@@ -2462,7 +2741,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                 }}
               </For>
               <Show when={!archiveOnly() && !arch() && find() === undefined}>
-                <UsernameBanner onOpen={() => (setTab("settings"), openSub("Профиль"))} />
+                <UsernameBanner onOpen={() => openSettings("Профиль")} />
               </Show>
               <Show when={!rows().length}><p class="muted small pad">{archiveOnly() ? "В этой копии нет переписки" : "Новый чат: «Контакты» → нажмите на человека → «Написать». Добавить человека — там же"}</p></Show>
               <Show when={hits().length}>
@@ -2534,9 +2813,13 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
               <SpaceRows current={p.space.id} personal={SIMPLE_NAME} groupsOnly last={spaceLast} onEnter={enterSpace} />
             </div>
           </Match>
-          <Match when={tab() === "settings"}>
+        </Switch>
+      </section>
+
+      <Show when={settings()}>
+        <SettingsShell page={sub()} android={android} back={() => setSub("")} close={closeSettings}>
             <Show when={sub()} fallback={
-              <div class="scroll">
+              <div class="settings-home">
                 <Show when={!archiveOnly()}>
                 <button class="row me-card" onClick={() => openSub("Профиль")}>
                   <Show when={members().find((m) => m.me)}>{(me) => <Avatar id={me().id} />}</Show>
@@ -2546,9 +2829,33 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                   </div>
                 </button>
                 </Show>
-                <Show when={simple()}>
-                  <Accounts current={p.space.id} accounts={p.spaces.filter((s) => s.name === SIMPLE_NAME)} myName={members().find((m) => m.me)?.name}
-                    onEnter={enterSpace} onAdd={() => afterCall(p.onAdd)} onRemove={setDeleteAccount} />
+                <div class="settings-index">
+                  <For each={settingsGroups()}>{(group) => (
+                    <section class="settings-group" aria-label={group.title}>
+                      <h3>{group.title}</h3>
+                      <div class="settings-list">
+                        <For each={group.rows}>{([title, Icon, hint]) => (
+                          <button class="row item" onClick={() => openSub(title)}>
+                            <Icon size={22} aria-hidden="true" />
+                            <div class="grow"><b>{title}</b><span class="muted small">{hint}</span></div>
+                            <ChevronRight size={17} class="muted" aria-hidden="true" />
+                          </button>
+                        )}</For>
+                      </div>
+                    </section>
+                  )}</For>
+                </div>
+              </div>
+            }>
+              <div class="settings-detail">
+                <Switch>
+                  <Match when={sub() === "Профиль"}>
+                    <ProfileForm submit="Сохранить" />
+                    <UsernameSettings space={p.space.id} />
+                  </Match>
+                  <Match when={sub() === "Аккаунты"}>
+                  <Accounts current={accountId() ?? ""} accounts={accountRows()} myName={p.space.name === SIMPLE_NAME ? myName() : undefined}
+                    onEnter={switchAccount} onAdd={addAccount} onRemove={setDeleteAccount} />
                   <Show when={deleteAccount()}>
                     {(account) => <RemoveSpace account space={account()} onClose={() => setDeleteAccount()} onDone={() => {
                       const current = account().id === p.space.id;
@@ -2557,36 +2864,6 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                       else p.refresh();
                     }} />}
                   </Show>
-                </Show>
-                <div class="list">
-                  <For each={([
-                    ["Оформление", Palette, "Тема, обои, текст и анимации"],
-                    ["Голос и видео", Mic, "Микрофон, камера, громкость"],
-                    ["Связь", Wifi, "Серверы, почтовый ящик" + (android || simple() ? "" : ", якорь")],
-                    ["Приложение", Monitor, android ? "Звук отправки, обновления" : "Звук отправки, автозапуск, обновления"],
-                    ["Устройства", Smartphone, "Телефон и ПК как один аккаунт"],
-                    ["Конфиденциальность", EyeOff, "Время захода, звонки, прочтение, поиск"],
-                    ["Вход", LockIcon, "Пароль при открытии аккаунта"],
-                    ["Резервная копия", Archive, "Копия, восстановление, экспорт чата"],
-                    ["Другие способы", Layers, "Режим пространств, свой сервер"],
-                    [simple() ? "Данные" : "Пространство", Database, "Хранение, удаление"],
-                  ] as [string, typeof Mic, string][]).filter(([title]) => !archiveOnly() || ["Оформление", "Приложение", "Вход", "Резервная копия", "Данные", "Пространство"].includes(title))}>
-                    {([t, Icon, hint]) => (
-                      <button class="row item" onClick={() => openSub(t)}>
-                        <Icon size={22} />
-                        <div class="grow"><div>{t}</div><div class="muted small ellipsis">{hint}</div></div>
-                        <ChevronRight size={18} class="muted" />
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </div>
-            }>
-              <div class="scroll pad">
-                <Switch>
-                  <Match when={sub() === "Профиль"}>
-                    <ProfileForm submit="Сохранить" />
-                    <UsernameSettings space={p.space.id} />
                   </Match>
                   <Match when={sub() === "Оформление"}>
                     <h3>Тема</h3>
@@ -2626,6 +2903,9 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                       <AnchorSettings space={p.space} />
                     </Show>
                   </Match>
+                  <Match when={sub() === "Уведомления"}>
+                    <NotificationSettings />
+                  </Match>
                   <Match when={sub() === "Приложение"}>
                     <AppSettings />
                   </Match>
@@ -2649,7 +2929,7 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                     <p class="muted">Зашифрованная база хранится здесь:</p>
                     <code class="path">{p.dir}</code>
                     <div class="actions">
-                      <Show when={!simple() || archiveOnly()}><button onClick={() => afterCall(p.onLeave)}><LogOut size={18} /> {archiveOnly() ? "К списку аккаунтов и копий" : "Сменить пространство"}</button></Show>
+                      <button onClick={() => accountAction(p.onLeave)}><LogOut size={18} /> К списку аккаунтов и пространств</button>
                       <button class="danger" onClick={() => setDel(true)}><Trash2 size={18} /> Удалить с этого устройства</button>
                     </div>
                     <Show when={del()}>
@@ -2659,14 +2939,14 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
                 </Switch>
               </div>
             </Show>
-          </Match>
-        </Switch>
-      </section>
+        </SettingsShell>
+      </Show>
+      <Show when={android && notifySetup()}><NotifySetup /></Show>
 
       <Show when={!(personal() && !chat()) && { c: chat() }} keyed
-        fallback={<section class="chat"><div class="msgs"><p class="empty muted">Выберите чат или контакт</p></div></section>}>
+        fallback={<section class="chat" inert={settings() || drawer()}><div class="msgs"><p class="empty muted">Выберите чат или контакт</p></div></section>}>
         {(k) => (
-          <Chat chat={k.c} title={chatName(k.c)} readOnly={archiveOnly() || !!rows().find((r) => r.id === k.c)?.readOnly} msgs={msgs()} members={members().length} me={members().find((m) => m.me)?.id ?? ""} admin={members().some((m) => m.me && m.admin)}
+          <Chat obscured={settings() || drawer()} chat={k.c} title={chatName(k.c)} readOnly={archiveOnly() || !!rows().find((r) => r.id === k.c)?.readOnly} msgs={msgs()} members={members().length} me={members().find((m) => m.me)?.id ?? ""} admin={members().some((m) => m.me && m.admin)}
             peers={peers()} back={() => history.back()} reload={reload} inCall={!!active()} onCall={(v) => startCall(v)} callErr={callErr()}
             openChat={openChat} onJoin={acceptCall} muted={!!rows().find((r) => r.id === k.c)?.muted} onMute={toggleMute}
             notificationTarget={notificationTarget()?.chat === k.c ? notificationTarget() : undefined}
@@ -2922,8 +3202,14 @@ const isVideo = (path: string) => /\.(mp4|m4v|webm|mov|mkv)$/i.test(path);
 const linkPreview = () => localStorage.getItem("link_preview") !== "0";
 
 function LinkCard(p: { l: NonNullable<Msg["link"]> }) {
-  const img = createMemo(() => (p.l.image ? URL.createObjectURL(new Blob([new Uint8Array(p.l.image)], { type: "image/webp" })) : ""));
-  onCleanup(() => img() && URL.revokeObjectURL(img()));
+  const [img, setImg] = createSignal("");
+  createEffect(() => {
+    const bytes = p.l.image;
+    const url = bytes && bytes.length <= 24_576
+      ? URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/webp" })) : "";
+    setImg(url);
+    if (url) onCleanup(() => URL.revokeObjectURL(url));
+  });
   return (
     <Show when={webLink(p.l.url)}>{(url) => (
     <a class="linkcard" href={url()} rel="noopener noreferrer" draggable={false}
@@ -2935,12 +3221,13 @@ function LinkCard(p: { l: NonNullable<Msg["link"]> }) {
 }
 
 function Chat(p: {
-  chat: string; title: string; readOnly: boolean; msgs: Msg[]; members: number; me: string; admin: boolean; peers: number; back: () => void; reload: () => Promise<void>;
+  obscured: boolean; chat: string; title: string; readOnly: boolean; msgs: Msg[]; members: number; me: string; admin: boolean; peers: number; back: () => void; reload: () => Promise<void>;
   inCall: boolean; onCall: (video: boolean) => void; callErr: string; openChat: (id: string) => void; onJoin: (c: CallView) => void;
   muted: boolean; onMute: (on: boolean) => void; onProfile: () => void; onMention: (id: string) => void; onDelete: () => void;
   notificationTarget?: MessageNotification;
   onNotificationJumped: (target: MessageNotification) => void;
 }) {
+  const chatSpace = spaceId;
   const key = draftKey(p.chat);
   const [text, setText] = createSignal(getDraft(key));
   // Sent but not in the history yet (⏱); `real` is the event id once the node has it.
@@ -2958,10 +3245,13 @@ function Chat(p: {
     return [["Через час", Date.now() + 3600e3], ...(new Date().getHours() < 20 ? [["Сегодня вечером, 20:00", day(20, 0)] as [string, number]] : []), ["Завтра, 9:00", day(9, 1)]];
   };
   onMount(() => {
+    let un: (() => void) | undefined, closed = false;
+    const owner = spaceId;
     loadLater();
-    let un: (() => void) | undefined;
-    listen("scheduled-changed", loadLater).then((u) => (un = u));
-    onCleanup(() => un?.());
+    listen<string>("scheduled-changed", (e) => {
+      if (!closed && spaceId === owner && e.payload === owner) loadLater();
+    }).then((u) => { if (closed) u(); else un = u; }, () => {});
+    onCleanup(() => { closed = true; un?.(); });
   });
   let laterTimer = 0, laterHeld = false, customAt!: HTMLInputElement;
   const laterStart = () => {
@@ -3316,7 +3606,7 @@ function Chat(p: {
     if (!paths.length) return;
     setToSend([]);
     queue({ text: paths.length > 1 ? `📎 Файлов: ${paths.length}` : `📎 ${baseName(paths[0])}` },
-      () => invoke<string>("send_files", { chat: p.chat, paths, original, caption: text }),
+      () => invoke<string>("send_files", { space: chatSpace, chat: p.chat, paths, original, caption: text }),
       // Part of them may have gone out before the failure.
       () => void p.reload());
   };
@@ -3485,7 +3775,7 @@ function Chat(p: {
     if (duration < 500) return;
     vib(30); // after the mic closes: Android mutes haptics while audio is being recorded
     const body = new Uint8Array(await blob.arrayBuffer());
-    const headers = { chat, kind, mime: r.mime, duration: String(duration), wave: (audio?.wave ?? []).join(",") };
+    const headers = { space: chatSpace, chat, kind, mime: r.mime, duration: String(duration), wave: (audio?.wave ?? []).join(",") };
     await queue({ text: kind === "voice" ? "🎤 Голосовое" : "📹 Видеосообщение" }, () => invoke<string>("send_rec", body, { headers }));
   };
   const down = (e: PointerEvent) => {
@@ -3623,7 +3913,7 @@ function Chat(p: {
     if (ed) return t !== ed.text && act(invoke("edit", { id: ed.id, text: t }));
     const mentions = p.chat ? [] : mentionIds(t, people());
     queue({ text: t, reply: r ? { id: r.id, author: r.author, text: plain(r) } : null },
-      () => invoke<string>("send", { chat: p.chat, text: t, replyTo: r?.id ?? null, mentions, preview: linkPreview() }),
+      () => invoke<string>("send", { space: chatSpace, chat: p.chat, text: t, replyTo: r?.id ?? null, mentions, preview: linkPreview() }),
       // The chat may be closed by now: keep the unsent text as its draft unless a newer one exists.
       () => (getDraft(key) || setDraft(key, t), setText(t), setReply(r), queueMicrotask(grow)));
   };
@@ -3648,13 +3938,13 @@ function Chat(p: {
     setEmo(undefined);
     setReply(undefined);
     queue({ text: emoji, sticker, reply: r ? { id: r.id, author: r.author, text: plain(r) } : null },
-      () => invoke<string>("send", { chat: p.chat, text: emoji, replyTo: r?.id ?? null, sticker }),
+      () => invoke<string>("send", { space: chatSpace, chat: p.chat, text: emoji, replyTo: r?.id ?? null, sticker }),
       () => reply() || setReply(r));
   };
   const sendStickerFile = (path: string) => {
     setEmo(undefined);
     queue({ text: "Стикер" },
-      () => invoke<string>("send_files", { chat: p.chat, paths: [path], original: false, caption: "", sticker: true }),
+      () => invoke<string>("send_files", { space: chatSpace, chat: p.chat, paths: [path], original: false, caption: "", sticker: true }),
       () => void p.reload());
   };
   // The message being replied to is part of the draft: it survives closing the chat and a restart.
@@ -3682,7 +3972,7 @@ function Chat(p: {
   });
   const canAll = (ids: string[]) => !p.readOnly && (p.admin || ids.every((id) => p.msgs.find((m) => m.id === id)?.mine));
   return (
-    <section class="chat" aria-label={p.title} classList={{ "has-selection": !!sel().length }}>
+    <section class="chat" inert={p.obscured} aria-label={p.title} classList={{ "has-selection": !!sel().length }}>
       <Show when={android && (!!menu() || !!sel().length)}>
         <BackLayer close={() => (setMenu(undefined), setSel([]))} />
       </Show>
@@ -3968,7 +4258,7 @@ function Chat(p: {
                       if (!space) return act(invoke("forward", { ids, to }).then(playSendSound));
                       // Another space is opened for this: it takes a few seconds.
                       setHint(`Пересылаю в «${name}»…`);
-                      act(invoke("forward_to_space", { ids, space, to }).then(() => { playSendSound(); setHint(`Переслано в «${name}»`); })
+                      act(invoke("forward_to_space", { ids, from: chatSpace, space, to }).then(() => { playSendSound(); setHint(`Переслано в «${name}»`); })
                         .finally(() => (clearTimeout(hintTimer), (hintTimer = window.setTimeout(() => setHint(""), 2000)))));
                     }} />
                 </>

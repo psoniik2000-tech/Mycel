@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { AtSign, Camera, Check, CircleUser, Hash, LogIn, MessageCircle, Plus, QrCode, Trash2, UserPlus, Users, X } from "lucide-solid";
 import { rich } from "./rich";
 import { groupTitle } from "./simple";
+import { type ScopedSpace, spacePeers } from "./space-scope";
 
 /** The main server: an anchor that also keeps the username directory. `url#id` once pinned;
  *  a cluster is several, by spaces (the first that answers serves). */
@@ -216,7 +217,7 @@ export function QuickStart(p: AccountPreparation & { startByPassword: boolean; o
         setMade(true);
       }
       if (!registered()) {
-        await invoke("set_profile", { name: username, avatar: "", color: p.color });
+        await invoke("set_profile", { space, name: username, avatar: "", color: p.color });
         setRegistered(await register(space, username));
       }
       await invoke("dir_enroll_password", { server: registered(), username, password: password() });
@@ -406,12 +407,12 @@ export function UsernameSettings(p: { space: string }) {
     <form class="profile" onSubmit={save}>
       <h3>Имя пользователя</h3>
       <p class="muted">{cur() ? `@${cur()} — по нему вас находят в поиске` : "Не задано: вас можно добавить только по ссылке"}</p>
-      <input placeholder={cur() ? "Новое имя пользователя" : "@имя_пользователя"} maxLength={33} value={user()} onInput={(e) => (setUser(e.currentTarget.value), setMsg(""))} />
+      <input aria-label="Имя пользователя" placeholder={cur() ? "Новое имя пользователя" : "@имя_пользователя"} maxLength={33} value={user()} onInput={(e) => (setUser(e.currentTarget.value), setMsg(""))} />
       <Show when={msg()}><p class="muted small">{msg()}</p></Show>
       <button class="primary" disabled={busy() || !validUsername(user())}>{cur() ? "Сменить" : "Сохранить"}</button>
       <h3>Сервер имён</h3>
       <p class="muted small">Адрес сервера для поиска по имени пользователя и входа по паролю.</p>
-      <input value={srv()} onInput={(e) => setSrv(e.currentTarget.value)} />
+      <input aria-label="Адрес сервера имён" value={srv()} onInput={(e) => setSrv(e.currentTarget.value)} />
       <button type="button" disabled={srv().trim() === server()} onClick={() => {
         srv().trim() && srv().trim() !== DEFAULT_SERVER ? localStorage.setItem("server", srv().trim()) : localStorage.removeItem("server");
         names.clear();
@@ -422,7 +423,7 @@ export function UsernameSettings(p: { space: string }) {
       <form class="profile" onSubmit={repairLink}>
         <h3>Подключить синхронизацию</h3>
         <p class="muted small">Введите пароль аккаунта и откройте Mycel на устройстве, где он создан.</p>
-        <input type="password" autocomplete="current-password" placeholder="Пароль аккаунта" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} />
+        <input type="password" autocomplete="current-password" aria-label="Пароль аккаунта" placeholder="Пароль аккаунта" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} />
         <Show when={passwordMsg()}><p class="error" role="alert">{passwordMsg()}</p></Show>
         <button disabled={busy() || !cur() || !password()}>Подключить</button>
       </form>
@@ -432,8 +433,8 @@ export function UsernameSettings(p: { space: string }) {
       <form class="profile" onSubmit={enablePassword}>
         <h3>Вход на новом устройстве</h3>
         <p class="muted small">Задайте пароль входа длиной от 12 символов. Включить эту возможность можно на устройстве, где создан аккаунт.</p>
-        <input type="password" autocomplete="new-password" placeholder="Пароль аккаунта" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} />
-        <input type="password" autocomplete="new-password" placeholder="Повторите пароль" value={repeat()} onInput={(e) => setRepeat(e.currentTarget.value)} />
+        <input type="password" autocomplete="new-password" aria-label="Пароль аккаунта" placeholder="Пароль аккаунта" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} />
+        <input type="password" autocomplete="new-password" aria-label="Повторите пароль" placeholder="Повторите пароль" value={repeat()} onInput={(e) => setRepeat(e.currentTarget.value)} />
         <Show when={passwordMsg()}><p class="muted small" role="status">{passwordMsg()}</p></Show>
         <button disabled={busy() || password().length < 12 || password() !== repeat()}>Включить вход по паролю</button>
       </form>
@@ -442,22 +443,22 @@ export function UsernameSettings(p: { space: string }) {
   );
 }
 
-type SpaceRow = { id: string; name: string; archiveOnly?: boolean };
+type SpaceRow = ScopedSpace;
 const spacesChanged = () => window.dispatchEvent(new Event("mycel-spaces"));
 
 /** Groups (other spaces) as rows in the chat list: a tap switches to one. */
 export function SpaceRows(p: { current: string; personal: string; groupsOnly?: boolean; last: (id: string) => { text: string; time: string } | undefined; onEnter: (id: string) => void }) {
   const [list, setList] = createSignal<SpaceRow[]>([]);
-  // Other accounts (personal spaces) are switched in Settings, not from the personal chat list.
-  const load = () => invoke<{ spaces: SpaceRow[] }>("status").then((s) => {
-    const inPersonal = s.spaces.some((x) => x.id === p.current && x.name === p.personal);
-    setList(s.spaces.filter((x) => x.id !== p.current && !((inPersonal || p.groupsOnly) && x.name === p.personal)));
-  });
+  let disposed = false;
+  const load = () => invoke<{ current: string; spaces: SpaceRow[] }>("status").then((s) => {
+    if (disposed || s.current !== p.current) return;
+    setList(spacePeers(s.spaces, p.current, p.personal).filter((x) => !p.groupsOnly || x.name !== p.personal));
+  }, () => {});
   onMount(() => {
     load();
     window.addEventListener("mycel-spaces", load);
   });
-  onCleanup(() => window.removeEventListener("mycel-spaces", load));
+  onCleanup(() => { disposed = true; window.removeEventListener("mycel-spaces", load); });
   return (
     <For each={list()}>
       {(s) => (
@@ -473,12 +474,17 @@ export function SpaceRows(p: { current: string; personal: string; groupsOnly?: b
   );
 }
 
-/** Settings top, like Telegram: this device's accounts (personal spaces, each with its own
+export function accountLabel(id: string, index: number, own?: string | null): string {
+  if (own?.trim()) return own;
+  try { return localStorage.getItem(`acct_name:${id}`) || `Аккаунт ${index + 1}`; }
+  catch { return `Аккаунт ${index + 1}`; }
+}
+
+/** This device's accounts (personal spaces, each with its own
  *  @username and chats), a tap switches; «Добавить аккаунт» starts a new one. */
-// shortcut: only the open account runs, others catch up from the mailbox when opened; groups are listed for every account.
+// Only the open account runs; the others catch up from their mailboxes when opened.
 export function Accounts<T extends SpaceRow>(p: { current: string; accounts: T[]; myName?: string | null; onEnter: (id: string) => void; onAdd: () => void; onRemove: (account: T) => void }) {
-  createEffect(() => p.myName && localStorage.setItem(`acct_name:${p.current}`, p.myName));
-  const label = (id: string, i: number) => localStorage.getItem(`acct_name:${id}`) || `Аккаунт ${i + 1}`;
+  const label = (id: string, i: number) => accountLabel(id, i, id === p.current ? p.myName : null);
   return (
     <div class="list">
       <For each={p.accounts}>
@@ -487,7 +493,7 @@ export function Accounts<T extends SpaceRow>(p: { current: string; accounts: T[]
             <button class="row item grow" disabled={a.id === p.current} onClick={() => p.onEnter(a.id)}>
               <CircleUser size={22} />
               <div class="grow">
-                <div>{a.archiveOnly ? "Копия переписки" : a.id === p.current && p.myName ? p.myName : label(a.id, i())}</div>
+                <div>{a.archiveOnly ? "Копия переписки" : label(a.id, i())}</div>
                 <Show when={!a.archiveOnly}><div class="muted small ellipsis">{localStorage.getItem(userKey(a.id)) ? `@${localStorage.getItem(userKey(a.id))}` : "без имени пользователя"}</div></Show>
               </div>
               <Show when={a.id === p.current}><Check size={18} /></Show>

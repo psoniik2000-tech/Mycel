@@ -99,6 +99,19 @@ pub type Profile = (String, String, u8, Vec<u8>);
 type Accounts = HashMap<[u8; 32], (u64, [u8; 32], Vec<[u8; 32]>)>;
 type EnvelopeIndex = ([u8; 32], [u8; 32], u8);
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProfilePhoto {
+    changed_ms: u64,
+    digest: [u8; 32],
+    image: Option<Vec<u8>>,
+}
+
+impl ProfilePhoto {
+    fn key(&self) -> (u64, [u8; 32]) {
+        (self.changed_ms, self.digest)
+    }
+}
+
 /// What a linked device gets from the account root in its join answer: the space Welcome,
 /// (group, partner, is a contact group, Welcome) of every 1:1 group, the history and the root's
 /// device cert for the username (§4.6; absent from older roots).
@@ -450,6 +463,30 @@ impl State {
     }
 
     fn store_event(&self, ev: &Event, chat: &Chat) -> Result<bool> {
+        if let EventBody::ProfilePhoto { changed_ms, image } = &ev.body {
+            ensure!(
+                *changed_ms > 0 && *changed_ms <= ev.timestamp_ms.saturating_add(60_000),
+                "invalid avatar clock"
+            );
+            let digest = image
+                .as_deref()
+                .map_or([255; 32], |b| *blake3::hash(b).as_bytes());
+            let key = format!("profile-photo:{}", hex(&ev.author_device));
+            let old = self.read_photo(&ev.author_device)?;
+            if old.is_none_or(|p| p.key() < (*changed_ms, digest)) {
+                if let Some(b) = image {
+                    mycel_media::validate_avatar_thumb(b)?;
+                }
+                self.store.set_meta(
+                    &key,
+                    &postcard::to_allocvec(&ProfilePhoto {
+                        changed_ms: *changed_ms,
+                        digest,
+                        image: image.clone(),
+                    })?,
+                )?;
+            }
+        }
         let new = self.store.insert_event(
             &ev.id,
             chat_key(chat),
@@ -472,6 +509,29 @@ impl State {
             }
         }
         Ok(new)
+    }
+
+    fn read_photo(&self, device: &DeviceId) -> Result<Option<ProfilePhoto>> {
+        self.store
+            .meta(&format!("profile-photo:{}", hex(device)))?
+            .map(|bytes| postcard::from_bytes(&bytes).map_err(Into::into))
+            .transpose()
+    }
+
+    fn profile_photo(&self, account: &DeviceId) -> Result<Option<ProfilePhoto>> {
+        let linked = self.accounts()?;
+        let mut best = self.read_photo(account)?;
+        for device in linked.keys().filter(|d| *d != account) {
+            if self.account_of(device)? != *account {
+                continue;
+            }
+            if let Some(p) = self.read_photo(device)?
+                && best.as_ref().is_none_or(|old| old.key() < p.key())
+            {
+                best = Some(p);
+            }
+        }
+        Ok(best)
     }
 
     /// Decrypts and stores one envelope; returns the new events (several when it is the
@@ -589,6 +649,9 @@ impl State {
 
 pub struct Node {
     st: Mutex<State>,
+    /// A UI command is allowed to persist a preference on a plain host thread.
+    /// Presence delivery belongs to the runtime that opened this node.
+    runtime: tokio::runtime::Handle,
     net: Net,
     own_relay: Option<String>,
     n0: bool,
@@ -603,6 +666,8 @@ pub struct Node {
     mailbox: Vec<Mailbox>,
     /// Feeds envelopes pulled from the mailbox to the inbox loop.
     box_tx: mpsc::Sender<Vec<Envelope>>,
+    /// Stop feeding a retiring UI even when its bounded event queue is full.
+    retiring: tokio::sync::watch::Sender<bool>,
     /// This phone's FCM token: the mailbox wakes it when something new is posted.
     push_token: Mutex<Option<String>>,
     /// Mailboxes (urls) that have the token since it last changed.
@@ -770,6 +835,7 @@ impl Node {
         let (box_tx, mut box_rx) = mpsc::channel::<Vec<Envelope>>(16);
         let node = Arc::new(Self {
             st: Mutex::new(st),
+            runtime: tokio::runtime::Handle::current(),
             net,
             own_relay: opts.own_relay.clone(),
             n0: opts.n0,
@@ -786,6 +852,7 @@ impl Node {
             frames: Mutex::new(None),
             mailbox,
             box_tx,
+            retiring: tokio::sync::watch::channel(false).0,
             push_token: Mutex::new(None),
             push_registered: Default::default(),
             push_notify: std::sync::atomic::AtomicBool::new(false),
@@ -800,16 +867,24 @@ impl Node {
             recover_wake: Default::default(),
         });
         let (tx, rx) = mpsc::channel(256);
-        let n = node.clone();
+        let weak = Arc::downgrade(&node);
+        let mut retiring = node.retiring.subscribe();
         tokio::spawn(async move {
             loop {
-                let before = n.group_size();
-                // Biased: `close` drains what came in before its barrier on the mailbox queue.
-                let (from, res) = tokio::select! {
+                // Idle receive must not own the very Node that keeps box_tx
+                // alive. An old profile otherwise remains in RAM forever.
+                let (packet, batch) = tokio::select! {
                     biased;
-                    Some((from, msg)) = inbox.recv() => (Some(from), n.handle(from, msg)),
-                    Some(envs) = box_rx.recv() => (None, n.take_envs(envs)),
+                    Some(packet) = inbox.recv() => (Some(packet), None),
+                    Some(envs) = box_rx.recv() => (None, Some(envs)),
                     else => break,
+                };
+                let Some(n) = weak.upgrade() else { break };
+                let before = n.group_size();
+                let (from, res) = match (packet, batch) {
+                    (Some((from, msg)), _) => (Some(from), n.handle(from, msg)),
+                    (None, Some(envs)) => (None, n.take_envs(envs)),
+                    (None, None) => break,
                 };
                 let history_changed = std::mem::take(&mut n.st.lock().unwrap().history_changed);
                 // Someone joined: they cannot read our older profile, so send it again.
@@ -846,7 +921,13 @@ impl Node {
                                 continue;
                             }
                             n.on_call_event(&ev);
-                            let _ = tx.send(ev).await;
+                            if !*retiring.borrow_and_update() {
+                                tokio::select! {
+                                    biased;
+                                    _ = retiring.changed() => {}
+                                    _ = tx.send(ev) => {}
+                                }
+                            }
                         }
                     }
                     Err(e) => eprintln!("mycel: dropped message from {from:?}: {e}"),
@@ -873,8 +954,8 @@ impl Node {
                 }
             }
         });
-        tokio::spawn(node.clone().serve_joins(joins));
-        tokio::spawn(node.clone().serve_conns(conns));
+        tokio::spawn(Self::serve_joins(Arc::downgrade(&node), joins));
+        tokio::spawn(Self::serve_conns(Arc::downgrade(&node), conns));
         if node.keep_blobs {
             node.clone().fetch_missing();
         }
@@ -1303,6 +1384,12 @@ impl Node {
         let mut history = vec![];
         let mut size = 0;
         for (c, e) in events.iter().rev() {
+            // LinkPack is decoded as one postcard object. An old client can
+            // skip a newer event on the normal wire, but not inside a pack.
+            // The root re-sends the current photo after an actual join.
+            if matches!(e.body, EventBody::ProfilePhoto { .. }) {
+                continue;
+            }
             size += postcard::to_allocvec(e)?.len();
             if size > LINK_HISTORY {
                 break;
@@ -1786,6 +1873,42 @@ impl Node {
         Ok(ev)
     }
 
+    /// Only the exact small WebP produced by the uploader travels to peers.
+    pub fn set_profile_photo(&self, image: Option<Vec<u8>>) -> Result<()> {
+        if let Some(b) = &image {
+            mycel_media::validate_avatar_thumb(b)?;
+        }
+        let account = self.account();
+        let last = self.st.lock().unwrap().profile_photo(&account)?;
+        let now = now_ms()?;
+        let changed_ms = last.map_or(now, |old| now.max(old.changed_ms.saturating_add(1)));
+        self.send_everywhere(EventBody::ProfilePhoto { image, changed_ms })?;
+        Ok(())
+    }
+
+    pub fn profile_photo_revision(&self, account: &DeviceId) -> Result<Option<String>> {
+        Ok(self
+            .st
+            .lock()
+            .unwrap()
+            .profile_photo(account)?
+            .and_then(|p| p.image.map(|_| hex(&p.digest))))
+    }
+
+    pub fn profile_photo_bytes(
+        &self,
+        account: &DeviceId,
+        revision: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .st
+            .lock()
+            .unwrap()
+            .profile_photo(account)?
+            .filter(|p| hex(&p.digest) == revision)
+            .and_then(|p| p.image))
+    }
+
     /// Re-sends our profile when its KeyPackage is a month old (they expire after ~3 months),
     /// or always with `force` (a newcomer cannot read what was sent before its join).
     fn refresh_profile(&self, force: bool) -> Result<()> {
@@ -1805,6 +1928,16 @@ impl Node {
             && (force || now_ms()?.saturating_sub(timestamp_ms) > 30 * 86_400_000)
         {
             self.set_profile(&name, &avatar, color)?;
+        }
+        if force {
+            let account = self.account();
+            let photo = self.st.lock().unwrap().profile_photo(&account)?;
+            if let Some(p) = photo {
+                self.send_everywhere(EventBody::ProfilePhoto {
+                    changed_ms: p.changed_ms,
+                    image: p.image,
+                })?;
+            }
         }
         Ok(())
     }
@@ -2723,28 +2856,28 @@ impl Node {
         });
     }
 
-    async fn serve_conns(self: Arc<Self>, mut conns: ConnInbox) {
+    async fn serve_conns(owner: std::sync::Weak<Self>, mut conns: ConnInbox) {
         while let Some(conn) = conns.recv().await {
+            let Some(node) = owner.upgrade() else { break };
             // Only a main server's DirServer answers the directory.
             if conn.alpn() == DIR_ALPN {
                 continue;
             }
             if conn.alpn() == CALL_STATUS_ALPN {
-                let n = self.clone();
-                tokio::spawn(async move { n.serve_call_status(conn).await });
+                tokio::spawn(async move { node.serve_call_status(conn).await });
                 continue;
             }
             if conn.alpn() == CALL_ALPN {
-                if let Err(e) = self.add_call_conn(conn, None) {
+                if let Err(e) = node.add_call_conn(conn, None) {
                     eprintln!("mycel: call connection refused: {e}");
                 }
                 continue;
             }
-            let known = self.st.lock().unwrap().knows(conn.remote_id().as_bytes());
+            let known = node.st.lock().unwrap().knows(conn.remote_id().as_bytes());
             if !known.unwrap_or(false) {
                 continue;
             }
-            let store = (*self.blobs).clone();
+            let store = (*node.blobs).clone();
             tokio::spawn(iroh_blobs::provider::handle_connection(
                 conn,
                 store,
@@ -2759,6 +2892,7 @@ impl Node {
     }
 
     pub async fn close(&self) {
+        self.retiring.send_replace(true);
         let _ = std::fs::remove_dir_all(self.dir.join("view"));
         self.net.close().await;
         // Messages already received still get stored: an empty batch queued behind them is the
@@ -3618,12 +3752,13 @@ impl Node {
         Ok(out)
     }
 
-    async fn serve_joins(self: Arc<Self>, mut joins: JoinInbox) {
+    async fn serve_joins(owner: std::sync::Weak<Self>, mut joins: JoinInbox) {
         while let Some((from, req, reply)) = joins.recv().await {
-            match self.accept_join(from, &req) {
+            let Some(node) = owner.upgrade() else { break };
+            match node.accept_join(from, &req) {
                 Ok(resp) => {
                     let _ = reply.send(resp);
-                    if let Err(e) = self.refresh_profile(true) {
+                    if let Err(e) = node.refresh_profile(true) {
                         eprintln!("mycel: profile resend failed: {e}");
                     }
                 }

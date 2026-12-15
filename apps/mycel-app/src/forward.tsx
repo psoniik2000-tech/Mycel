@@ -1,10 +1,11 @@
 // «Переслать в чат», like in Telegram: the chats of the open space, then groups (other spaces).
 import { invoke } from "@tauri-apps/api/core";
 import { Hash, Users } from "lucide-solid";
-import { createSignal, For, JSX, onMount, Show } from "solid-js";
+import { createSignal, For, JSX, onCleanup, onMount, Show } from "solid-js";
 import { simple, SIMPLE_NAME } from "./simple";
+import { type ScopedSpace, spacePeers } from "./space-scope";
 
-type Space = { id: string; name: string };
+type Space = ScopedSpace;
 
 /** `to`: "" = the space chat, else a person; `space`: set when it is not the open one. */
 export function ForwardList(p: {
@@ -16,8 +17,12 @@ export function ForwardList(p: {
   const [inside, setInside] = createSignal<{ space: Space; people: [string, string][] }>();
   const [busy, setBusy] = createSignal(false);
   const [err, setErr] = createSignal("");
-  onMount(() => invoke<{ spaces: Space[] }>("status").then((s) => setSpaces(s.spaces)));
-  const others = () => spaces().filter((s) => s.id !== p.current);
+  let closed = false;
+  onCleanup(() => { closed = true; });
+  onMount(() => invoke<{ current: string; spaces: Space[] }>("status").then((s) => {
+    if (!closed && s.current === p.current) setSpaces(s.spaces);
+  }, () => {}));
+  const others = () => spacePeers(spaces(), p.current, SIMPLE_NAME);
   // Simple mode has no space chat in the personal space.
   const general = () => !(simple() && spaces().find((s) => s.id === p.current)?.name === SIMPLE_NAME);
   const open = async (s: Space) => {

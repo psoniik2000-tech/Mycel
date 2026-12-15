@@ -172,7 +172,7 @@ async fn other_space(app: &AppHandle, st: &App, id: &str) -> R<Arc<Node>> {
     let root = data_dir(app)?;
     let (cur, pw, opts) = current(st)?;
     let list = spaces::List::load(&root).map_err(|e| e.to_string())?;
-    if id == cur || list.space(id).is_none() {
+    if id == cur || !list.same_profile(&cur, id) {
         return Err("no such space".into());
     }
     if st.node_for(id).is_some() {
@@ -215,11 +215,12 @@ pub async fn forward_to_space(
     app: AppHandle,
     st: State<'_, App>,
     ids: Vec<String>,
+    from: String,
     space: String,
     to: String,
 ) -> R<()> {
     let _owner = super::session::ACCESS.foreground().await;
-    let cur = st.node()?;
+    let cur = st.node_in(&from)?;
     let ids = ids.iter().map(|i| unhex(i)).collect::<R<Vec<_>>>()?;
     let n = other_space(&app, &st, &space).await?;
     let sent = async {
@@ -248,10 +249,12 @@ async fn side_space(app: &AppHandle, st: &App, name: &str) -> R<(String, Arc<Nod
     let (cur, pw, opts) = current(st)?;
     let id = spaces::new_id();
     spaces::List::edit(&root, |l| {
+        let profile_owner = l.profile(&cur).map(str::to_owned);
         l.spaces.push(spaces::Space {
             id: id.clone(),
             name: name.trim().chars().take(64).collect(),
             archive_only: false,
+            profile_owner,
             muted: vec![],
             pinned: vec![],
             archived: vec![],
