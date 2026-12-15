@@ -399,11 +399,38 @@ object Push {
     summary(c, nm, previews(remaining))
   }
 
+  private var lastVisiblePush: Long? = null
+
+  // Called under the show() lock. A visible FCM alert may have already
+  // sounded on msg-wake before the decrypted message became available.
+  // Never count the untagged, deliberately silent data-only wake as one.
+  private fun consumeVisiblePush(c: Context, nm: NotificationManager): Boolean {
+    val replace = runCatching {
+      if (Build.VERSION.SDK_INT < 26) return@runCatching false
+      val hint = nm.activeNotifications.firstOrNull { it.tag == VISIBLE_PUSH_TAG && it.id == 0 }
+        ?: return@runCatching false
+      val note = hint.notification
+      if (note.channelId != MessageChannels.WAKE ||
+        note.groupAlertBehavior == Notification.GROUP_ALERT_SUMMARY ||
+        nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) return@runCatching false
+      val wake = nm.getNotificationChannel(MessageChannels.WAKE) ?: return@runCatching false
+      if (wake.sound == Settings.System.DEFAULT_NOTIFICATION_URI &&
+        NotificationSettings.defaultSoundDisabled(c)) return@runCatching false
+      MessageChannels.replacesVisibleAlert(
+        System.currentTimeMillis() - hint.postTime,
+        hint.postTime == lastVisiblePush,
+        MessageChannels.Existing(wake.id, wake.importance, wake.sound != null, false, false),
+      ).also { if (it) lastVisiblePush = hint.postTime }
+    }.getOrDefault(false)
+    nm.cancel(VISIBLE_PUSH_TAG, 0)
+    return replace
+  }
+
   /** One native child per message lets Android expose a separate direct reply for each. */
   @JvmStatic @Synchronized fun show(c: Context, space: String, chat: String, message: String, title: String, text: String) {
     if (isForeground(c)) return
     val nm = channels(c)
-    if (message.isNotEmpty()) nm.cancel(VISIBLE_PUSH_TAG, 0)
+    val replacingAlert = message.isNotEmpty() && consumeVisiblePush(c, nm)
     val uri = route(space, chat, message)
     val target = open(c, uri)
     val channel = if (message.isEmpty()) MessageChannels.WAKE else messageChannel(nm)
@@ -427,7 +454,8 @@ object Push {
       .setDefaults(NotificationCompat.DEFAULT_ALL)
       .setPriority(if (floating == null) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
       .setContentIntent(target)
-    if (Build.VERSION.SDK_INT >= 26 && floating != null && nm.getNotificationChannel(channel)?.sound == null) {
+    if (replacingAlert || (Build.VERSION.SDK_INT >= 26 && floating != null &&
+        nm.getNotificationChannel(channel)?.sound == null)) {
       b.setSilent(true)
     }
     if (message.isEmpty()) {

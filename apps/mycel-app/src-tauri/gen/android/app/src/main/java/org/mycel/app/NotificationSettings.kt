@@ -131,19 +131,18 @@ object NotificationSettings {
     handler.post { Push.prepareChannels(context); openSystem(context, MessageChannels.WAKE) }
   }
 
+  // A default URI can still mean "None". Inaccessible is not proof of mute.
+  internal fun defaultSoundDisabled(context: Context): Boolean = runCatching {
+    RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_NOTIFICATION) == null
+  }.getOrDefault(false)
+
   private fun quietRoute(context: Context): String? {
     if (Build.VERSION.SDK_INT < 26) return null
     val nm = context.getSystemService(NotificationManager::class.java)
     if (!nm.areNotificationsEnabled()) return null
     val primary = Push.messageAlertChannel(context)
     val overlay = Push.floatingChannel(context, primary, create = false)
-    // A non-null default URI can still point at the system's "None" choice.
-    // An unreadable setting is not proof of a mute.
-    val defaultSilent by lazy {
-      runCatching {
-        RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_NOTIFICATION) == null
-      }.getOrDefault(false)
-    }
+    val defaultSilent by lazy { defaultSoundDisabled(context) }
     fun state(id: String): MessageChannels.Existing? {
       val c = nm.getNotificationChannel(id) ?: return null
       val sound = c.sound != null && (c.sound != Settings.System.DEFAULT_NOTIFICATION_URI || !defaultSilent)

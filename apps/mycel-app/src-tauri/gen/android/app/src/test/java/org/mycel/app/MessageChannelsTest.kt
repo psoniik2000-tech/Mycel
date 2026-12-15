@@ -6,6 +6,21 @@ class MessageChannelsTest {
   private fun old(id: String, rank: Int = 4, sound: Boolean = true, importanceChosen: Boolean = false, soundChosen: Boolean = false) =
     MessageChannels.Existing(id, rank, sound, importanceChosen, soundChosen)
 
+  @Test fun onlyTheFirstImmediateReplacementCoalescesWithAnAudibleWake() {
+    val p = MessageChannels
+    val wake = old(p.WAKE)
+    check(p.replacesVisibleAlert(0, false, wake))
+    check(p.replacesVisibleAlert(5_000, false, wake))
+    check(!p.replacesVisibleAlert(5_001, false, wake))
+    check(!p.replacesVisibleAlert(-1, false, wake))
+    check(!p.replacesVisibleAlert(200, true, wake))
+    check(!p.replacesVisibleAlert(200, false, null))
+    check(!p.replacesVisibleAlert(200, false, old(p.ALERT_V2)))
+    check(!p.replacesVisibleAlert(200, false, wake.copy(importance = 0)))
+    check(!p.replacesVisibleAlert(200, false, wake.copy(importance = 2)))
+    check(!p.replacesVisibleAlert(200, false, wake.copy(sound = false)))
+  }
+
   @Test fun mutedRouteTargetsTheActualCategory() {
     val p = MessageChannels
     val primary = old(p.ALERT_V2)

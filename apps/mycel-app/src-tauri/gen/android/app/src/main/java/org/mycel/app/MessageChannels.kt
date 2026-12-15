@@ -19,6 +19,11 @@ internal object MessageChannels {
     val audible: Boolean get() = importance >= DEFAULT && sound
   }
 
+  // Visible OEM pushes carry no chat or message identity. Coalesce only
+  // with the first immediate replacement, not with a late unrelated pull.
+  fun replacesVisibleAlert(ageMs: Long, alreadyConsumed: Boolean, wake: Existing?): Boolean =
+    !alreadyConsumed && ageMs in 0L..5_000L && wake?.id == WAKE && wake.audible
+
   // Return the first muted route actually in use. A silent overlay must not
   // be reported as working just because the main message channel is audible.
   fun quietRoute(primary: Existing, overlay: Existing?, wake: Existing?): String? = when {
