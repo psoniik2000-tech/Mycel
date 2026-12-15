@@ -1,0 +1,274 @@
+"""Installed Android check. Uses only an offline, disposable emulator and fixture data."""
+import base64
+import os
+import re
+import subprocess as sp
+import time
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+APP = "org.mycel.app"
+PROFILE = "Моё пространство"
+QA_DRAFT = "175249"
+
+
+def adb(*args: str, binary=False):
+    p = sp.run(["adb", *map(str, args)], stdout=sp.PIPE, stderr=sp.PIPE, stdin=sp.DEVNULL, timeout=35)
+    if p.returncode:
+        raise RuntimeError("ADB operation failed: " + str(args[0]))
+    return p.stdout if binary else p.stdout.decode("utf-8", "replace").strip()
+
+
+def sh(*args):
+    return adb("shell", *args)
+
+
+def check(value, case):
+    if not value:
+        raise AssertionError(case)
+    print("PASS", case, flush=True)
+
+
+def top():
+    m = re.search(r"ResumedActivity[^\n]*? u0 ([\w.]+)/", sh("dumpsys", "activity", "activities"), re.I)
+    return m[1] if m else ""
+
+
+def pid():
+    s = sh("pidof", APP)
+    assert re.fullmatch(r"\d+", s), "Mycel activity process absent"
+    return s
+
+
+def tree(package=APP):
+    for attempt in range(4):
+        path = "/data/local/tmp/mycel-qa-tree.xml"
+        try:
+            if "dumped" not in sh("uiautomator", "dump", path):
+                continue
+            nodes = list(ET.fromstring(adb("exec-out", "cat", path, binary=True)).iter("node"))
+            return [n.attrib for n in nodes if n.get("bounds") and (package is None or n.get("package") == package)]
+        except (ET.ParseError, RuntimeError, sp.TimeoutExpired):
+            if attempt == 3:
+                raise
+            time.sleep(0.6)
+    raise AssertionError("No current accessibility tree")
+
+
+def fields(nodes):
+    return [n for n in nodes if n["class"].endswith("EditText") and n.get("enabled") == "true"]
+
+
+def values(n):
+    return [n.get(k, "").strip() for k in ("text", "content-desc", "hint")]
+
+
+def find(nodes, label, prefix=False):
+    if prefix:
+        matches = [n for n in nodes if any(v.startswith(label) for v in values(n))]
+    else:
+        matches = [n for n in nodes if label in values(n)]
+    return next((n for n in matches if n.get("clickable") == "true"), matches[0] if matches else None)
+
+
+def wait(label, prefix=False, package=APP, rounds=7):
+    for _ in range(rounds):
+        if package == APP and "permissioncontroller" in top():
+            key("KEYCODE_BACK")
+        n = find(tree(package), label, prefix)
+        if n:
+            return n
+        time.sleep(0.6)
+    raise AssertionError("Expected control unavailable: " + label)
+
+
+def center(n):
+    a, b, c, d = map(int, re.findall(r"\d+", n["bounds"]))
+    assert c > a and d > b
+    return (a + c) // 2, (b + d) // 2
+
+
+def tap(n):
+    sh("input", "tap", *center(n))
+    time.sleep(0.5)
+
+
+def key(label):
+    sh("input", "keyevent", label)
+    time.sleep(0.45)
+
+
+def ime():
+    match = re.search(r"\bmInputShown=(true|false)\b", sh("dumpsys", "input_method"))
+    assert match, "No Android IME state"
+    return match[1] == "true"
+
+
+def fold_ime():
+    if ime():
+        key("KEYCODE_BACK")
+
+
+def enter(n, value):
+    tap(n)
+    sh("input", "text", value)
+    fold_ime()
+
+
+def expect_ime(visible, draft=None):
+    for _ in range(5):
+        ui = tree()
+        desired = find(ui, "Скрыть клавиатуру" if visible else "Показать клавиатуру")
+        if ime() == visible and desired:
+            field = next((n for n in fields(ui) if n.get("password") != "true"), None)
+            assert field and (draft is None or draft in values(field)), "Draft lost"
+            return desired, field
+        time.sleep(0.5)
+    raise AssertionError("Android IME window did not reach expected visibility")
+
+
+def menu():
+    tap(wait("Главное меню"))
+    return wait("Закрыть меню")
+
+
+def settings():
+    menu()
+    tap(wait("Настройки"))
+    return wait("Закрыть настройки")
+
+
+def dismiss_wizard():
+    if not find(tree(), "Чтобы уведомления приходили"):
+        return
+    node = find(tree(), "Готово")
+    if not node:
+        w, h = map(int, sh("wm", "size").split()[-1].split("x"))
+        sh("input", "swipe", w // 2, 3 * h // 4, w // 2, h // 3, 440)
+        node = wait("Готово")
+    tap(node)
+
+
+def open_space():
+    tap(wait("Создать пространство", rounds=12))
+    fold_ime()
+    password = "fixture" + os.urandom(10).hex()
+    enter(wait("Пароль"), password)
+    enter(wait("Повторите пароль"), password)
+    tap(wait("Продолжить"))
+    for _ in range(10):
+        nodes = tree()
+        display = find(nodes, "Как вас зовут?")
+        if not display and find(nodes, "Остался один шаг"):
+            edits = [n for n in fields(nodes) if n.get("password") != "true"]
+            display = edits[0] if len(edits) == 1 else None
+        if display:
+            enter(display, "QAAndroidFixture")
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("Local profile setup inaccessible")
+    tap(wait("Создать пространство"))
+    time.sleep(3)
+    dismiss_wizard()
+    wait(PROFILE, prefix=True, rounds=12)
+    check(top() == APP, "Offline encrypted local profile created through the installed app")
+
+
+def profile_photo():
+    png = Path(os.environ["RUNNER_TEMP"]) / "QA-Portrait.png"
+    png.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAALgAAADECAIAAACjsXwqAAAC6ElEQVR42u3dwU1cQRBF0U+rI2HlrUMhJkIgEEJxBo7FeywLBjG43utz90Z0caZ6vgHx8OP55ZLeaxmBQBEoAkWgCBSBIoEiUASKQBEoAkWgSKAIFIEiUASKQBEoEigCRaAIFIEiUASKBIpAESgCRaAIFNW3Tz786+OvW//J0++foJBx80c4x82G46s+eDeaDQc0J0L5L0T+9Wk0cdl8fMNnVSBmI2LBlEOJIFLDZSOCSyGUaCLRXBYlTtSzUfqIxK2WRYkzNkA5QUnESbfBuYaCN8qBSoaffZmUCURCoWTmHJbpsBIGhZLJM1kmwkoMFErmz2eZAisBUChJmZVfANN4KNZJ0MQWJazMhUJJ3PS8R9FUKNZJ4gwXJay4epQJxTrJnaeNomFQrJPoqdoomgTFOkmfrY2iMVCsk4IJ2ygCRUFQ3Dsdt4+NIlCUAsW9U3P72CgCRRFQ3DtNt4+NIlAEikARKALFI0/3g4+NIlAEikARKAJFoEigCBSBIlAEikARKNL9oAT9Mfmy7jR5G0WgCBSBIlAEigef4kceG0WgKAiK26fj3rFRBIqyoLh9Cu4dG0WgKA6K26dgwjaKJkGxVNJna6NoGBRLJXqqNormQbFUcudpo2gkFEsldJKr/oSUuHrUDsVSiZveOuq0lERePawETcx7FCVAsVRSZrUOPz8lSVcPK/Pns8yCkrA3s6xMnskyF0oiH49ZmTmHZUYmkArlcCszz76Hz+uov3Y6+eWxzM5JG6AcYmX+GXfQHCuvoZSXwTJTJ+rZKH2rJQ79zp1yKJfQvbjTX5RBXKKvzmAoQVwK3l3FQ3nzlRglpund9766GrJg+h7Q2qD8/XX6NjTd/zG4r/buiuac7zDs66TefF0/4ebYb2vv6+D84MvH8wtgAkWgCBSBIlAEigSKQBEoAkWgCBSBIoEiUASKQBEoAkWgSKAIFIEiUASKQBEoEigCRaAIFIEiUASKBIpAESgCRWP7AwHhAGU7DMcKAAAAAElFTkSuQmCC"))
+    adb("push", png, "/sdcard/Download/QA-Portrait.png")
+    menu()
+    tap(wait("QAAndroidFixture", prefix=True))
+    tap(wait("Выбрать фото профиля"))
+    for _ in range(6):
+        ui = tree(None)
+        p = find(ui, "QA-Portrait.png")
+        if p:
+            tap(p)
+            break
+        choose_files = find(ui, "Обзор") or find(ui, "Browse")
+        root = find(ui, "Показать корневые папки") or find(ui, "Show roots")
+        downloads = find(ui, "Download") or find(ui, "Downloads")
+        next_step = choose_files or downloads or root
+        if next_step:
+            tap(next_step)
+        elif _ == 0:
+            # OEM picker can implement the Files route under its three-dot menu.
+            more = find(ui, "More options")
+            if more:
+                tap(more)
+        time.sleep(0.8)
+    else:
+        raise AssertionError("Android file picker did not expose the prepared synthetic photo")
+    wait("Фото профиля")
+    tap(wait("Сохранить профиль"))
+    wait("Убрать фото", prefix=True)
+    tap(wait("Убрать фото", prefix=True))
+    tap(wait("Сохранить профиль"))
+    check(not find(tree(), "Убрать фото", True), "Android native picker, avatar save and removal")
+    tap(wait("Закрыть настройки"))
+
+
+def main():
+    check(sh("settings", "get", "global", "airplane_mode_on") == "1"
+          and re.search(r"Active default network:\s*(?:none|null|-1)", sh("dumpsys", "connectivity"), re.I),
+          "Emulator has no external network")
+    open_space()
+    original = pid()
+    menu()
+    theme = wait("Ночная тема")
+    for _ in range(12):
+        sh("input", "tap", *center(theme))
+        time.sleep(0.15)
+    check(pid() == original, "Twelve physical theme taps on native Android retained same process")
+    tap(wait("Аккаунты"))
+    wait("Добавить аккаунт")
+    tap(wait("Закрыть меню"))
+    close = settings()
+    w, _ = map(int, sh("wm", "size").split()[-1].split("x"))
+    a, _, c, _ = map(int, re.findall(r"\d+", close["bounds"]))
+    check(0 < a < c < w, "Single settings close button remains inside Android viewport")
+    tap(wait("Уведомления", prefix=True))
+    wait("Уведомления Android")
+    tap(wait("Проверить системное уведомление"))
+    for _ in range(5):
+        dump = sh("dumpsys", "notification")
+        if re.search(r"NotificationRecord[^\r\n]*pkg=org\.mycel\.app", dump):
+            break
+        time.sleep(0.6)
+    else:
+        raise AssertionError("Android OS did not post the self-test notification")
+    check(True, "Settings use real Android notification service (sound and OEM behavior not measured)")
+    key("KEYCODE_BACK")
+    wait("Закрыть настройки")
+    tap(wait("Закрыть настройки"))
+
+    tap(wait(PROFILE, prefix=True))
+    sh("settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
+    fold_ime()
+    control, _ = expect_ime(False)
+    tap(control)
+    expect_ime(True)
+    sh("input", "text", QA_DRAFT)
+    key("KEYCODE_DPAD_LEFT")
+    key("KEYCODE_DPAD_LEFT")
+    control, _ = expect_ime(True, QA_DRAFT)
+    tap(control)
+    control, _ = expect_ime(False, QA_DRAFT)
+    tap(control)
+    expect_ime(True, QA_DRAFT)
+    sh("input", "text", "8")
+    expect_ime(True, "1752849")
+    key("KEYCODE_BACK")
+    expect_ime(False, "1752849")
+    check(pid() == original, "Native Android IME open/hide/reopen/Back retains unsent draft and caret")
+    key("KEYCODE_BACK")
+    wait("Главное меню")
+    profile_photo()
+    check(top() == APP and pid() == original, "Native activity alive after settings, picker, notifications and IME")
+
+
+if __name__ == "__main__":
+    main()

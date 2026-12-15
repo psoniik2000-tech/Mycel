@@ -1,0 +1,127 @@
+name: Mycel 0.5.6 native Android QA
+on:
+  push:
+    branches: [qa/mycel-0.5.6-native-14c67d8]
+    paths:
+      - .github/workflows/mycel-056-native-android.yml
+      - scripts/qa/mycel056/android_smoke.py
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTUP_TOOLCHAIN: stable
+  EXPECTED_SOURCE: 14c67d8abd94eb211e7c5b8ba5bfa7712f4670bb
+  EXPECTED_TREE: 8442c80382577e151773e41429d1f9e5c2d68fd2
+
+jobs:
+  android-native:
+    if: github.event_name == 'push' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/qa/mycel-0.5.6-native-14c67d8'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - name: Pin product source; no production signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$EXPECTED_SOURCE^{tree}")" = "$EXPECTED_TREE"
+          git merge-base --is-ancestor "$EXPECTED_SOURCE" HEAD
+          test -z "$(git diff --name-only "$EXPECTED_SOURCE" HEAD -- Cargo.toml Cargo.lock apps crates)"
+          test ! -e apps/mycel-app/src-tauri/gen/android/keystore.properties
+          test -z "${TAURI_SIGNING_PRIVATE_KEY:-}${ANDROID_KEY_BASE64:-}"
+          printf 'Source %s; debug-signed, installed only on the disposable runner, not uploaded.\n' "$EXPECTED_SOURCE" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - name: Android SDK and locked Rust target
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$JAVA_HOME_17_X64"
+          printf 'JAVA_HOME=%s\n' "$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          printf '%s\n' "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          export JAVA_HOME="$JAVA_HOME_17_X64" PATH="$JAVA_HOME_17_X64/bin:$PATH"
+          sdkmanager --install "platforms;android-37" "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64" >/dev/null
+          rustup target add --toolchain stable x86_64-linux-android
+      - name: Build the exact candidate x86_64 debug APK
+        working-directory: apps/mycel-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export RANLIB_x86_64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib"
+          test -x "$RANLIB_x86_64_linux_android"
+          npm ci
+          npx tauri android build --debug --target x86_64 --apk --ci -- --locked
+          test -z "$(git diff --name-only -- ../..)"
+          mapfile -t apks < <(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -type f)
+          test "${#apks[@]}" = 1
+          apk="$RUNNER_TEMP/mycel-qa.apk"
+          install "${apks[0]}" "$apk"
+          command -v sdkmanager >/dev/null
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/qa-certificate.txt"
+          grep -qi 'CN=Android Debug' "$RUNNER_TEMP/qa-certificate.txt"
+          "$tools/aapt" dump badging "$apk" | grep -E "^package: name='org.mycel.app' versionCode='5006' versionName='0.5.6'" > "$RUNNER_TEMP/qa-package.txt"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/qa-unzip.txt"
+          grep -q '^lib/x86_64/.*\.so$' "$RUNNER_TEMP/qa-unzip.txt"
+          printf 'Verified local APK SHA-256: `%s`\n' "$(sha256sum "$apk" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Actual APK launch and Android accessibility/IME/system permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_USER_HOME="$RUNNER_TEMP/mycel-avd/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager create avd --name mycel_qa --device pixel_5 --package 'system-images;android-35;google_apis;x86_64' --path "$ANDROID_AVD_HOME/mycel_qa.avd" --force <<<no
+          test -s "$ANDROID_AVD_HOME/mycel_qa.avd/config.ini"
+          sed -i 's/^hw.keyboard[ ]*=.*/hw.keyboard=yes/' "$ANDROID_AVD_HOME/mycel_qa.avd/config.ini"
+          if [[ ! -s "$ANDROID_AVD_HOME/mycel_qa.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$ANDROID_AVD_HOME/mycel_qa.avd" > "$ANDROID_AVD_HOME/mycel_qa.ini"
+          fi
+          granted=0
+          cleanup() {
+            status=$?
+            if [[ $status != 0 ]]; then
+              printf 'Android QA stopped before completion. Filtered crash categories (no trace):\n'
+              timeout 10s adb logcat -d -b crash | grep -oE 'SIG(ABRT|ILL|SEGV)|FATAL EXCEPTION|UnsatisfiedLinkError' | sort | uniq -c || true
+            fi
+            timeout 10s adb emu kill >/dev/null 2>&1 || true
+            if [[ $granted == 1 ]]; then sudo -n setfacl -x "u:$(id -un)" /dev/kvm; fi
+          }
+          trap cleanup EXIT
+          accel=off
+          if [[ -c /dev/kvm ]]; then
+            if [[ ! -w /dev/kvm ]] && command -v getfacl >/dev/null && ! getfacl -cp /dev/kvm | grep -q "^user:$(id -un):" && sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm; then granted=1; fi
+            if [[ -w /dev/kvm && -r /dev/kvm ]]; then accel=on; fi
+          fi
+          echo "API 35 x86_64 native emulator, acceleration=$accel"
+          emulator -avd mycel_qa -no-window -no-snapshot -no-boot-anim -noaudio -no-metrics -gpu software -camera-back none -camera-front none -accel "$accel" -cores 2 -memory 3072 > "$RUNNER_TEMP/qa-emulator.log" 2>&1 &
+          emulator_pid=$!
+          adb start-server
+          for _ in $(seq 1 180); do
+            kill -0 "$emulator_pid" 2>/dev/null || { echo 'Emulator exited before activity launch'; exit 1; }
+            [[ "$(timeout 4s adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" != 1 ]] || break
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell cmd connectivity airplane-mode enable
+          adb shell svc data disable
+          adb shell svc wifi disable
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb install "$RUNNER_TEMP/mycel-qa.apk"
+          adb shell pm grant org.mycel.app android.permission.POST_NOTIFICATIONS
+          adb shell am start -W -f 0x10200000 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n org.mycel.app/.MainActivity > "$RUNNER_TEMP/qa-launch.txt"
+          grep -q 'Status: ok' "$RUNNER_TEMP/qa-launch.txt"
+          sleep 8
+          python3 -u scripts/qa/mycel056/android_smoke.py | tee "$RUNNER_TEMP/qa-results.txt"
+          grep '^PASS ' "$RUNNER_TEMP/qa-results.txt" >> "$GITHUB_STEP_SUMMARY"
