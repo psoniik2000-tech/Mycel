@@ -46,7 +46,9 @@ jobs:
           test -d "$JAVA_HOME_17_X64"
           printf 'JAVA_HOME=%s\n' "$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           printf '%s\n' "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
-          export JAVA_HOME="$JAVA_HOME_17_X64" PATH="$JAVA_HOME_17_X64/bin:$PATH"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           sdkmanager --install "platforms;android-37" "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64" >/dev/null
           rustup target add --toolchain stable x86_64-linux-android
       - name: Build the exact candidate x86_64 debug APK
