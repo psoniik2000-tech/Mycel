@@ -6,11 +6,18 @@ using System.Windows.Forms;
 
 internal static class Program
 {
+    private static int ClientDimension(string key, int fallback)
+    {
+        if (int.TryParse(System.Environment.GetEnvironmentVariable(key), out var n) && n >= 350 && n <= 2400)
+            return n;
+        return fallback;
+    }
+
     [System.STAThread]
     private static void Main()
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
-        using var form = new Form { Text = "QA empty WebView2", ClientSize = new Size(1100,720) };
+        using var form = new Form { Text = "QA empty WebView2", ClientSize = new Size(ClientDimension("MYCEL_QA_BLANK_WIDTH",1100), ClientDimension("MYCEL_QA_BLANK_HEIGHT",720)) };
         using var view = new WebView2 { Dock = DockStyle.Fill };
         form.Controls.Add(view);
         string result = System.Environment.GetEnvironmentVariable("MYCEL_QA_BLANK_READY") ?? "";

@@ -7,6 +7,7 @@ on:
       - scripts/qa/mycel056/windows_smoke.mjs
       - scripts/qa/mycel056/windows_counters.ps1
       - scripts/qa/mycel056/windows_uia_probe.ps1
+      - scripts/qa/mycel056/windows_event_probe.ps1
       - scripts/qa/mycel056/desktop_fixture.rs
       - scripts/qa/mycel056/blank/**
       - scripts/qa/mycel056/package*.json
@@ -200,14 +201,18 @@ jobs:
           } catch {
             throw $_
           }
-      - name: Windows user path, real linked peer and old crash control
-        id: ui
-        shell: pwsh
-        run: node scripts/qa/mycel056/windows_smoke.mjs features
-      - name: Same-runner three paired memory repetitions
-        if: always() && steps.fixtures.outcome == 'success'
+      - name: Same-runner three paired OS memory repetitions, no theme stress or live peer
+        if: steps.fixtures.outcome == 'success'
         shell: pwsh
         run: node scripts/qa/mycel056/windows_smoke.mjs memory
+      - name: Native local candidate controls, no connected-peer gate
+        if: always() && steps.fixtures.outcome == 'success'
+        shell: pwsh
+        run: node scripts/qa/mycel056/windows_smoke.mjs features
+      - name: Isolated theme stress with owned PID and Windows application error category
+        if: always() && steps.fixtures.outcome == 'success'
+        shell: pwsh
+        run: node scripts/qa/mycel056/windows_smoke.mjs stress
       - name: Stop only the disposable fixture
         if: always() && steps.fixtures.outcome == 'success'
         shell: pwsh

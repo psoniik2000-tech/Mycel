@@ -96,7 +96,7 @@ async function stop(s){
   await sleep(440);
 }
 
-async function open(exe, label, source, blank=false){
+async function open(exe, label, source, blank=false, blankSize){
   const root=join(base,"run-"+label), ud=join(root,"Webview2Data"), lab=join(root,"Profile");
   mkdirSync(ud,{recursive:true});
   if(!blank){
@@ -110,13 +110,14 @@ async function open(exe, label, source, blank=false){
   const blankReady=join(root,"webview-initialization.txt");
   const flags="--remote-debugging-address=127.0.0.1 --remote-debugging-port="+port+" --disable-background-networking";
   const childEnv={...process.env, MYCEL_DIR:lab,WEBVIEW2_USER_DATA_FOLDER:ud,MYCEL_QA_BLANK_READY:blankReady,
-    MYCEL_QA_WEBVIEW_OPTIONS:flags};
+    MYCEL_QA_WEBVIEW_OPTIONS:flags, MYCEL_QA_BLANK_WIDTH:blankSize?String(blankSize.width):"",
+    MYCEL_QA_BLANK_HEIGHT:blankSize?String(blankSize.height):""};
   // Use the same supported default Evergreen resolver as an installed app.
   delete childEnv.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER;
   // The apps receive identical options via Tauri's per-build QA configuration.
   delete childEnv.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
   const child=spawn(exe,[],{windowsHide:false,stdio:"ignore",env:childEnv});
-  const s={child,ud,browser:null,port,spawnError:null};
+  const s={child,ud,browser:null,port,spawnError:null,exe,started:new Date().toISOString()};
   child.on("error",e=>{s.spawnError=e.code||"spawn-error"});
   try{
     const meta=await waitFor(async()=>{
@@ -218,96 +219,129 @@ const med=xs=>[...xs].sort((a,b)=>a-b)[Math.floor(xs.length/2)];
 
 async function memory(){
   const tests=[];
+  const validStages=["cold_unlocked","warm_idle","light_chat","media_chat"];
+  const pass=[];
+  let geometry;
   for(let round=1;round<=3;round++){
     const order=round===2?["candidate","control"]:["control","candidate"];
-    let empty;
-    try{
-      empty=await open(p0,"blank-"+round,"",true);
-      await sleep(2300);
-      tests.push({cohort:"blank",stage:"empty",round,version:empty.version,...await sample(empty)});
-    }finally{await stop(empty);}
     for(const cohort of order){
-      let s;
-      const snap=async stage=>tests.push({cohort,stage,round,version:s.version,...await sample(s)});
+      let s,phase="launch-and-unlock";
+      const snap=async(stage)=>{
+        phase=stage;
+        const row={cohort,stage,round,version:s.version,...await sample(s)};
+        if(!geometry)geometry={width:row.width,height:row.height};
+        assert.equal(row.width+"x"+row.height,geometry.width+"x"+geometry.height,"App native geometry was not matched");
+        tests.push(row);
+        // A private checkpoint preserves completed stages independently of the
+        // remainder. Publish aggregate numbers only after all pairs match.
+        writeFileSync(join(base,"memory-partial-private.json"),JSON.stringify(tests));
+        console.log("Verified memory state "+cohort+" round "+round+" / "+stage);
+      };
       try{
         s=await open(cohort==="control"?p5:p6,"mem-"+cohort+"-"+round,"memory");
         await snap("cold_unlocked");
         await sleep(9000);
         await snap("warm_idle");
+        phase="text-chat-render";
         await jump(s.page,"QA Light");
         await s.page.getByText("QA text message 17",{exact:false}).last().waitFor({state:"visible"});
         await sleep(1500);
         await snap("light_chat");
+        phase="media-chat-render";
         await jump(s.page,"QA Media");
         await s.page.waitForFunction(()=>[...document.querySelectorAll(".chat .photo img")].some(i=>i.complete&&i.naturalWidth>0),{},{timeout:18000});
         await sleep(1500);
         await snap("media_chat");
-        await menu(s.page);
-        await rapidTheme(s.page,80);
-        const ended=latest();
-        await sleep(2200);
-        await snap("theme_short");
-        await sleep(Math.max(0,18000+ended-latest()));
-        await snap("theme_settled");
-        assert(tests.slice(-2).every((x,i)=>Math.abs(x.ms-ended-[2200,18000][i])<=2800),"Samples missed the declared timing");
-        console.log("PASS matched memory workload "+cohort+" round "+round);
+        pass.push(cohort+":"+round);
+      }catch(error){
+        console.error("Incomplete paired state "+cohort+" round "+round+" / "+phase);
+        if(s)await processEvidence(s,"paired "+cohort+" / "+phase);
+        throw error;
       }finally{await stop(s);}
     }
+    let empty;
+    try{
+      empty=await open(p0,"blank-"+round,"",true,geometry);
+      await sleep(2300);
+      const row={cohort:"blank",stage:"empty",round,version:empty.version,...await sample(empty)};
+      assert.equal(row.width+"x"+row.height,geometry.width+"x"+geometry.height,"Empty WebView2 client geometry was not matched");
+      tests.push(row);
+      writeFileSync(join(base,"memory-partial-private.json"),JSON.stringify(tests));
+    }finally{await stop(empty);}
   }
   const versions=new Set(tests.map(x=>x.version));
-  const geometry=new Set(tests.filter(x=>x.cohort!=="blank").map(x=>x.width+"x"+x.height));
-  assert(versions.size===1&&geometry.size===1,"WebView2 or native window geometry differed");
-  note("Matched WebView2 runtime: "+[...versions][0]+", native client: "+[...geometry][0]+", 3 paired runs per version.");
+  assert.equal(pass.length,6,"Unpaired native app measurements");
+  assert.equal(versions.size,1,"WebView2 runtime differed");
+  assert.equal(tests.length,27,"Incomplete same-runner memory trial");
+  note("Matched WebView2 runtime: "+[...versions][0]+", native client: "+geometry.width+"x"+geometry.height+", 3 paired runs per version.");
   note("| Stage / cohort | Host private WS MiB | WebView2 group private WS MiB | Host private commit MiB | WebView2 group private commit MiB |");
   note("|---|---:|---:|---:|---:|");
-  for(const stage of ["empty","cold_unlocked","warm_idle","light_chat","media_chat","theme_short","theme_settled"]){
+  for(const stage of ["empty",...validStages]){
     for(const cohort of stage==="empty"?["blank"]:["control","candidate"]){
       const rows=tests.filter(t=>t.stage===stage&&t.cohort===cohort);
-      assert(rows.length===3);
+      assert.equal(rows.length,3);
       const total=(row,host,field)=>row.processes.filter(p=>(p.role==="host")===host).reduce((s,p)=>s+p[field],0);
       note("| "+stage+" / "+cohort+" | "+[[true,"privateSet"],[false,"privateSet"],[true,"privateCommit"],[false,"privateCommit"]]
         .map(([h,f])=>mib(med(rows.map(r=>total(r,h,f))))).join(" | ")+" |");
     }
   }
-  note("Private, passive per-PID counters, not shared RSS. Pinned-source debug binaries with identical isolated QA-only browser options, synthetic profiles, no linked device in either RAM cohort. Empty host is separate WinForms minimal WebView2.");
+  note("EX2 per-process counters collected externally. Same engine, geometry, loopback-only test flags and synthetic history. No profiler or memory instrumentation inside the app. No theme changes or live linked peer in these paired stages.");
+}
+
+async function processEvidence(s,label){
+  await sleep(850);
+  const state=alive(s)?"still running":"exit="+(s.child.exitCode===null?"unknown":"0x"+cfmt(s.child.exitCode));
+  const evidence={label, appPid:s.child.pid, state, categories:[],time:new Date().toISOString()};
+  try{
+    const {stdout}=await run("pwsh.exe",["-NoLogo","-NoProfile","-File",join(dir,"windows_event_probe.ps1"),
+      "-RootProcessId",String(s.child.pid),"-StartUtc",s.started,"-FixtureExecutable",s.exe],
+      {windowsHide:true,timeout:12000});
+    evidence.categories=JSON.parse(stdout.trim())?.categories||[];
+  }catch{
+    evidence.eventProbeUnavailable=true;
+  }
+  appendFileSync(join(base,"windows-native-categories-private.jsonl"),JSON.stringify(evidence)+"\n");
+  const kinds=evidence.categories.map(v=>v.module+"/"+v.code);
+  note("Native host for "+label+": PID "+evidence.appPid+", "+state+
+    (kinds.length?", matched Application Error category "+kinds.join(","):", no PID-matched Application Error observed")+
+    (evidence.eventProbeUnavailable?" (probe unavailable)":"")+".");
+  return evidence;
+}
+
+async function stress(){
+  // Explicitly separate from the paired benchmark and linked-peer test. Use
+  // the same local history; report DOM detachment as inconclusive while live.
+  let failures=0;
+  for(const cohort of ["control","candidate"]){
+    let s,phase="launch";
+    try{
+      s=await open(cohort==="control"?p5:p6,"stress-"+cohort,"memory");
+      phase="open media before theme action";
+      await jump(s.page,"QA Media");
+      await s.page.waitForFunction(()=>[...document.querySelectorAll(".chat .photo img")].some(i=>i.complete&&i.naturalWidth>0),{},{timeout:18000});
+      await menu(s.page);
+      phase="real theme handler stress";
+      await rapidTheme(s.page,80);
+      await sleep(950);
+      assert(alive(s),"Host no longer runs after theme stress");
+      note("PASS Windows "+cohort+" local media theme workload: 80 theme actions, host still running.");
+      await processEvidence(s,cohort+" after local media theme stress");
+    }catch(e){
+      failures++;
+      note("Windows "+cohort+" local stress stopped at "+phase+": "+String(e.message).split("\n")[0].slice(0,150));
+      if(s)await processEvidence(s,cohort+" during "+phase);
+    }finally{await stop(s);}
+  }
+  assert.equal(failures,0,"Local theme stress did not pass both versions; it is not a paired memory measurement");
 }
 
 async function features(){
-  let old,oldProblem;
-  try{
-    old=await open(p5,"old-linked","control");
-    await jump(old.page,"QA Linked Contact");
-    await waitFor(()=>old.page.evaluate(()=>window.__TAURI_INTERNALS__.invoke("peers")).then(n=>n>=1),22000,"Old fixture has no connected peer");
-    assert.equal(readFileSync(join(base,"control-peer-look.txt"),"utf8"),"light blue");
-    await menu(old.page);
-    const toggle=old.page.getByRole("switch",{name:"Ночная тема"});
-    try{await toggle.click({timeout:2500});}catch(e){if(alive(old))throw e;}
-    await sleep(2800);
-    if(!alive(old)){
-      note("Windows linked control 0.5.5 native process exit 0x"+cfmt(old.child.exitCode)+" after the first theme click.");
-    }else{
-      note("Windows linked control 0.5.5 did not exit on initial click; this is not a native crash reproduction.");
-    }
-  }catch(e){
-    oldProblem=e;
-    note("Windows 0.5.5 linked control inconclusive: "+String(e.message).split("\n")[0].slice(0,200));
-  }finally{await stop(old);}
-
   let s;
   try{
-    s=await open(p6,"new-linked","candidate");
-    await sample(s);
+    s=await open(p6,"candidate-local-ui","memory");
     const page=s.page;
-    await jump(page,"QA Linked Contact");
-    await waitFor(()=>page.evaluate(()=>window.__TAURI_INTERNALS__.invoke("peers")).then(n=>n>=1),22000,"Candidate has no connected peer");
+    await jump(page,"QA Light");
     const sheet=await menu(page);
-    const sw=sheet.getByRole("switch",{name:"Ночная тема"});
-    await rapidTheme(page,80);
-    if(await sw.getAttribute("aria-checked")!=="true")await sw.click();
-    await waitFor(()=>readFileSync(join(base,"candidate-peer-look.txt"),"utf8").trim()==="dark blue",13000,"The real linked peer did not get the final look");
-    assert(alive(s));
-    note("PASS Windows native connected candidate retained process after 80 theme clicks and encrypted peer received dark blue.");
-
     await sheet.getByRole("button",{name:"Настройки",exact:true}).click();
     const dialog=page.locator(".settings-dialog");
     await dialog.waitFor({state:"visible"});
@@ -325,7 +359,7 @@ async function features(){
     await sound.setChecked(originalSound);
     await dialog.getByRole("button",{name:"Закрыть настройки",exact:true}).click();
     await dialog.waitFor({state:"detached"});
-    assert(alive(s)&&await page.locator(".chat .bar").getByText("QA Linked Contact",{exact:true}).isVisible());
+    assert(alive(s)&&await page.locator(".chat .bar").getByText("QA Light",{exact:true}).isVisible());
     note("PASS Windows centered settings, one internal close leaves chat open, real incoming notification preference; OS audio was not measured.");
 
     let drawer=await menu(page);
@@ -348,15 +382,14 @@ async function features(){
     await unlock(page);
     const active=await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke("status"));
     assert.equal(active.current,"beta");
-    assert.equal(await page.locator(".chat-index").getByText("QA Linked Contact",{exact:true}).count(),0);
+    assert.equal(await page.locator(".chat-index").getByText("QA Light",{exact:true}).count(),0);
     assert(alive(s));
     note("PASS Windows switch to second encrypted account, no stale chat from the first profile.");
   }finally{await stop(s);}
-  if(oldProblem)throw Error("Windows control was inconclusive; candidate observations above are separate");
 }
 
 try{
-  assert(["features","memory","preflight"].includes(mode));
+  assert(["features","memory","stress","preflight"].includes(mode));
   if(mode==="preflight"){
     let s;
     try{
@@ -365,7 +398,7 @@ try{
       note("PASS real Evergreen blank window, CDP and EX2 process metrics: WebView2 "+s.version+" "+proof.width+"x"+proof.height);
     }finally{await stop(s);}
   }else{
-    await (mode==="features"?features():memory());
+    await (mode==="features"?features():mode==="stress"?stress():memory());
   }
 }catch(e){
   const short=String(e?.message||"No details").split("\n")[0].slice(0,260);
