@@ -56,14 +56,20 @@ def tree(package=APP):
 
 
 def fields(nodes):
-    return [n for n in nodes if n["class"].endswith("EditText") and n.get("enabled") == "true"]
+    return [n for n in nodes if n["class"].endswith("EditText") and n.get("enabled") == "true" and visible(n)]
 
 
 def values(n):
     return [n.get(k, "").strip() for k in ("text", "content-desc", "hint")]
 
 
+def visible(n):
+    bounds = [int(x) for x in re.findall(r"-?\d+", n.get("bounds", ""))]
+    return len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]
+
+
 def find(nodes, label, prefix=False):
+    nodes = [n for n in nodes if visible(n)]
     if prefix:
         matches = [n for n in nodes if any(v.startswith(label) for v in values(n))]
     else:
@@ -83,7 +89,7 @@ def wait(label, prefix=False, package=APP, rounds=7):
 
 
 def center(n):
-    a, b, c, d = map(int, re.findall(r"\d+", n["bounds"]))
+    a, b, c, d = map(int, re.findall(r"-?\d+", n["bounds"]))
     assert c > a and d > b
     return (a + c) // 2, (b + d) // 2
 
@@ -119,9 +125,15 @@ def expect_ime(visible, draft=None):
     for _ in range(5):
         ui = tree()
         desired = find(ui, "Скрыть клавиатуру" if visible else "Показать клавиатуру")
-        if ime() == visible and desired:
-            field = next((n for n in fields(ui) if n.get("password") != "true"), None)
+        opposite = find(ui, "Показать клавиатуру" if visible else "Скрыть клавиатуру")
+        if ime() == visible and desired and not opposite:
+            edits = [n for n in fields(ui) if n.get("password") != "true"]
+            field = find(edits, "Сообщение") or (edits[0] if len(edits) == 1 else None)
             assert field and (draft is None or draft in values(field)), "Draft lost"
+            if visible:
+                assert field.get("focused") == "true", "Composer focus lost"
+            if draft is not None:
+                assert not find([x for x in ui if not x["class"].endswith("EditText")], draft), "Draft sent unexpectedly"
             return desired, field
         time.sleep(0.5)
     raise AssertionError("Android IME window did not reach expected visibility")
@@ -230,31 +242,50 @@ def profile_photo():
     tap(wait("Закрыть настройки"))
 
 
-def main():
-    check(sh("settings", "get", "global", "airplane_mode_on") == "1"
-          and re.search(r"Active default network:\s*(?:none|null|-1)", sh("dumpsys", "connectivity"), re.I),
-          "Emulator has no external network")
-    open_space()
-    original = pid()
-    menu()
-    theme = wait("Ночная тема")
-    for _ in range(12):
-        sh("input", "tap", *center(theme))
-        time.sleep(0.15)
-    check(pid() == original, "Twelve physical theme taps on native Android retained same process")
-    tap(wait("Аккаунты"))
-    wait("Добавить аккаунт")
-    tap(wait("Закрыть меню"))
+def scroll_settings(forward=True):
+    w, h = map(int, sh("wm", "size").split()[-1].split("x"))
+    top_y, bottom_y = h // 3, 4 * h // 5
+    start, end = (bottom_y, top_y) if forward else (top_y, bottom_y)
+    sh("input", "swipe", w // 2, start, w // 2, end, 450)
+    time.sleep(0.5)
+
+
+def notification_flow():
     close = settings()
     w, _ = map(int, sh("wm", "size").split()[-1].split("x"))
-    a, _, c, _ = map(int, re.findall(r"\d+", close["bounds"]))
-    check(0 < a < c < w, "Single settings close button remains inside Android viewport")
-    tap(wait("Уведомления", prefix=True))
-    wait("Уведомления Android")
-    tap(wait("Проверить системное уведомление"))
-    for _ in range(5):
+    a, _, c, _ = map(int, re.findall(r"-?\d+", close["bounds"]))
+    check(0 < a < c < w and sum(1 for n in tree() if visible(n) and
+        n.get("clickable") == "true" and "Закрыть настройки" in values(n)) == 1,
+        "Single settings close button remains inside Android viewport")
+    for _ in range(3):
+        ui = tree()
+        if find(ui, "К разделам настроек") and find(ui, "Уведомления"):
+            break
+        # The Android WebView may publish the row as its title, its combined
+        # label with the subtitle, or text nested inside its touch target.
+        row = find(ui, "Уведомления") or find(ui, "Уведомления", prefix=True) or find(ui, "Звук, баннеры и фоновая связь")
+        if row:
+            tap(row)
+        else:
+            scroll_settings()
+    ui = tree()
+    assert find(ui, "К разделам настроек") and find(ui, "Уведомления"), "Notifications settings navigation did not open"
+    check(True, "Android opened the actual dedicated notification settings page")
+    test_button = "Проверить системное уведомление"
+    for _ in range(4):
+        ui = tree()
+        target = find(ui, test_button) or find(ui, test_button, prefix=True)
+        if target:
+            tap(target)
+            break
+        # Only native Android controls from the expected child page are eligible.
+        assert find(ui, "К разделам настроек") and find(ui, "Уведомления"), "Wrong page during notification scroll"
+        scroll_settings()
+    else:
+        raise AssertionError("Android system notification control not visible after scrolling the correct page")
+    for _ in range(6):
         dump = sh("dumpsys", "notification")
-        if re.search(r"NotificationRecord[^\r\n]*pkg=org\.mycel\.app", dump):
+        if re.search(r"NotificationRecord[^\r\n]*?(?:pkg|package)=org\.mycel\.app\b", dump):
             break
         time.sleep(0.6)
     else:
@@ -262,8 +293,12 @@ def main():
     check(True, "Settings use real Android notification service (sound and OEM behavior not measured)")
     key("KEYCODE_BACK")
     wait("Закрыть настройки")
+    assert not find(tree(), "К разделам настроек"), "Android Back did not return to settings groups"
     tap(wait("Закрыть настройки"))
 
+
+def ime_flow():
+    original = pid()
     tap(wait(PROFILE, prefix=True))
     sh("settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
     fold_ime()
@@ -282,11 +317,61 @@ def main():
     expect_ime(True, "1752849")
     key("KEYCODE_BACK")
     expect_ime(False, "1752849")
-    check(pid() == original, "Native Android IME open/hide/reopen/Back retains unsent draft and caret")
+    check(pid() == original and top() == APP, "Native Android IME open/hide/reopen/Back retains unsent draft and caret")
     key("KEYCODE_BACK")
     wait("Главное меню")
-    profile_photo()
-    check(top() == APP and pid() == original, "Native activity alive after settings, picker, notifications and IME")
+
+
+def restart_existing_profile():
+    # Only the disposable installed fixture. Don't clear its data; require the
+    # real remembered encrypted account to reopen before the independent phase.
+    sh("am", "force-stop", APP)
+    result = sh("am", "start", "-W", "-a", "android.intent.action.MAIN", "-c",
+                "android.intent.category.LAUNCHER", "-n", APP + "/.MainActivity")
+    assert "Status: ok" in result, "Synthetic Android activity restart failed"
+    time.sleep(4)
+    wait(PROFILE, prefix=True, rounds=12)
+    check(top() == APP, "Remembered encrypted Android profile reopened without a password prompt")
+
+
+def main():
+    check(sh("settings", "get", "global", "airplane_mode_on") == "1"
+          and re.search(r"Active default network:\s*(?:none|null|-1)", sh("dumpsys", "connectivity"), re.I),
+          "Emulator has no external network")
+    open_space()
+    original = pid()
+    menu()
+    theme = wait("Ночная тема")
+    for _ in range(12):
+        sh("input", "tap", *center(theme))
+        time.sleep(0.15)
+    check(pid() == original, "Twelve physical theme taps on native Android retained same process")
+    tap(wait("Аккаунты"))
+    wait("Добавить аккаунт")
+    check(True, "Android account chooser expands and exposes the add account action")
+    tap(wait("Закрыть меню"))
+    failures = []
+    for i, (name, scenario) in enumerate([("notifications", notification_flow), ("IME", ime_flow), ("avatar", profile_photo)]):
+        try:
+            if i > 0:
+                restart_existing_profile()
+            same = pid()
+            scenario()
+            check(top() == APP and pid() == same, "Native activity remains alive after " + name)
+        except (AssertionError, RuntimeError, sp.TimeoutExpired) as e:
+            print("FAILED " + name + ": " + str(e).splitlines()[0][:180], flush=True)
+            if name == "notifications":
+                try:
+                    ui = tree()
+                    tokens = ["Настройки", "Уведомления", "К разделам настроек",
+                              "Уведомления Android", "Звук и баннеры в настройках Android",
+                              "Проверить системное уведомление"]
+                    print("Known controls present: " + ",".join(str(i + 1) for i, token in enumerate(tokens) if find(ui, token)) +
+                          "; app foreground=" + str(top() == APP), flush=True)
+                except Exception:
+                    print("No additional safe accessibility diagnostics", flush=True)
+            failures.append(name)
+    assert not failures, "Unverified native Android checks: " + ", ".join(failures)
 
 
 if __name__ == "__main__":
