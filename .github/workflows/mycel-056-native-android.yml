@@ -13,8 +13,8 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   RUSTUP_TOOLCHAIN: stable
-  EXPECTED_SOURCE: 14c67d8abd94eb211e7c5b8ba5bfa7712f4670bb
-  EXPECTED_TREE: 8442c80382577e151773e41429d1f9e5c2d68fd2
+  EXPECTED_SOURCE: 988c291e6b3701b455c5f818a7476866b5aea4cc
+  EXPECTED_TREE: 5f6e4bb76e54a7692ee3caec254d1f852423dfa5
 
 jobs:
   android-native:
@@ -73,19 +73,38 @@ jobs:
           test -x "$RANLIB_x86_64_linux_android"
           npm ci
           npx tauri android build --debug --target x86_64 --apk --ci -- --locked
-          test -z "$(git diff --name-only -- ../..)"
-          mapfile -t apks < <(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -type f)
-          test "${#apks[@]}" = 1
+          if ! git diff --quiet HEAD -- ../..; then
+            git diff --name-only HEAD -- ../..
+            echo '::error::The build changed tracked source or configuration'
+            exit 1
+          fi
+      - name: Check generated APK package, debug certificate, ABI and SHA
+        working-directory: apps/mycel-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate=src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+          test -s "$candidate" || { echo '::error::Expected universal debug APK missing'; exit 1; }
           apk="$RUNNER_TEMP/mycel-qa.apk"
-          install "${apks[0]}" "$apk"
-          command -v sdkmanager >/dev/null
+          install -m 0644 "$candidate" "$apk"
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
-          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/qa-certificate.txt"
-          grep -qi 'CN=Android Debug' "$RUNNER_TEMP/qa-certificate.txt"
-          "$tools/aapt" dump badging "$apk" | grep -E "^package: name='org.mycel.app' versionCode='5006' versionName='0.5.6'" > "$RUNNER_TEMP/qa-package.txt"
+          if ! "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/qa-certificate.txt" ||
+             ! grep -qi 'CN=Android Debug' "$RUNNER_TEMP/qa-certificate.txt"; then
+            echo '::error::Debug APK certificate not verified'
+            exit 1
+          fi
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/qa-package.txt"
+          if ! grep -qE "^package: name='org.mycel.app' versionCode='5006' versionName='0.5.6'" "$RUNNER_TEMP/qa-package.txt"; then
+            grep '^package:' "$RUNNER_TEMP/qa-package.txt" || true
+            echo '::error::Unexpected package or version metadata'
+            exit 1
+          fi
           unzip -Z1 "$apk" > "$RUNNER_TEMP/qa-unzip.txt"
-          grep -q '^lib/x86_64/.*\.so$' "$RUNNER_TEMP/qa-unzip.txt"
-          printf 'Verified local APK SHA-256: `%s`\n' "$(sha256sum "$apk" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+          if ! grep -q '^lib/x86_64/.*[.]so$' "$RUNNER_TEMP/qa-unzip.txt"; then
+            echo '::error::Native x86_64 library absent from debug APK'
+            exit 1
+          fi
+          printf 'Verified local debug APK SHA-256: `%s`\n' "$(sha256sum "$apk" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
       - name: Actual APK launch and Android accessibility/IME/system permissions
         shell: bash
         run: |

@@ -53,16 +53,16 @@ if(mode==="images"){
   process.exit(0);
 }
 assert(process.platform==="win32", "Native Windows runner required");
-const relay=readFileSync(join(base,"relay.txt"),"utf8").trim();
-assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(relay), "Fixture relay not strictly loopback");
+const preflight=mode==="preflight";
+const relay=preflight?"":readFileSync(join(base,"relay.txt"),"utf8").trim();
+assert(preflight||/^http:\/\/127\.0\.0\.1:\d+$/.test(relay), "Fixture relay not strictly loopback");
 const ports={n:9851};
 const p5=process.env.MYCEL_CONTROL_EXE;
 const p6=process.env.MYCEL_CANDIDATE_EXE;
 const p0=process.env.MYCEL_EMPTY_EXE;
-const runtime=process.env.MYCEL_WEBVIEW_RUNTIME;
-assert([p5,p6,p0,runtime].every(existsSync), "A native executable or runtime is absent");
+assert((preflight?[p0]:[p5,p6,p0]).every(existsSync), "Native executable not present");
 const cfmt=v=>(v>>>0).toString(16).padStart(8,"0");
-const alive=s=>s.child.exitCode===null&&!s.child.signalCode;
+const alive=s=>!!s.child.pid && s.child.exitCode===null&&!s.child.signalCode;
 const latest=()=>performance.now();
 async function waitFor(test, limit, label){
   const deadline=Date.now()+limit;
@@ -101,13 +101,17 @@ async function open(exe, label, source, blank=false){
     cpSync(join(base,source),lab,{recursive:true,errorOnExist:true,force:false});
   }
   const port=ports.n++;
-  const child=spawn(exe,[],{windowsHide:false,stdio:"ignore",env:{...process.env,
-    MYCEL_DIR:lab, WEBVIEW2_BROWSER_EXECUTABLE_FOLDER:runtime, WEBVIEW2_USER_DATA_FOLDER:ud,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-port="+port+" --remote-debugging-address=127.0.0.1 --disable-background-networking",
-    LOCALAPPDATA:process.env.LOCALAPPDATA,
-  }});
-  child.on("error",()=>{});
-  const s={child,ud,browser:null,port};
+  const blankReady=join(root,"webview-initialization.txt");
+  const flags="--remote-debugging-port="+port+" --disable-background-networking";
+  const childEnv={...process.env, MYCEL_DIR:lab,WEBVIEW2_USER_DATA_FOLDER:ud,MYCEL_QA_BLANK_READY:blankReady,
+    MYCEL_QA_WEBVIEW_OPTIONS:flags};
+  // Use the same supported default Evergreen resolver as an installed app.
+  delete childEnv.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER;
+  if(blank)delete childEnv.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
+  else childEnv.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=flags;
+  const child=spawn(exe,[],{windowsHide:false,stdio:"ignore",env:childEnv});
+  const s={child,ud,browser:null,port,spawnError:null};
+  child.on("error",e=>{s.spawnError=e.code||"spawn-error"});
   try{
     const uri="http://127.0.0.1:"+port;
     const meta=await waitFor(async()=>{
@@ -115,8 +119,8 @@ async function open(exe, label, source, blank=false){
       const r=await fetch(uri+"/json/version",{signal:AbortSignal.timeout(1200)});
       return r.ok? await r.json():false;
     },35000,"No native WebView2 CDP endpoint");
-    s.version=meta.Browser;
-    assert(typeof s.version==="string"&&/\d+\.\d+\.\d+\.\d+/.test(s.version),"No actual WebView2 version");
+    s.version=(meta.Browser||"").match(/\d+\.\d+\.\d+\.\d+/)?.[0];
+    assert(s.version,"No actual WebView2 version");
     const browser=await chromium.connectOverCDP(uri,{timeout:12000, noDefaults:true});
     s.browser=browser;
     const context=browser.contexts()[0];
@@ -143,10 +147,18 @@ async function open(exe, label, source, blank=false){
       await unlock(page);
     }
     return s;
-  }catch(_){
-    const exit=child.exitCode===null?"active/unknown":cfmt(child.exitCode);
+  }catch(error){
+    const exit=s.spawnError||(child.exitCode===null?"active/unknown":cfmt(child.exitCode));
+    const phase=String(error?.message||"unknown startup phase").split("\n")[0].slice(0,105);
+    const init=blank&&existsSync(blankReady)?readFileSync(blankReady,"utf8").trim().slice(0,55):"no blank readiness";
+    try{
+      const observed=await sample(s);
+      console.log("Native window proof "+label+" "+observed.width+"x"+observed.height+" roles="+observed.processes.map(x=>x.role).sort().join(","));
+    }catch(e){
+      console.log("No complete native window proof for "+label+"; category "+String(e?.code||e?.name||"unobserved"));
+    }
     await stop(s);
-    throw Error("Native startup failed for "+label+"; process status "+exit);
+    throw Error("Native startup failed for "+label+"; "+phase+"; "+init+"; process "+exit);
   }
 }
 
@@ -322,8 +334,17 @@ async function features(){
 }
 
 try{
-  assert(["features","memory"].includes(mode));
-  await (mode==="features"?features():memory());
+  assert(["features","memory","preflight"].includes(mode));
+  if(mode==="preflight"){
+    let s;
+    try{
+      s=await open(p0,"standalone-probe","",true);
+      const proof=await sample(s);
+      note("PASS real Evergreen blank window, CDP and EX2 process metrics: WebView2 "+s.version+" "+proof.width+"x"+proof.height);
+    }finally{await stop(s);}
+  }else{
+    await (mode==="features"?features():memory());
+  }
 }catch(e){
   const short=String(e?.message||"No details").split("\n")[0].slice(0,260);
   console.error("Windows native QA did not pass: "+short);
