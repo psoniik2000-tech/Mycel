@@ -254,7 +254,7 @@ object Push {
 
   fun messageAlertChannel(c: Context): String = messageChannel(channels(c))
 
-  fun floatingChannel(c: Context, channel: String): String? {
+  fun floatingChannel(c: Context, channel: String, create: Boolean = true): String? {
     if (!Settings.canDrawOverlays(c)) return null
     if (Build.VERSION.SDK_INT < 26) return channel
     val nm = c.getSystemService(NotificationManager::class.java)
@@ -264,6 +264,8 @@ object Push {
       Build.VERSION.SDK_INT, base, existing(nm, MessageChannels.FLOATING),
       existing(nm, MessageChannels.FLOATING_V2),
     ) ?: return null
+    // Reading diagnostics must not provision an overlay category.
+    if (!create) return choice.takeIf { nm.getNotificationChannel(it) != null }
     // Android plays the selected channel and owns the shade entry. Mycel's
     // optional overlay is visual only, never a second ringtone.
     if (nm.getNotificationChannel(choice) == null) nm.createNotificationChannel(

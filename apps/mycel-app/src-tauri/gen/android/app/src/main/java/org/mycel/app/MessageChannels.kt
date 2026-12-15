@@ -19,6 +19,15 @@ internal object MessageChannels {
     val audible: Boolean get() = importance >= DEFAULT && sound
   }
 
+  // Return the first muted route actually in use. A silent overlay must not
+  // be reported as working just because the main message channel is audible.
+  fun quietRoute(primary: Existing, overlay: Existing?, wake: Existing?): String? = when {
+    !primary.audible -> primary.id
+    overlay != null && !overlay.audible -> overlay.id
+    wake != null && !wake.audible -> wake.id
+    else -> null
+  }
+
   fun primary(api: Int, legacy: Existing?, alert: Existing?, current: Existing?): String {
     if (api < 26) return LEGACY
     if (current != null) return current.id

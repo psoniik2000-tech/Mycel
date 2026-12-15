@@ -63,7 +63,14 @@ BRIDGE = r"""
      return photo();
    }
    if(cmd==="profile_avatar")return a.space===q.space&&a.revision===rev?photo():null;
-   if(cmd==="android_notification_settings"){q.calls.push(a.action);return a.action==="status"?"1,1,0":"";}
+   if(cmd==="android_notification_settings"){
+      q.calls.push(a.action);
+      if(a.action==="soundStatus"){
+        if(q.holdSound){q.holdSound=false;return new Promise(r=>q.readSound=r);}
+        return q.soundStatus || "";
+      }
+      return a.action==="status"?"1,1,0":"";
+   }
    if(cmd==="set_notification_sound"){q.calls.push(a.enabled);return;}
    if(cmd==="android_background_mode")return a.enabled??false;
    if(cmd==="composer_ime")return false;
@@ -139,7 +146,19 @@ def run(ctx, mobile, webp, png, shots):
     if mobile:
         modal.get_by_role("button",name="Звук уведомлений закрытого Mycel").click()
         p.wait_for_function("qa.calls.includes('wake')")
-        check(p.evaluate("qa.calls.includes('soundStatus')"),key+" reads actual native sound status")
+        check(p.evaluate("qa.calls.includes('soundStatus')"),key+" queries the sound-status bridge")
+        warning = "Плашки Mycel без звука."
+        p.evaluate("s=>{qa.soundStatus=s;dispatchEvent(new Event('focus'))}", warning)
+        modal.get_by_text(warning, exact=True).wait_for()
+        modal.get_by_role("button", name="Звук и баннеры в настройках Android").click()
+        p.wait_for_function("qa.calls.includes('system')")
+        p.evaluate("qa.holdSound=true;dispatchEvent(new Event('focus'))")
+        p.wait_for_function("!!qa.readSound")
+        p.evaluate("qa.soundStatus='';document.dispatchEvent(new Event('visibilitychange'))")
+        modal.get_by_text(warning, exact=True).wait_for(state="detached")
+        p.evaluate("s=>{qa.readSound(s)}", warning)
+        p.evaluate("()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+        check(not modal.get_by_text(warning, exact=True).count(),key+" late overlay mute warning ignored after returning")
         modal.get_by_role("button",name="Проверить системное уведомление").click()
         p.wait_for_function("qa.calls.includes('test')")
         p.go_back()

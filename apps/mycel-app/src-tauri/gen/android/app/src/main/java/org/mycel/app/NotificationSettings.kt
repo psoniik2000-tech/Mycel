@@ -119,7 +119,10 @@ object NotificationSettings {
   @JvmStatic fun open(context: Context) {
     handler.post {
       if ((context as? MainActivity)?.requestNotifications(interactive = true) != true) {
-        openSystem(context)
+        val quiet = runCatching { quietRoute(context) }.getOrNull()
+        // Closed-app pushes have their own settings button; keep the main
+        // button useful if only that separate category is muted.
+        openSystem(context, quiet?.takeUnless { it == MessageChannels.WAKE })
       }
     }
   }
@@ -128,18 +131,42 @@ object NotificationSettings {
     handler.post { Push.prepareChannels(context); openSystem(context, MessageChannels.WAKE) }
   }
 
+  private fun quietRoute(context: Context): String? {
+    if (Build.VERSION.SDK_INT < 26) return null
+    val nm = context.getSystemService(NotificationManager::class.java)
+    if (!nm.areNotificationsEnabled()) return null
+    val primary = Push.messageAlertChannel(context)
+    val overlay = Push.floatingChannel(context, primary, create = false)
+    // A non-null default URI can still point at the system's "None" choice.
+    // An unreadable setting is not proof of a mute.
+    val defaultSilent by lazy {
+      runCatching {
+        RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_NOTIFICATION) == null
+      }.getOrDefault(false)
+    }
+    fun state(id: String): MessageChannels.Existing? {
+      val c = nm.getNotificationChannel(id) ?: return null
+      val sound = c.sound != null && (c.sound != Settings.System.DEFAULT_NOTIFICATION_URI || !defaultSilent)
+      return MessageChannels.Existing(id, c.importance, sound, false, false)
+    }
+    return MessageChannels.quietRoute(
+      state(primary) ?: return primary, overlay?.let(::state), state(MessageChannels.WAKE),
+    )
+  }
+
   @JvmStatic fun soundStatus(context: Context): String {
     val nm = context.getSystemService(NotificationManager::class.java)
     if (!nm.areNotificationsEnabled()) return "Уведомления Mycel отключены в Android."
     if (nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
       return "Режим «Не беспокоить» может заглушать уведомления Mycel."
     }
-    val primary = Push.messageAlertChannel(context)
-    if (Build.VERSION.SDK_INT >= 26) {
-      val channel = nm.getNotificationChannel(primary)
-      if (channel == null || channel.importance < NotificationManager.IMPORTANCE_DEFAULT || channel.sound == null) {
-        return "Категория «Сообщения» отключена или настроена без звука в Android."
-      }
+    when (quietRoute(context)) {
+      MessageChannels.FLOATING, MessageChannels.FLOATING_V2 ->
+        return "Плашки Mycel без звука. Нажмите «Звук и баннеры» и проверьте категорию «Сообщения с плашкой Mycel»."
+      MessageChannels.WAKE ->
+        return "Закрытый Mycel получает события без звука. Проверьте «Звук уведомлений закрытого Mycel»."
+      null -> Unit
+      else -> return "Категория «Сообщения» отключена или настроена без звука в Android."
     }
     val am = context.getSystemService(AudioManager::class.java)
     if (am.ringerMode != AudioManager.RINGER_MODE_NORMAL || am.getStreamVolume(AudioManager.STREAM_NOTIFICATION) == 0) {

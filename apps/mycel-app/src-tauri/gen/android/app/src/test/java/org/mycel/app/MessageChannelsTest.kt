@@ -6,6 +6,21 @@ class MessageChannelsTest {
   private fun old(id: String, rank: Int = 4, sound: Boolean = true, importanceChosen: Boolean = false, soundChosen: Boolean = false) =
     MessageChannels.Existing(id, rank, sound, importanceChosen, soundChosen)
 
+  @Test fun mutedRouteTargetsTheActualCategory() {
+    val p = MessageChannels
+    val primary = old(p.ALERT_V2)
+    val floating = old(p.FLOATING_V2, rank = 3)
+    val wake = old(p.WAKE)
+    check(p.quietRoute(primary, floating, wake) == null)
+    check(p.quietRoute(primary, null, wake) == null)
+    check(p.quietRoute(primary, floating.copy(sound = false), wake) == p.FLOATING_V2)
+    check(p.quietRoute(primary, old(p.FLOATING, rank = 2), wake) == p.FLOATING)
+    check(p.quietRoute(primary, floating, wake.copy(importance = 0)) == p.WAKE)
+    check(p.quietRoute(primary, null, wake.copy(sound = false)) == p.WAKE)
+    check(p.quietRoute(primary.copy(sound = false), floating.copy(importance = 0), wake) == p.ALERT_V2)
+    check(p.quietRoute(primary, floating.copy(sound = false), wake.copy(sound = false)) == p.FLOATING_V2)
+  }
+
   @Test fun freshPrefersTheNewNativeCategories() {
     val p = MessageChannels
     check(p.primary(25, null, null, null) == p.LEGACY)

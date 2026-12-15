@@ -1408,14 +1408,19 @@ function NotificationSettings() {
   if (android) invoke<string>("android_notification_settings", { action: "vendorStatus" }).then(setVendorStatus, () => {});
   const [androidSoundStatus, setAndroidSoundStatus] = createSignal("");
   if (android) onMount(() => {
+    // Returning from system settings can fire both visibilitychange and
+    // focus. Ignore a late response from before the notification change.
+    let request = 0;
     const refresh = () => {
+      const id = ++request;
       if (!document.hidden) void invoke<string>("android_notification_settings", { action: "soundStatus" })
-        .then(setAndroidSoundStatus, () => {});
+        .then(status => { if (request === id) setAndroidSoundStatus(status); }, () => {});
     };
     refresh();
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
     onCleanup(() => {
+      request++;
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     });
