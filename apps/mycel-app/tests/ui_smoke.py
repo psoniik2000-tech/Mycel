@@ -77,7 +77,16 @@ def menu(page, mobile):
     sheet = page.get_by_role("dialog", name="Главное меню")
     entry.click()
     sheet.wait_for()
-    assert 270 <= sheet.bounding_box()["width"] <= 292
+    box = sheet.bounding_box()
+    assert box is not None
+    if mobile:
+        # Android 0.5.7 reserves an outside tap area and caps the profile row.
+        assert abs(box["width"] - min(308, page.viewport_size["width"] - 42)) <= 1
+        assert page.viewport_size["width"] - box["x"] - box["width"] >= 41
+        assert sheet.locator(".sheet-head").bounding_box()["height"] <= 76
+        assert sheet.locator(".sheet-close").bounding_box()["width"] >= 48
+    else:
+        assert 270 <= box["width"] <= 292
     assert sheet.locator(".nav").first.bounding_box()["height"] == (48 if mobile else 39)
     assert sheet.locator(".sheet-profile .avatar").is_visible()
     assert sheet.locator(".sheet-profile b").inner_text()
