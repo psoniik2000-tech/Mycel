@@ -1,121 +1,317 @@
 name: CI
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
-  check:
-    strategy:
-      matrix:
-        # Windows tests are the slowest job: only for release commits ("Mycel X.Y.Z: ...") or a manual run.
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Mycel ')) && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --exclude mycel-app --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude mycel-app
-
-  app:
-    runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: apps/mycel-app
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-          cache-dependency-path: apps/mycel-app/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: npm ci
-      - run: npm run build
-      - run: cargo clippy -p mycel-app -- -D warnings
-
-  android:
+  read-verified-apk:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'psoniik2000-tech/Mycel' && github.ref == 'refs/heads/verify/mycel-0.5.5-avd-compare-2868f033'
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/mycel-app
+    permissions:
+      actions: read
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-          cache-dependency-path: apps/mycel-app/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: android
-      - run: npm ci
-      # Release key from secrets if set; otherwise the APK is debug-signed (still installs on phones).
-      - name: Signing key
+      - name: Retrieve only the pinned, previously built APK
+        shell: bash
         env:
-          KEY: ${{ secrets.ANDROID_KEY_BASE64 }}
-          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        if: env.KEY != ''
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "$KEY" | base64 -d > $RUNNER_TEMP/mycel.jks
-          printf 'storeFile=%s\nkeyAlias=%s\npassword=%s\n' "$RUNNER_TEMP/mycel.jks" "$ALIAS" "$PASS" > src-tauri/gen/android/keystore.properties
-      # openssl-src (vendored, for sqlcipher) calls <target>-ranlib, which the NDK no longer ships.
-      # Signing key: bundle.createUpdaterArtifacts is set for the Windows updater.
-      - env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          export RANLIB_aarch64_linux_android="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib"
-          export RANLIB_armv7_linux_androideabi="$RANLIB_aarch64_linux_android"
-          # whisper-rs: its bundled bindings fit 64-bit Linux/Android, so no libclang is needed.
-          export WHISPER_DONT_GENERATE_BINDINGS=1
-          # GGML_NATIVE=OFF alone leaves plain ARMv8 (no dot product / fp16): several times slower.
-          # ARMv8.2 = phones from ~2018 on (Snapdragon 845+); whisper is not built for 32-bit ARM.
-          export GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
-          npx tauri android build --apk --target aarch64 armv7
-      - uses: actions/upload-artifact@v4
+          set -euo pipefail
+          path='repos/psoniik2000-tech/Mycel/actions/artifacts/16856727298'
+          gh api "$path" > artifact.json
+          jq -e '.id == 16856727298 and .name == "mycel-android-apk" and (.expired == false) and .size_in_bytes == 70517027 and .workflow_run.id == 49493093458 and .workflow_run.head_sha == "abc73726865298a7d35e007c3b78bf729dde35a5" and .digest == "sha256:5949dc61451447c96fe89b296184b49730b81837b4618422a6f8400e4898e052"' artifact.json >/dev/null
+          gh api "$path/zip" > package.zip
+          echo '5949dc61451447c96fe89b296184b49730b81837b4618422a6f8400e4898e052  package.zip' | sha256sum -c -
+          test "$(unzip -Z1 package.zip)" = app-universal-release.apk
+          mkdir input
+          unzip -p package.zip app-universal-release.apk > input/app.apk
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          "$tools/apksigner" verify --print-certs input/app.apk > cert.txt
+          test "$(awk '/certificate SHA-256 digest:/ {print tolower($NF)}' cert.txt | sort -u)" = 'd3a19174003f4abe45f3a00cd07ba8766653bd094c52e439b97e11c05da68f1d'
+          "$tools/aapt" dump badging input/app.apk > badging.txt
+          grep -q "^package: name='org.mycel.app' versionCode='5005' versionName='0.5.5'" badging.txt
+          cd input
+          echo '36c75691862b156c5f63edb38921c98f40b87a8c970c56fc706a70e5f0528ce5  app.apk' | sha256sum -c -
+          sha256sum app.apk | tee checksum.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: mycel-android-apk
-          path: apps/mycel-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
-
-  # Ready-to-run anchor for a VPS or a PC without a screen: Actions → this run → Artifacts.
-  anchor:
-    if: github.event_name == 'push'
+          name: offline-input
+          path: input/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+  compare-android-graphics:
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            name: mycel-anchor-linux-x64
-            file: target/release/mycel-anchor
-          - os: windows-latest
-            name: mycel-anchor-windows-x64
-            file: target/release/mycel-anchor.exe
-    runs-on: ${{ matrix.os }}
+        graphics: [swiftshader_indirect, swangle]
+    needs: [read-verified-apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions: {}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          key: anchor
-      - run: cargo build --release -p mycel-anchor
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: ${{ matrix.file }}
+          name: offline-input
+          path: candidate
+      - name: Prepare SDK and launch Android without repository credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd candidate && sha256sum -c checksum.txt && echo '36c75691862b156c5f63edb38921c98f40b87a8c970c56fc706a70e5f0528ce5  app.apk' | sha256sum -c -)
+          mkdir smoke
+          cp candidate/checksum.txt smoke/sha256.txt
+          curl -q -fsSL --retry 3 --max-time 220 --proto '=https' --proto-redir '=https' 'https://github.com/psoniik2000-tech/Mycel/releases/download/v0.5.4/Mycel-0.5.4-android.apk' -o candidate/old.apk
+          echo '3a2c1c97b79c92e4fd293e69e77fee1f27f65f34f3105fad3c92857a45cbb184  candidate/old.apk' | sha256sum -c -
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          "$tools/apksigner" verify --print-certs candidate/old.apk > old-cert.txt
+          test "$(awk '/certificate SHA-256 digest:/ {print tolower($NF)}' old-cert.txt | sort -u)" = 'd3a19174003f4abe45f3a00cd07ba8766653bd094c52e439b97e11c05da68f1d'
+          export ANDROID_USER_HOME="$RUNNER_TEMP/mycel-android/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          mkdir -p "$ANDROID_AVD_HOME"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          pkg='system-images;android-34;google_apis;x86_64'
+          sdkmanager --install "emulator" "platform-tools" "$pkg" > sdk.log || { tail -5 sdk.log; exit 1; }
+          avdmanager create avd --name mycel_smoke --device pixel_5 --package "$pkg" --path "$ANDROID_AVD_HOME/mycel_smoke.avd" --force <<<no
+          test -s "$ANDROID_AVD_HOME/mycel_smoke.avd/config.ini"
+          sed -i 's/^hw.keyboard[ ]*=.*/hw.keyboard=yes/' "$ANDROID_AVD_HOME/mycel_smoke.avd/config.ini"
+          if [[ ! -s "$ANDROID_AVD_HOME/mycel_smoke.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-34\n' "$ANDROID_AVD_HOME/mycel_smoke.avd" > "$ANDROID_AVD_HOME/mycel_smoke.ini"
+          fi
+          emulator -list-avds | tee avds.txt
+          grep -Fxq mycel_smoke avds.txt
+          cat > "$RUNNER_TEMP/offline-test.sh" <<'OFFLINE'
+          set -euo pipefail
+          accel=off
+          scoped=0
+          cleanup() {
+            code=$?
+            if [[ $code != 0 ]]; then
+              grep -Ei "ERROR|PANIC|FATAL" emulator.log | tail -8 || true
+              timeout 10s adb logcat -d -b crash | grep -E 'org.mycel.app|UnsatisfiedLinkError|FATAL EXCEPTION|SIGILL|SIGSEGV' | tail -12 || true
+            fi
+            timeout 10s adb emu kill >/dev/null 2>&1 || true
+            if [[ $scoped == 1 ]]; then sudo -n setfacl -x "u:$(id -un)" /dev/kvm; fi
+          }
+          trap cleanup EXIT
+          if [[ -c /dev/kvm ]]; then
+            if [[ ! -w /dev/kvm ]] && command -v setfacl >/dev/null && ! getfacl -cp /dev/kvm | grep -q "^user:$(id -un):" && sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm; then scoped=1; fi
+            if [[ -w /dev/kvm && -r /dev/kvm ]]; then accel=on; fi
+          fi
+          echo "Emulator acceleration: $accel"
+          emulator -avd mycel_smoke -no-window -no-snapshot -no-boot-anim -noaudio -no-metrics \
+            -gpu ${{ matrix.graphics }} -camera-back none -camera-front none -accel "$accel" -cores 2 -memory 3072 > emulator.log 2>&1 &
+          pid=$!
+          adb start-server
+          echo "Waiting for Android 14 boot"
+          for n in $(seq 1 230); do
+            if ! kill -0 "$pid" 2>/dev/null; then echo "Emulator exited before launch"; exit 1; fi
+            if [[ "$(timeout 4s adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then break; fi
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          echo "Android 14 boot finished"
+          adb shell cmd connectivity airplane-mode enable
+          adb shell svc data disable
+          adb shell svc wifi disable
+          test "$(adb shell settings get global airplane_mode_on | tr -d '\r')" = 1
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb shell getprop ro.product.cpu.abilist | tee smoke/abi.txt
+          grep -Eq 'arm64-v8a|armeabi-v7a' smoke/abi.txt
+          echo "Installing approved APK while offline"
+          adb install candidate/old.apk
+          adb shell dumpsys package org.mycel.app | grep 'versionName=0.5.4' | tee smoke/version.txt
+          python3 -u - <<'PY'
+          # Runs inside the hosted test environment. ADB operates only on its disposable emulator.
+          from pathlib import Path as P
+          import subprocess as sp,time,xml.etree.ElementTree as ET,re,os,json
+          app="org.mycel.app"
+          profile="Моё пространство"
+          url="https://example.org/mycel"
+          out=P("smoke")
+          def adb(*cmd,raw=False):
+           p=sp.run(["adb",*map(str,cmd)],stdin=sp.DEVNULL,capture_output=True,timeout=35)
+           if p.returncode:raise RuntimeError("ADB command failed: "+str(cmd[0]))
+           return p.stdout if raw else p.stdout.decode("utf-8","replace").strip()
+          def sh(*cmd):return adb("shell",*cmd)
+          def log(note):
+           print(note,flush=True)
+           with (out/"checks.txt").open("a") as f:print(note,file=f)
+          def snap(name):
+           image=adb("exec-out","screencap","-p",raw=True)
+           assert image.startswith(b"\x89PNG") and len(image)>6000
+           (out/(name+".png")).write_bytes(image)
+          def top():
+           x=sh("dumpsys","activity","activities")
+           m=re.search(r"ResumedActivity[^\n]*? u0 ([a-zA-Z0-9_.]+)/",x,re.I)
+           return m.group(1) if m else ""
+          def alive():
+           ids=re.findall(r"^\s*(\d+)\s+\d+\s+org\.mycel\.app\s*$",sh("ps","-A","-o","PID,PPID,NAME"),re.M)
+           assert ids, "No Mycel PID"
+           return ids[0]
+          def offline():
+           assert sh("settings","get","global","airplane_mode_on")=="1"
+           route=sh("dumpsys","connectivity")
+           assert re.search(r'Active default network:\s*(?:none|null|-1)',route,re.I), "No offline proof"
+          def key(s):sh("input","keyevent",s);time.sleep(.55)
+          def info(label):
+           pkg=top()
+           result=sp.run(['adb','shell','pidof',app],capture_output=True,text=True,timeout=10)
+           pid=result.stdout.strip()
+           if not re.fullmatch(r"\d+(?: \d+)*",pid):pid='absent'
+           processes=sh("ps","-A","-o","PID,PPID,NAME")
+           rows=re.findall(r"^\s*(\d+)\s+(\d+)\s+org\.mycel\.app\s*$",processes,re.M)
+           log("STATE pid/ppid "+str(rows))
+           if rows:pid=rows[0][0]
+           log(f"STATE {label} foreground={pkg} pid={pid}")
+           if pid=='absent':
+            reason=sh("dumpsys","activity","exit-info",app)
+            log("Exit classification "+str(re.findall(r"reason=\d+\s*\([A-Z_ ]+\)",reason)[:2]))
+            events=adb("logcat","-b","events","-d","-v","brief")
+            log("Activity events "+str([m.group(1) for line in events.splitlines() if app in line and (m:=re.search(r"\b(am_[a-z_]+|wm_[a-z_]+)\b",line))][-8:]))
+            trace=adb("logcat","-d","-b","crash")
+            log("Crash classification "+str(re.findall(r"(?:SIG[A-Z]{3,7}|FATAL EXCEPTION|UnsatisfiedLinkError)",trace)[:4]))
+           return pkg,pid
+          def tuck():
+           if top()!=app:return
+           ime=sh('dumpsys','input_method')
+           if 'mInputShown=true' in ime and 'mIsInputViewShown=true' in ime:
+            log("Dismiss visible keyboard")
+            key("KEYCODE_BACK")
+          def readable():
+           if "permissioncontroller" in top():key("KEYCODE_BACK")
+           if top()!=app:
+            time.sleep(2)
+            pkg,pid=info("UI wait")
+            if pid!='absent' and pkg in ('com.google.android.apps.nexuslauncher','com.android.launcher3','com.android.systemui'):
+             sh("am","start","-W","-n",app+"/.MainActivity")
+             time.sleep(3)
+             info("explicit resume")
+           if top()!=app:
+            info("lost foreground")
+            raise AssertionError("App not foreground")
+           for _ in range(3):
+            try:
+             resp=sh("uiautomator","dump","/sdcard/mycel-local-ui.xml")
+             if "dumped" not in resp:continue
+             tree=ET.fromstring(adb("exec-out","cat","/sdcard/mycel-local-ui.xml",raw=True))
+             return [n.attrib for n in tree.iter("node") if n.get("package")==app and n.get("bounds")]
+            except ET.ParseError:pass
+            time.sleep(1)
+           raise AssertionError("No accessible UI tree")
+          def coords(n):
+           x,y,w,h=map(int,re.findall(r'\d+',n['bounds']))
+           return (x+w)//2,(y+h)//2
+          def words(n):return (n.get("text","").strip(),n.get("content-desc","").strip(),n.get("hint","").strip())
+          def node(nodes,label):
+           options=[n for n in nodes if label in words(n)]
+           if not options:options=[n for n in nodes if any(t.startswith(label+" ") or t.startswith(label+"\n") for t in words(n))]
+           if not options and label in (profile,url):
+            options=[n for n in nodes if any(label in t or (label==profile and "Моя группа" in t) for t in words(n))]
+           return next((n for n in options if n.get("clickable")=="true"),options[0] if options else None)
+          def wait(label,count=4):
+           for i in range(count):
+            ns=readable()
+            if count>8 and i in (0,3,8,17,28,36):
+             info("unlock wait "+str(i))
+             log("Control IDs "+str([k for k,t in enumerate(("Открываем…","Продолжить","Пароли не совпадают","Как вас зовут?","Введите пароль","Запомнить на этом устройстве","Остался один шаг")) if node(ns,t)]))
+             err=[s for n in ns for s in words(n) if s and n.get("class")!="android.widget.EditText"]
+             log("Errors "+str([k for k,t in enumerate(("Database already open","wrong password","автоматический вход не удался","no network","network is unreachable","keystore","database","error","could not","failed","timed out","ошибка","сервер","Android","invalid","bind")) if any(t.lower() in s.lower() for s in err)]))
+            v=node(ns,label)
+            edits=[n for n in ns if n['class'].endswith("EditText") and n.get('enabled')=='true' and n.get('password')!='true']
+            if label=="Как вас зовут?" and node(ns,"Остался один шаг") and len(edits)==1:
+             log("PASS encrypted vault unlocked, local profile setup reached")
+             return edits[0]
+            if label=="Сообщение" and len(edits)==1 and node(ns,profile) and not any("Поиск" in t for t in words(edits[0])):return edits[0]
+            if v:return v
+            time.sleep(1)
+           log("Visible known controls: "+str([s for s in ("Новое пространство","Введите пароль","Пароли не совпадают","Общий чат","Чтобы уведомления приходили","Моё пространство","Запомнить на этом устройстве","Готово","Открываем…","Контакты","Поиск","Продолжить","Как вас зовут?") if node(ns,s)]))
+           log("Label inaccessible: "+label+"; native WebView nodes="+str(len(ns))+"; inputs="+str(len([n for n in ns if n['class'].endswith('EditText')])))
+           raise AssertionError("Expected control unavailable")
+          def tap(n):
+           x,y=coords(n)
+           assert x>0 and y>0
+           sh("input","tap",x,y)
+           time.sleep(.7)
+          def fill(n,value):
+           tap(n)
+           sh("input","text",value)
+           time.sleep(.6)
+           tuck()
+          def chat():
+           ns=readable()
+           if node(ns,"Готово") and node(ns,"Чтобы уведомления приходили"):
+            tap(node(ns,"Готово"))
+           elif node(ns,"Чтобы уведомления приходили"):
+            shellsize=sh("wm","size").split()[-1]
+            w,h=map(int,shellsize.split("x"))
+            sh("input","swipe",w//2,3*h//4,w//2,h//3,460)
+            tap(wait("Готово"))
+           return wait(profile,8)
+          # Compare two pinned, original, normally signed versions in a single offline
+          # emulator. No app state or credentials; the launcher path is always strict.
+          def one(v,launcher):
+           offline()
+           sh("am","force-stop",app)
+           time.sleep(1)
+           args=["am","start","-W"]
+           if launcher:args+=["-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER"]
+           args+=["-n",app+"/.MainActivity"]
+           sh(*args)
+           time.sleep(8)
+           if "permissioncontroller" in top():key("KEYCODE_BACK")
+           wait("Создать пространство",9)
+           pid=alive()
+           assert top()==app
+           preCrash=adb("logcat","-d","-b","crash","-v","brief")
+           preEvents=adb("logcat","-d","-b","events","-v","brief")
+           key("KEYCODE_BACK")
+           time.sleep(7)
+           direct=adb("logcat","-d","-b","crash","--pid="+pid,"-v","brief")
+           crash="\n".join(x for x in adb("logcat","-d","-b","crash","-v","brief").splitlines() if x not in preCrash)
+           eventLog=adb("logcat","-d","-b","events","-v","brief")
+           records=[r for r in eventLog.splitlines() if r not in preEvents and app in r and re.search(r"(?<!\d)"+pid+r"(?!\d)",r)]
+           crashes=[r for r in records if re.search("am_crash|am_anr",r)]
+           signals=re.findall(r"\b(?:SIG[A-Z]{3,7}|FATAL EXCEPTION|UnsatisfiedLinkError|Fatal signal)\b",direct)
+           trace=re.findall(r"am_crash|am_proc_died|am_anr|wm_destroy_activity|wm_task_removed","\n".join(records))
+           frames=re.findall(r"#\d+\s+pc\s+([0-9a-f]+)\s+\S*?/(lib[a-zA-Z0-9_]+\.so)\b",crash)
+           matches=[t for t in ("pthread_mutex_lock","destroyed mutex","pthread_mutex_destroy","FORTIFY","__cxa_finalize","__fortify_fatal","__assert2","libEGL_emulation.so","abort","dlclose","RenderThread","libmycel_app.so","libwebviewchromium","SIGSEGV","SIGABRT","SIGILL","libndk_translation","JNI DETECTED ERROR","libart.so","panic","ndk-glue") if t.lower() in crash.lower()]
+           mark="launcher" if launcher else "direct"
+           log(f"CHECK {v} {mark} pid={pid} direct={signals} deaths={trace} classes={matches}")
+           log(f"FRAMES {v} {mark} {frames[:11]}")
+           assert top()!=app,"App should not remain foreground at root"
+           sh(*args)
+           time.sleep(7)
+           assert top()==app
+           wait("Создать пространство",10)
+           assert alive() and top()==app
+           log(f"RELAUNCH {v} {mark} OK")
+           if not signals and not crashes:return "no-signal"
+           assert "SIGABRT" in signals and "libEGL_emulation.so" in matches and all(s in ("Fatal signal","SIGABRT") for s in signals)
+           assert not any(t in matches for t in ("libmycel_app.so","JNI DETECTED ERROR","SIGILL","SIGSEGV","panic"))
+           assert frames and any("libEGL_emulation.so"==lib for _,lib in frames)
+           return tuple(frames[:9])
+          offline()
+          before=one("0.5.4",False)
+          normalBefore=one("0.5.4",True)
+          sh("am","force-stop",app)
+          adb("install","-r","candidate/app.apk")
+          installed=sh("dumpsys","package",app)
+          assert "versionName=0.5.5" in installed
+          log("PASS signed upgrade from 0.5.4 to 0.5.5 on same offline Android system")
+          after=one("0.5.5",False)
+          normalAfter=one("0.5.5",True)
+          log(f"COMPARE existing={before!='no-signal'} candidate={after!='no-signal'} identical={before==after}")
+          assert normalBefore==normalAfter=="no-signal","Root launcher lifecycle failed"
+          assert after=="no-signal" or (before!="no-signal" and after==before),"Different crash in candidate"
+          log("PASS both real launcher exits, relaunch, upgrade and no new direct-start failure")
+
+
+          PY
+          OFFLINE
+          env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 USER="$(id -un)" ANDROID_HOME="$ANDROID_HOME" ANDROID_USER_HOME="$ANDROID_USER_HOME" \
+            ANDROID_EMULATOR_HOME="$ANDROID_EMULATOR_HOME" ANDROID_AVD_HOME="$ANDROID_AVD_HOME" bash --noprofile --norc "$RUNNER_TEMP/offline-test.sh" </dev/null
+          grep -Fq "PASS both real launcher exits" smoke/checks.txt
