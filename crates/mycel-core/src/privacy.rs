@@ -244,17 +244,15 @@ impl Node {
 
     /// A setting our other devices share (the app's own keys, e.g. "muted"); the later change wins.
     pub fn set_setting(&self, key: &str, value: Vec<u8>) -> Result<()> {
-        let changed = {
+        {
             let st = self.st.lock().unwrap();
-            if st.setting(key)?.as_ref() == Some(&value) {
-                false
-            } else {
-                st.put_setting(key, now_ms()?, value)?;
-                true
+            // Coalesce identical appearance writes only. Saving the same privacy
+            // policy must still re-evaluate its current recipients, for example
+            // after the first message makes a space member a contact.
+            if key == "look" && st.setting(key)?.as_ref() == Some(&value) {
+                return Ok(());
             }
-        };
-        if !changed {
-            return Ok(());
+            st.put_setting(key, now_ms()?, value)?;
         }
         self.send_presence();
         Ok(())
