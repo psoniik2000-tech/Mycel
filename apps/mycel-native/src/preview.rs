@@ -10,6 +10,8 @@ struct Preview {
 }
 const SHOTS: &[(&str, f32, f32)] = &[
     ("call", 1100., 703.),
+    ("inbox", 1100., 703.),
+    ("thread", 1100., 703.),
     ("phone", 392., 796.),
     ("strip", 320., 568.),
     ("emoji", 360., 738.),
@@ -83,10 +85,12 @@ impl eframe::App for Preview {
             app.extras.picker = name == "emoji";
             if name == "draft" {
                 app.drafts.entry(Some([2; 32])).or_default().text = "Первая строка\nВторая строка и ещё несколько слов, чтобы проверить перенос\nГотово".into();
-            } else if name == "chat-phone" {
+            } else if matches!(name, "thread" | "chat-phone") {
                 app.drafts.remove(&Some([2; 32]));
                 app.selected = Some(Some([3; 32]));
-                app.appearance.set_look("light amber");
+                if name == "chat-phone" {
+                    app.appearance.set_look("light amber");
+                }
             }
             if matches!(
                 name,
@@ -136,6 +140,8 @@ impl eframe::App for Preview {
                     peer: [2; 32],
                     since: Instant::now(),
                 });
+            } else if name == "inbox" {
+                app.navigate(Tab::Chats);
             } else if name == "contacts" {
                 app.navigate(Tab::People);
             } else if name == "backup" {

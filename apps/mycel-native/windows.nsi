@@ -8,12 +8,12 @@ RequestExecutionLevel user
 !define NativeCommand '"$INSTDIR\mycel-native.exe" "%1"'
 !define MUI_ICON "..\mycel-app\src-tauri\icons\icon.ico"
 Name "Mycel Native"
-OutFile "..\..\target\release\bundle\nsis\Mycel-Native_0.8.0_x64-setup.exe"
+OutFile "..\..\target\release\bundle\nsis\Mycel-Native_0.8.1_x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Mycel Native"
-VIProductVersion "0.8.0.0"
+VIProductVersion "0.8.1.0"
 VIAddVersionKey "ProductName" "Mycel Native"
 VIAddVersionKey "FileDescription" "Mycel Native"
-VIAddVersionKey "FileVersion" "0.8.0"
+VIAddVersionKey "FileVersion" "0.8.1"
 VIAddVersionKey "LegalCopyright" "Mycel"
 SetCompressor /SOLID lzma
 !insertmacro MUI_PAGE_INSTFILES
@@ -42,7 +42,7 @@ Section "Mycel"
     ${EndIf}
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     WriteRegStr HKCU "${UninstallKey}" "DisplayName" "Mycel Native"
-    WriteRegStr HKCU "${UninstallKey}" "DisplayVersion" "0.8.0"
+    WriteRegStr HKCU "${UninstallKey}" "DisplayVersion" "0.8.1"
     WriteRegStr HKCU "${UninstallKey}" "DisplayIcon" "$INSTDIR\mycel.ico"
     WriteRegStr HKCU "${UninstallKey}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd

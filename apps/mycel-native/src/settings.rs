@@ -19,7 +19,7 @@ pub(super) enum Page {
 const PAGES: &[(Page, &str, &str)] = &[
     (Page::Profile, "Профиль", "profile"),
     (Page::Look, "Оформление", "palette"),
-    (Page::Audio, "Звук и видео", "audio"),
+    (Page::Audio, "Голос и видео", "mic"),
     (Page::Speech, "Расшифровка голосовых", "mic"),
     (Page::Network, "Связь и расход трафика", "wifi"),
     (Page::Notifications, "Уведомления", "bell"),
@@ -51,15 +51,15 @@ impl App {
         ScrollArea::vertical()
             .id_salt("setting-menu")
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(56.), Sense::hover());
+                let profile = ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(48.), Sense::hover());
                     self.face(
                         ui.painter(),
                         r.center(),
-                        25.,
+                        21.,
                         &self.inbox.profile,
                         Some(self.inbox.me),
-                        true,
+                        false,
                     );
                     ui.vertical(|ui| {
                         ui.add(
@@ -72,8 +72,11 @@ impl App {
                         );
                     });
                 });
-                ui.separator();
+                if profile.response.interact(Sense::click()).clicked() {
+                    self.page = Some(Page::Profile);
+                }
                 if !self.groups.spaces_mode {
+                    ui.label(RichText::new("Аккаунты").font(theme::bold(15.)));
                     let mut switch = None;
                     for space in &self.list.spaces {
                         if space.name == "Личные чаты"
@@ -105,7 +108,11 @@ impl App {
                     }
                     ui.separator();
                 }
+                ui.label(RichText::new("Настройки").font(theme::bold(15.)));
                 for &(page, title, icon) in PAGES {
+                    if page == Page::Profile {
+                        continue;
+                    }
                     if self.archive_only()
                         && !matches!(
                             page,
@@ -114,42 +121,38 @@ impl App {
                     {
                         continue;
                     }
-                    let active = self.selected_page() == page;
-                    let fill = if active {
-                        self.colors.selected
-                    } else {
-                        self.colors.panel
-                    };
-                    let item = boxy(fill, 2).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let click = icon_button(ui, icon, title, false, fill, 37.);
-                            let (rect, text) = ui.allocate_exact_size(
-                                vec2(ui.available_width() - 4., 40.),
-                                Sense::click(),
-                            );
-                            let ink = if text.hovered() || active {
-                                self.colors.label
-                            } else {
-                                self.colors.text
-                            };
-                            let galley = ui.painter().layout(
-                                title.to_owned(),
-                                FontId::proportional(15.),
-                                ink,
-                                rect.width(),
-                            );
-                            ui.painter().galley(
-                                rect.left_center() - vec2(0., galley.size().y * 0.5),
-                                galley,
-                                ink,
-                            );
-                            text.widget_info(|| {
-                                WidgetInfo::labeled(WidgetType::Button, true, title)
-                            });
-                            click || text.clicked()
-                        })
-                    });
-                    if item.inner.inner {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
+                    if resp.hovered() || self.page == Some(page) {
+                        ui.painter().rect_filled(rect, 12, self.colors.selected);
+                    }
+                    theme::glyph(
+                        ui.painter(),
+                        rect.left_center() + vec2(20., 0.),
+                        icon,
+                        19.,
+                        self.colors.accent,
+                    );
+                    theme::glyph(
+                        ui.painter(),
+                        rect.right_center() - vec2(16., 0.),
+                        "next",
+                        16.,
+                        self.colors.muted,
+                    );
+                    let text = ui.painter().layout(
+                        title.to_owned(),
+                        FontId::proportional(14.),
+                        self.colors.text,
+                        (rect.width() - 72.).max(50.),
+                    );
+                    ui.painter().galley(
+                        rect.left_center() + vec2(40., -text.size().y * 0.5),
+                        text,
+                        self.colors.text,
+                    );
+                    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
+                    if resp.clicked() {
                         self.page = Some(page);
                     }
                 }

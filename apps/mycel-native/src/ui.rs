@@ -101,7 +101,7 @@ fn avatar(p: &Painter, c: Pos2, r: f32, name: &str, online: bool) {
         c,
         Align2::CENTER_CENTER,
         initial,
-        FontId::proportional(r * 1.03),
+        theme::bold((r * 0.7).max(12.)),
         WHITE,
     );
     if online {
@@ -120,7 +120,7 @@ fn icon_button(ui: &mut Ui, icon: &str, label: &str, off: bool, color: Color32, 
     let c = r.center();
     p.rect_filled(
         r,
-        10,
+        if icon == "send" { 21 } else { 10 },
         if resp.hovered() {
             color.gamma_multiply(1.45)
         } else {
@@ -129,7 +129,10 @@ fn icon_button(ui: &mut Ui, icon: &str, label: &str, off: bool, color: Color32, 
     );
     let fg = if color == GOLD {
         RAIL
-    } else if icon == "camera-off" {
+    } else if matches!(
+        icon,
+        "camera-off" | "profile" | "folder" | "attach" | "clip" | "smile" | "back"
+    ) {
         DIM
     } else if off {
         Color32::from_rgb(249, 116, 124)
@@ -142,379 +145,40 @@ fn icon_button(ui: &mut Ui, icon: &str, label: &str, off: bool, color: Color32, 
     resp.on_hover_text(label).clicked()
 }
 fn draw_icon(p: &Painter, c: Pos2, icon: &str, fg: Color32, color: Color32, off: bool) {
-    let stroke = Stroke::new(1.8_f32, fg);
-    let line = |a: f32, b: f32, x: f32, y: f32| {
-        p.line_segment([c + vec2(a, b), c + vec2(x, y)], stroke);
-    };
-    let arc = |a: f32, b: f32, r: f32, y: f32| {
+    if icon == "end" {
         p.add(Shape::line(
-            (0..=24)
-                .map(|i| {
-                    let t = a + (b - a) * i as f32 / 24.;
-                    c + vec2(t.cos() * r, y + t.sin() * r)
-                })
-                .collect(),
-            stroke,
+            vec![
+                c + vec2(-10., 2.),
+                c + vec2(-7., -1.),
+                c + vec2(0., -3.),
+                c + vec2(7., -1.),
+                c + vec2(10., 2.),
+            ],
+            Stroke::new(3.0_f32, fg),
         ));
-    };
-    match icon {
-        "bell" => {
-            arc(std::f32::consts::PI, std::f32::consts::TAU, 6., -2.);
-            line(-6., -2., -8., 6.);
-            line(6., -2., 8., 6.);
-            line(-8., 6., 8., 6.);
-            line(-1., 9., 1., 9.);
+        for x in [-9., 9.] {
+            p.rect_filled(Rect::from_center_size(c + vec2(x, 2.), vec2(7., 7.)), 2, fg);
         }
-        "palette" => {
-            p.circle_stroke(c - vec2(1., 0.), 9., stroke);
-            for (x, y) in [(-6., -1.), (-3., -5.), (2., -5.), (4., 0.)] {
-                p.circle_filled(c + vec2(x, y), 1.4, fg);
-            }
-            p.circle_filled(c + vec2(5., 6.), 4., color);
-            arc(2.4, 5.1, 3., 6.);
-        }
-        "shield" => {
-            let pts = [
-                (0., -10.),
-                (8., -7.),
-                (8., 0.),
-                (6., 5.),
-                (0., 10.),
-                (-6., 5.),
-                (-8., 0.),
-                (-8., -7.),
-                (0., -10.),
-            ];
-            p.add(Shape::line(
-                pts.into_iter().map(|(x, y)| c + vec2(x, y)).collect(),
-                stroke,
-            ));
-            line(-3., -1., -1., 2.);
-            line(-1., 2., 4., -3.);
-        }
-        "lock" => {
-            p.rect_stroke(
-                Rect::from_center_size(c + vec2(0., 4.), vec2(15., 12.)),
-                3,
-                stroke,
-                StrokeKind::Inside,
-            );
-            arc(std::f32::consts::PI, std::f32::consts::TAU, 5., -4.);
-            line(-5., -4., -5., -1.);
-            line(5., -4., 5., -1.);
-            line(0., 3., 0., 5.);
-        }
-        "wifi" => {
-            for radius in [6., 11., 16.] {
-                arc(3.98, 5.45, radius, 9.);
-            }
-            p.circle_filled(c + vec2(0., 8.), 1.8, fg);
-        }
-        "devices" => {
-            p.rect_stroke(
-                Rect::from_center_size(c - vec2(2., 2.), vec2(18., 13.)),
-                2,
-                stroke,
-                StrokeKind::Inside,
-            );
-            line(-2., 4., -2., 8.);
-            line(-7., 8., 1., 8.);
-            p.rect_filled(
-                Rect::from_center_size(c + vec2(7., 3.), vec2(10., 16.)),
-                2,
-                color,
-            );
-            p.rect_stroke(
-                Rect::from_center_size(c + vec2(7., 3.), vec2(8., 14.)),
-                2,
-                stroke,
-                StrokeKind::Inside,
-            );
-        }
-        "people" => {
-            p.circle_stroke(c - vec2(2., 5.), 4., stroke);
-            arc(std::f32::consts::PI, std::f32::consts::TAU, 8., 9.);
-            line(7., -4., 10., -4.);
-            line(8.5, -5.5, 8.5, -2.5);
-        }
-        "archive" => {
-            p.rect_stroke(
-                Rect::from_center_size(c + vec2(0., 2.), vec2(17., 14.)),
-                2,
-                stroke,
-                StrokeKind::Inside,
-            );
-            p.rect_stroke(
-                Rect::from_center_size(c - vec2(0., 6.), vec2(20., 5.)),
-                2,
-                stroke,
-                StrokeKind::Inside,
-            );
-            line(-2., 0., 2., 0.);
-        }
-        "camera" | "camera-off" => {
-            p.rect_filled(
-                Rect::from_center_size(c - vec2(3., 0.), vec2(14., 13.)),
-                3,
-                fg,
-            );
-            p.add(Shape::convex_polygon(
-                vec![
-                    c + vec2(5., -2.),
-                    c + vec2(11., -6.),
-                    c + vec2(11., 6.),
-                    c + vec2(5., 2.),
-                ],
-                fg,
-                Stroke::NONE,
-            ));
-        }
-        "screen" => {
-            p.rect_stroke(
-                Rect::from_center_size(c - vec2(0., 2.), vec2(21., 15.)),
-                3,
-                stroke,
-                StrokeKind::Inside,
-            );
-            line(-5., 9., 5., 9.);
-            line(0., 5., 0., 9.);
-            line(0., 2., 0., -5.);
-            line(-3., -2., 0., -5.);
-            line(3., -2., 0., -5.);
-        }
-        "folder" => {
-            let st = Stroke::new(1.8_f32, DIM);
-            p.add(Shape::line(
-                [
-                    (-9., -7.),
-                    (-3., -7.),
-                    (0., -4.),
-                    (8., -4.),
-                    (9., -3.),
-                    (9., 6.),
-                    (8., 7.),
-                    (-8., 7.),
-                    (-9., 6.),
-                    (-9., -7.),
-                ]
-                .into_iter()
-                .map(|(x, y)| c + vec2(x, y))
-                .collect(),
-                st,
-            ));
-        }
-        "profile" => {
-            let st = Stroke::new(1.8_f32, DIM);
-            p.circle_stroke(c, 9., st);
-            p.circle_stroke(c - vec2(0., 2.), 3., st);
-            p.add(Shape::line(
-                vec![
-                    c + vec2(-6., 6.),
-                    c + vec2(-3., 3.5),
-                    c + vec2(3., 3.5),
-                    c + vec2(6., 6.),
-                ],
-                st,
-            ));
-        }
-        "back" => {
-            line(-9., 0., 9., 0.);
-            line(-9., 0., -2., -7.);
-            line(-9., 0., -2., 7.);
-        }
-        "smile" => {
-            p.circle_stroke(c, 9.5, stroke);
-            for x in [-3.5, 3.5] {
-                p.circle_filled(c + vec2(x, -2.5), 1.25, fg);
-            }
-            p.add(Shape::line(
-                vec![
-                    c + vec2(-4., 2.),
-                    c + vec2(-2., 4.),
-                    c + vec2(2., 4.),
-                    c + vec2(4., 2.),
-                ],
-                stroke,
-            ));
-        }
-        "link" | "clip" => {
-            let from = if icon == "clip" { -9. } else { -5. };
-            let curve = |d: f32, points: &[(f32, f32)]| {
-                p.add(Shape::line(
-                    points
-                        .iter()
-                        .map(|(x, y)| c + vec2(d * (x + y) * 0.707, d * (y - x) * 0.707))
-                        .collect(),
-                    stroke,
-                ));
-            };
-            curve(
-                1.,
-                &[
-                    (from, -4.),
-                    (8., -4.),
-                    (10., -3.),
-                    (11., -1.),
-                    (11., 1.),
-                    (10., 3.),
-                    (8., 4.),
-                    (-1., 4.),
-                ],
-            );
-            if icon == "clip" {
-                curve(
-                    1.,
-                    &[
-                        (-4., 7.),
-                        (-8., 7.),
-                        (-11., 6.),
-                        (-13., 3.),
-                        (-13., 0.),
-                        (-12., -2.),
-                        (-9., -4.),
-                    ],
-                );
-                curve(
-                    1.,
-                    &[
-                        (-1., 4.),
-                        (-4., 4.),
-                        (-6., 3.),
-                        (-6., 1.),
-                        (-4., 0.),
-                        (5., 0.),
-                    ],
-                );
-            } else {
-                curve(
-                    -1.,
-                    &[
-                        (-1., -4.),
-                        (8., -4.),
-                        (10., -3.),
-                        (11., -1.),
-                        (11., 1.),
-                        (10., 3.),
-                        (8., 4.),
-                        (1., 4.),
-                    ],
-                );
-                line(-3., 3., 3., -3.);
-            }
-        }
-        "hash" => {
-            for y in [-3.5, 3.5] {
-                line(-8., y, 8., y);
-                line(y - 1.8, 8., y + 1.8, -8.);
-            }
-        }
-        "attach" => {
-            line(-8., 0., 8., 0.);
-            line(0., -8., 0., 8.);
-        }
-        "send" => {
-            for y in [-9., 9.] {
-                line(-9., y, 10., 0.);
-                line(-9., y, -5., 0.);
-            }
-            line(-5., 0., 10., 0.);
-        }
-        "mic" => {
-            p.rect_filled(
-                Rect::from_center_size(c - vec2(0., 3.), vec2(7., 13.)),
-                4,
-                fg,
-            );
-            arc(0., std::f32::consts::PI, 7., -1.);
-            line(0., 6., 0., 10.);
-            line(-4., 10., 4., 10.);
-        }
-        "audio" => {
-            arc(std::f32::consts::PI, std::f32::consts::TAU, 9., 0.);
-            for x in [-8., 8.] {
-                p.rect_filled(
-                    Rect::from_center_size(c + vec2(x, 4.), vec2(5., 10.)),
-                    2,
-                    fg,
-                );
-            }
-        }
-        "phone" => {
-            p.add(Shape::line(
-                [
-                    (-9., -9.),
-                    (-4., -9.),
-                    (-2., -4.),
-                    (-5., -2.),
-                    (-3., 1.),
-                    (1., 5.),
-                    (3., 2.),
-                    (9., 4.),
-                    (9., 9.),
-                    (4., 9.),
-                    (-2., 7.),
-                    (-7., 2.),
-                    (-9., -4.),
-                    (-9., -9.),
-                ]
-                .map(|(x, y)| c + vec2(x, y))
-                .to_vec(),
-                stroke,
-            ));
-        }
-        "end" => {
-            arc(3.7, 5.72, 13., 9.);
-            for x in [-9., 9.] {
-                p.rect_filled(Rect::from_center_size(c + vec2(x, 1.), vec2(6., 8.)), 2, fg);
-            }
-        }
-        "groups" => {
-            for y in [-7., -1., 5.] {
-                line(-9., y, 0., y + 4.);
-                line(0., y + 4., 9., y);
-            }
-            line(-9., -7., 0., -11.);
-            line(0., -11., 9., -7.);
-        }
-        "down" => {
-            line(-5., -2., 0., 3.);
-            line(0., 3., 5., -2.);
-        }
-        "gear" => {
-            p.circle_stroke(c, 7., stroke);
-            p.circle_stroke(c, 2.4, stroke);
-            for i in 0..8 {
-                let v = Vec2::angled(std::f32::consts::TAU * i as f32 / 8.);
-                p.line_segment([c + v * 7., c + v * 9.4], Stroke::new(3.2_f32, fg));
-            }
-        }
-        "expand" => {
-            for k in [-1., 1.] {
-                line(9. * k, 3. * k, 9. * k, 9. * k);
-                line(9. * k, 9. * k, 3. * k, 9. * k);
-            }
-        }
-        "more" => {
-            for x in [-7., 0., 7.] {
-                p.circle_filled(c + vec2(x, 0.), 2., fg);
-            }
-        }
-        _ => {
-            p.text(
-                c,
-                Align2::CENTER_CENTER,
-                icon,
-                FontId::proportional(20.),
-                fg,
-            );
-        }
+        return;
     }
-    if off || icon == "camera-off" {
-        p.line_segment(
-            [c + vec2(-10., 10.), c + vec2(10., -10.)],
-            Stroke::new(4.5_f32, color),
-        );
-        line(-10., 10., 10., -10.);
+    theme::glyph(
+        p,
+        c,
+        icon,
+        if matches!(icon, "clip" | "smile" | "send" | "mic") {
+            22.
+        } else {
+            20.
+        },
+        fg,
+    );
+    if off && icon != "camera-off" {
+        for (width, ink) in [(4.5_f32, color), (1.8_f32, fg)] {
+            p.line_segment(
+                [c + vec2(-10., 10.), c + vec2(10., -10.)],
+                Stroke::new(width, ink),
+            );
+        }
     }
 }
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -857,6 +521,8 @@ pub struct App {
     net: String,
     tab: Tab,
     selected: Option<Chat>,
+    adding_contact: bool,
+    contact_search: String,
     search: String,
     find: search::Search,
     drafts: HashMap<Chat, Draft>,
@@ -921,6 +587,8 @@ impl App {
             net: String::new(),
             tab: Tab::Chats,
             selected: None,
+            adding_contact: false,
+            contact_search: String::new(),
             search: String::new(),
             find: Default::default(),
             drafts: Default::default(),
@@ -1190,6 +858,8 @@ impl App {
                         self.account = Default::default();
                         self.page = None;
                         self.link.clear();
+                        self.contact_search.clear();
+                        self.adding_contact = false;
                         self.find.clear();
                         self.poll.clear();
                         self.confirm = None;
@@ -1253,8 +923,7 @@ impl App {
                 }
                 Update::Link(link) => {
                     self.link = link;
-                    self.tab = Tab::People;
-                    self.selected = None;
+                    self.adding_contact = true;
                 }
                 Update::Chime => self.sound.sent_chime(self.notifications.sent),
                 Update::DraftFailed(c) => {
@@ -1490,6 +1159,9 @@ impl App {
             egui::Popup::close_all(ctx);
         } else if let Some(id) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(id));
+        } else if self.adding_contact {
+            self.adding_contact = false;
+            self.contact_search.clear();
         } else if self.tools.scanner.take().is_some()
             || self.tools.qr.take().is_some()
             || self.files.dismiss_viewer()
@@ -1557,12 +1229,12 @@ impl App {
         self.search.clear();
     }
     fn navigation(&mut self, ui: &mut Ui, vertical: bool) {
-        ui.spacing_mut().item_spacing = if vertical { vec2(0., 19.) } else { Vec2::ZERO };
+        ui.spacing_mut().item_spacing = if vertical { vec2(0., 13.) } else { Vec2::ZERO };
         let w = ui.available_width() / if vertical { 1. } else { 5. };
         if vertical {
             ui.add_space(9.);
             self.art.brand(ui, 40.);
-            ui.add_space(4.);
+            ui.add_space(13.);
         }
         for (tab, label) in [
             (Tab::Chats, "Чаты"),
@@ -1571,6 +1243,16 @@ impl App {
             (Tab::Calls, "Звонки"),
             (Tab::Settings, "Настройки"),
         ] {
+            let count = if tab == Tab::Chats {
+                self.inbox
+                    .rows
+                    .iter()
+                    .filter(|r| !r.archived)
+                    .map(|r| r.unread)
+                    .sum::<usize>()
+            } else {
+                0
+            };
             if nav(
                 ui,
                 tab,
@@ -1582,12 +1264,25 @@ impl App {
             ) {
                 self.navigate(tab);
             }
+            if count > 0 {
+                let c = ui.min_rect().right_bottom() - vec2(12., 44.);
+                ui.painter().circle_filled(c, 10., self.colors.accent);
+                ui.painter().text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    count.min(99),
+                    theme::bold(11.),
+                    RAIL,
+                );
+            }
         }
     }
     fn sidebar(&mut self, ui: &mut Ui) {
+        self.update_banner(ui);
         let data = self.inbox.clone();
         ui.horizontal(|ui| {
-            ui.set_height(42.);
+            ui.add_space(6.);
+            ui.set_height(40.);
             if self.tab == Tab::Archive
                 && icon_button(ui, "back", "Назад", false, self.colors.panel, 32.)
             {
@@ -1602,50 +1297,53 @@ impl App {
                     Tab::Archive => "Архив",
                     Tab::Settings => "Настройки",
                 })
-                .strong()
-                .size(21.),
+                .font(theme::bold(16.)),
             );
-            if self.tab == Tab::Chats {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.;
-                    if icon_button(ui, "profile", "Профиль", false, self.colors.panel, 39.) {
-                        self.navigate(Tab::Settings);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.;
+                if icon_button(ui, "profile", "Аккаунты", false, self.colors.panel, 39.) {
+                    self.groups.switcher = true;
+                }
+                if !self.archive_only()
+                    && icon_button(ui, "attach", "Добавить", false, self.colors.panel, 39.)
+                {
+                    if self.tab == Tab::Groups {
+                        self.group_form("");
+                    } else {
+                        self.adding_contact = true;
                     }
-                    if icon_button(
-                        ui,
-                        "attach",
-                        "Добавить контакт",
-                        false,
-                        self.colors.panel,
-                        39.,
-                    ) {
-                        self.navigate(Tab::People);
-                    }
-                    if icon_button(ui, "folder", "Папки и архив", false, self.colors.panel, 39.)
-                    {
-                        self.folders.choose(None);
-                    }
-                });
-            }
+                }
+                if self.tab == Tab::Chats
+                    && icon_button(ui, "folder", "Папки и архив", false, self.colors.panel, 39.)
+                {
+                    self.folders.choose(None);
+                }
+            });
         });
         ui.separator();
         if self.tab == Tab::Settings {
             self.settings_index(ui);
             return;
         }
-        boxy(self.colors.field, 0)
-            .corner_radius(23)
-            .stroke(Stroke::new(1.0_f32, self.colors.line))
-            .inner_margin(Margin::symmetric(13, 10))
-            .show(ui, |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.search)
-                        .frame(false)
-                        .vertical_align(Align::Center)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Поиск по чатам и сообщениям"),
-                );
-            });
+        if matches!(self.tab, Tab::Chats | Tab::Archive) {
+            boxy(self.colors.field, 0)
+                .outer_margin(Margin::symmetric(4, 2))
+                .corner_radius(24)
+                .stroke(Stroke::new(1.0_f32, self.colors.line))
+                .inner_margin(Margin::symmetric(16, 11))
+                .show(ui, |ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.search)
+                            .frame(false)
+                            .vertical_align(Align::Center)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(
+                                RichText::new("Поиск по чатам и сообщениям")
+                                    .color(self.colors.muted),
+                            ),
+                    );
+                });
+        }
         if self.tab == Tab::Chats {
             self.folder_bar(ui);
         }
@@ -1654,44 +1352,8 @@ impl App {
         }
         let q = self.search.trim().to_lowercase();
         if self.tab == Tab::People {
-            ui.horizontal_wrapped(|ui| {
-                if btn(ui, "+ Контакт", self.colors.accent) {
-                    self.send(Action::Invite(false));
-                }
-                if ui.button("Создать группу").clicked() {
-                    self.group_form("");
-                }
-                self.scan_button(ui);
-            });
-            if !self.link.is_empty() {
-                ui.label("Одноразовое приглашение");
-                if ui.button("Показать QR-код").clicked() {
-                    self.qr(ui.ctx(), "Приглашение", self.link.clone());
-                }
-                if ui.button("Копировать ссылку").clicked() {
-                    copy(ui.ctx(), self.link.clone())
-                }
-                ui.add(TextEdit::singleline(&mut self.link).desired_width(f32::INFINITY));
-            }
-            ui.add(TextEdit::singleline(&mut self.invite).hint_text("Ссылка контакта"));
-            if self.invite.trim().starts_with("mycel://device/") {
-                if ui.button("Открыть привязку другого профиля").clicked() && self.can_switch()
-                {
-                    self.groups.add_profile = true;
-                    self.incoming_link = Some(self.invite.trim().into());
-                    self.busy = true;
-                    self.send(Action::Lock);
-                }
-            } else if ui.button("Добавить по ссылке").clicked() {
-                if self.invite.trim().starts_with("mycel://join/") {
-                    let link = self.invite.trim().to_owned();
-                    self.group_form(&link);
-                } else {
-                    self.send(Action::Join(self.invite.clone()));
-                }
-            }
             ScrollArea::vertical().show(ui, |ui| {
-                self.people_directory(ui);
+                ui.spacing_mut().item_spacing.y = 0.;
                 for (id, name) in &data.people {
                     if name.to_lowercase().contains(&q)
                         && self.row(
@@ -1723,6 +1385,7 @@ impl App {
             .max_height(ui.available_height().max(0.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
                 let mut count = 0;
                 if self.tab == Tab::Calls {
                     let mut history: Vec<_> = data
@@ -1739,18 +1402,57 @@ impl App {
                     history.sort_by_key(|(_, m)| std::cmp::Reverse(m.ts));
                     count = history.len();
                     for (r, m) in history {
-                        if self.row(
-                            ui,
-                            &r.title,
-                            &format!("{}  ·  {}", m.text, time(m.ts)),
-                            r.chat,
-                            false,
-                            (0, None),
-                        ) {
-                            self.select(r.chat);
-                            self.tools.pin = Some(m.id);
-                            self.limit = r.messages.len();
-                        }
+                        ui.push_id(m.id, |ui| {
+                            ui.horizontal(|ui| {
+                                let can_call = !r.readonly
+                                    && self.sound.live.is_none()
+                                    && self.sound.incoming.is_none()
+                                    && !self.sound.pending
+                                    && r.lobby.as_ref().is_none_or(|l| l.until <= now());
+                                let width = (ui.available_width()
+                                    - if can_call { 49. } else { 0. })
+                                .max(60.);
+                                let kind = if m.mine {
+                                    "Исходящий"
+                                } else {
+                                    "Входящий"
+                                };
+                                if ui
+                                    .allocate_ui_with_layout(
+                                        vec2(width, 72.),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            self.row(
+                                                ui,
+                                                &r.title,
+                                                &format!("{kind} · {}", time(m.ts)),
+                                                r.chat,
+                                                false,
+                                                (0, None),
+                                            )
+                                        },
+                                    )
+                                    .inner
+                                {
+                                    self.select(r.chat);
+                                    self.tools.pin = Some(m.id);
+                                    self.limit = r.messages.len();
+                                }
+                                if can_call
+                                    && icon_button(
+                                        ui,
+                                        if m.video_call { "camera" } else { "phone" },
+                                        "Перезвонить",
+                                        false,
+                                        self.colors.panel,
+                                        40.,
+                                    )
+                                {
+                                    self.select(r.chat);
+                                    self.begin_call(Action::Start(r.chat, m.video_call));
+                                }
+                            });
+                        });
                     }
                 }
                 for r in &data.rows {
@@ -1783,14 +1485,14 @@ impl App {
                     {
                         "●  Входящий звонок"
                     } else if let Some(l) = self.sound.live.as_ref().filter(|l| l.chat == r.chat) {
-                        if self.sound.bars() == 0 {
-                            "⚠  Нет голосового маршрута"
-                        } else if l.peer == CallPeerState::Waiting {
+                        if l.peer == CallPeerState::Waiting {
                             "Ожидание ответа…"
                         } else if l.peer == CallPeerState::Left {
                             "Собеседник вышел"
                         } else if l.peer == CallPeerState::Declined {
                             "Вызов отклонён"
+                        } else if self.sound.bars() == 0 {
+                            "⚠  Нет голосового маршрута"
                         } else if l.stats.is_empty() {
                             "Подключение голоса…"
                         } else {
@@ -1930,12 +1632,11 @@ impl App {
         } else {
             if let Some((a, color)) = id.and_then(|k| self.inbox.avatars.get(&k)) {
                 let initial = if a.is_empty() {
-                    name.trim()
-                        .chars()
-                        .next()
-                        .unwrap_or('?')
+                    name.split_whitespace()
+                        .take(2)
+                        .filter_map(|s| s.chars().next())
+                        .collect::<String>()
                         .to_uppercase()
-                        .to_string()
                 } else {
                     a.clone()
                 };
@@ -1944,7 +1645,7 @@ impl App {
                     c,
                     Align2::CENTER_CENTER,
                     initial,
-                    FontId::proportional(r * 1.03),
+                    theme::bold((r * 0.7).max(12.)),
                     WHITE,
                 );
             } else {
@@ -1966,24 +1667,37 @@ impl App {
         on: bool,
         (count, ts): (usize, Option<u64>),
     ) -> bool {
-        let (r, res) = ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::click());
+        let menu = matches!(self.tab, Tab::Chats | Tab::Archive);
+        let (full, slot) = ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::hover());
+        let mut r = full;
+        if menu {
+            r.max.x -= 33.;
+        }
+        let res = ui.interact(r, slot.id.with("row"), Sense::click());
         if ui.is_rect_visible(r) {
             let p = ui.painter();
             if on || res.hovered() {
                 p.rect_filled(
-                    r,
+                    full,
                     14,
                     if on {
-                        self.colors.selected
+                        self.colors.panel.lerp_to_gamma(self.colors.accent, 0.15)
                     } else {
-                        self.colors.field
+                        self.colors.selected
                     },
+                );
+            }
+            if on {
+                p.rect_filled(
+                    Rect::from_min_size(r.min + vec2(0., 8.), vec2(3., 56.)),
+                    2,
+                    self.colors.accent,
                 );
             }
             self.face(
                 p,
-                r.left_center() + vec2(35., 0.),
-                26.,
+                r.left_center() + vec2(36., 0.),
+                27.,
                 title.trim_start_matches("◆  "),
                 account,
                 account.is_some_and(|id| self.online.get(&id).is_some_and(|p| p.online)),
@@ -1996,7 +1710,11 @@ impl App {
                         .chars()
                         .take(100)
                         .collect(),
-                    FontId::proportional(size),
+                    if size == 16. {
+                        theme::bold(size)
+                    } else {
+                        FontId::proportional(size)
+                    },
                     color,
                 );
                 job.wrap =
@@ -2033,7 +1751,7 @@ impl App {
             line(
                 preview,
                 12.,
-                14.,
+                14.5,
                 if preview.starts_with('⚠') {
                     Color32::LIGHT_RED
                 } else if preview.starts_with('●') {
@@ -2062,6 +1780,55 @@ impl App {
             }
         }
         res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
+        if menu
+            && ui.is_rect_visible(full)
+            && let Some(chat) = self.inbox.rows.iter().find(|row| row.chat == account)
+        {
+            let mut tools = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("row-menu", account))
+                    .max_rect(Rect::from_center_size(
+                        full.right_center() - vec2(17., 0.),
+                        vec2(32., 34.),
+                    ))
+                    .layout(Layout::centered_and_justified(Direction::LeftToRight)),
+            );
+            tools.spacing_mut().button_padding = Vec2::splat(2.);
+            tools.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            tools.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+            tools
+                .menu_button(
+                    RichText::new("\u{e0b6}")
+                        .font(FontId::new(18., FontFamily::Name("Lucide".into())))
+                        .color(self.colors.muted),
+                    |ui| {
+                        if ui
+                            .button(if chat.pin.is_some() {
+                                "Открепить"
+                            } else {
+                                "Закрепить"
+                            })
+                            .clicked()
+                        {
+                            self.send(Action::Pin(account, chat.pin.is_none()));
+                            ui.close();
+                        }
+                        if ui
+                            .button(if chat.archived {
+                                "Вернуть из архива"
+                            } else {
+                                "В архив"
+                            })
+                            .clicked()
+                        {
+                            self.send(Action::Archive(account, !chat.archived));
+                            ui.close();
+                        }
+                    },
+                )
+                .response
+                .on_hover_text("Меню чата");
+        }
         res.clicked()
     }
     fn save_appearance(&mut self) {
@@ -2347,15 +2114,8 @@ impl App {
             let max_title = (ui.available_width() - reserve).max(52.);
             ui.vertical(|ui| {
                 ui.set_max_width(max_title);
-                ui.add(
-                    Label::new(
-                        RichText::new(&r.title)
-                            .size(if mobile { 16. } else { 17. })
-                            .strong(),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&r.title);
+                ui.add(Label::new(RichText::new(&r.title).font(theme::bold(15.))).truncate())
+                    .on_hover_text(&r.title);
                 if let Some((from, voice, at)) = self.tools.typing.get(&r.chat)
                     && at.elapsed() < Duration::from_secs(5)
                 {
@@ -2406,97 +2166,82 @@ impl App {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("•••", |ui| {
-                    if ui.button("Поиск по чату").clicked() {
-                        self.find.start("");
-                        ui.close();
-                    }
-                    if ui.button("Папки чата").clicked() {
-                        self.folders.choose(Some(r.chat));
-                        ui.close();
-                    }
-                    if r.chat.is_none()
-                        && !r.readonly
-                        && self.inbox.admins.contains(&self.inbox.me)
-                        && ui.button("Изменить название").clicked()
-                    {
-                        self.groups.rename = Some(r.title.clone());
-                        ui.close();
-                    }
-                    self.chat_tools(ui, r);
-                    if ui
-                        .button(if r.pin.is_none() {
-                            "Закрепить"
-                        } else {
-                            "Открепить"
-                        })
-                        .clicked()
-                    {
-                        self.send(Action::Pin(r.chat, r.pin.is_none()));
-                        ui.close();
-                    }
-                    if ui
-                        .button(if r.archived {
-                            "Вернуть из архива"
-                        } else {
-                            "В архив"
-                        })
-                        .clicked()
-                    {
-                        self.send(Action::Archive(r.chat, !r.archived));
-                        self.selected = None;
-                        ui.close();
-                    }
-                    if mobile
-                        && !r.readonly
-                        && self.sound.live.is_none()
-                        && self.sound.incoming.is_none()
-                        && !self.sound.pending
-                        && r.lobby.as_ref().is_none_or(|l| l.until <= now())
-                        && ui.button("Видеозвонок").clicked()
-                    {
-                        self.begin_call(Action::Start(r.chat, true));
-                        ui.close();
-                    }
-                    if !r.readonly && ui.button("Создать опрос").clicked() {
-                        self.show_poll = true;
-                        ui.close();
-                    }
-                    if ui.button("Обновить").clicked() {
-                        self.send(Action::Reload);
-                        ui.close();
-                    }
-                });
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                ui.menu_button(
+                    RichText::new("\u{e0b7}")
+                        .font(FontId::new(20., FontFamily::Name("Lucide".into())))
+                        .color(self.colors.muted),
+                    |ui| {
+                        if ui.button("Поиск по чату").clicked() {
+                            self.find.start("");
+                            ui.close();
+                        }
+                        if ui.button("Папки чата").clicked() {
+                            self.folders.choose(Some(r.chat));
+                            ui.close();
+                        }
+                        if r.chat.is_none()
+                            && !r.readonly
+                            && self.inbox.admins.contains(&self.inbox.me)
+                            && ui.button("Изменить название").clicked()
+                        {
+                            self.groups.rename = Some(r.title.clone());
+                            ui.close();
+                        }
+                        self.chat_tools(ui, r);
+                        if ui
+                            .button(if r.pin.is_none() {
+                                "Закрепить"
+                            } else {
+                                "Открепить"
+                            })
+                            .clicked()
+                        {
+                            self.send(Action::Pin(r.chat, r.pin.is_none()));
+                            ui.close();
+                        }
+                        if ui
+                            .button(if r.archived {
+                                "Вернуть из архива"
+                            } else {
+                                "В архив"
+                            })
+                            .clicked()
+                        {
+                            self.send(Action::Archive(r.chat, !r.archived));
+                            self.selected = None;
+                            ui.close();
+                        }
+                        if mobile
+                            && !r.readonly
+                            && self.sound.live.is_none()
+                            && self.sound.incoming.is_none()
+                            && !self.sound.pending
+                            && r.lobby.as_ref().is_none_or(|l| l.until <= now())
+                            && ui.button("Видеозвонок").clicked()
+                        {
+                            self.begin_call(Action::Start(r.chat, true));
+                            ui.close();
+                        }
+                        if !r.readonly && ui.button("Создать опрос").clicked() {
+                            self.show_poll = true;
+                            ui.close();
+                        }
+                        if ui.button("Обновить").clicked() {
+                            self.send(Action::Reload);
+                            ui.close();
+                        }
+                    },
+                );
                 if can_call {
-                    let bg = if mobile {
-                        self.colors.panel
-                    } else {
-                        self.colors.field
-                    };
+                    let bg = self.colors.panel;
                     let side = if mobile { 34. } else { 40. };
                     if icon_button(ui, "camera", "Видеозвонок", false, bg, side) {
                         self.begin_call(Action::Start(r.chat, true));
                     }
                     if icon_button(ui, "phone", "Позвонить", false, bg, side) {
                         self.begin_call(Action::Start(r.chat, false));
-                    }
-                }
-                if !mobile
-                    && ui.available_width() > 164.
-                    && ui
-                        .add_sized(
-                            [150., 34.],
-                            Button::new(RichText::new("Поиск по чату").color(self.colors.muted))
-                                .fill(self.colors.field)
-                                .corner_radius(10),
-                        )
-                        .on_hover_text("Ctrl+F")
-                        .clicked()
-                {
-                    if self.find.open {
-                        self.find.clear();
-                    } else {
-                        self.find.start("");
                     }
                 }
             });
@@ -2522,7 +2267,7 @@ impl App {
             .get(&r.chat)
             .is_some_and(|d| d.reply.is_some() || d.edit.is_some());
         let width = (ui.available_width() - 138.).max(40.);
-        let font = TextStyle::Body.resolve(ui.style());
+        let font = FontId::proportional(self.appearance.size as f32);
         let rows_height = self
             .drafts
             .get(&r.chat)
@@ -2557,14 +2302,22 @@ impl App {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.;
                 ui.add_space(6.);
                 let mut day = String::new();
                 if r.messages.is_empty() {
                     ui.add_space((h / 2. - 24.).max(0.));
                     ui.vertical_centered(|ui| {
-                        boxy(self.colors.panel, 7).corner_radius(15).show(ui, |ui| {
-                            ui.small("Здесь пока нет сообщений");
-                        });
+                        let (r, _) = ui.allocate_exact_size(vec2(228., 30.), Sense::hover());
+                        ui.painter()
+                            .rect_filled(r, 15, Color32::from_black_alpha(72));
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            "Здесь пока нет сообщений",
+                            FontId::proportional(14.),
+                            Color32::WHITE,
+                        );
                     });
                 }
                 let (start, end) = if let Some(i) = hit {
@@ -2609,33 +2362,37 @@ impl App {
                             Align2::CENTER_CENTER,
                             date,
                             FontId::proportional(12.),
-                            self.colors.text,
+                            Color32::WHITE,
                         );
                     }
                     let bubble = ui.push_id(m.id, |ui| {
                         ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                             let available = ui.available_width() - 12.;
                             let mut w = (available * 0.8).min(560.);
+                            let simple = m.attachment.is_none()
+                                && m.sticker.is_none()
+                                && m.link.is_none()
+                                && m.forwarded.is_none()
+                                && m.call.is_none()
+                                && m.quote.is_none()
+                                && m.options.is_empty()
+                                && m.reactions.is_empty();
+                            if simple && m.text.len() < 1024 {
+                                let size = ui
+                                    .painter()
+                                    .layout_no_wrap(
+                                        m.text.clone(),
+                                        FontId::proportional(self.appearance.size as f32),
+                                        self.colors.text,
+                                    )
+                                    .size();
+                                w = w.min((size.x.ceil() + 27.).max(if m.mine {
+                                    110.
+                                } else {
+                                    84.
+                                }));
+                            }
                             if m.mine {
-                                let simple = m.attachment.is_none()
-                                    && m.sticker.is_none()
-                                    && m.link.is_none()
-                                    && m.forwarded.is_none()
-                                    && m.call.is_none()
-                                    && m.quote.is_none()
-                                    && m.options.is_empty()
-                                    && m.reactions.is_empty();
-                                if simple && m.text.len() < 1024 {
-                                    let size = ui
-                                        .painter()
-                                        .layout_no_wrap(
-                                            m.text.clone(),
-                                            FontId::proportional(self.appearance.size as f32),
-                                            self.colors.text,
-                                        )
-                                        .size();
-                                    w = w.min((size.x.ceil() + 24.).max(128.));
-                                }
                                 ui.add_space((available - w).max(0.));
                             } else {
                                 ui.add_space(4.);
@@ -2645,13 +2402,13 @@ impl App {
                             } else {
                                 self.colors.theirs
                             };
-                            let mut radius = CornerRadius::same(16);
+                            let mut radius = CornerRadius::same(18);
                             if m.mine {
-                                radius.se = 4;
+                                radius.se = 0;
                             } else {
-                                radius.sw = 4;
+                                radius.sw = 0;
                             }
-                            boxy(color, 0)
+                            let bubble_rect = boxy(color, 0)
                                 .stroke(if matched {
                                     Stroke::new(2.0_f32, self.colors.accent)
                                 } else {
@@ -2661,6 +2418,7 @@ impl App {
                                 .inner_margin(Margin::symmetric(11, 7))
                                 .show(ui, |ui| {
                                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.;
                                         ui.set_max_width((w - 22.).max(60.));
                                         if m.mine {
                                             ui.set_min_width((w - 22.).max(60.));
@@ -2834,6 +2592,25 @@ impl App {
                                         });
                                     });
                                 });
+                            let rect = bubble_rect.response.rect;
+                            let edge = if m.mine {
+                                rect.right_bottom()
+                            } else {
+                                rect.left_bottom()
+                            };
+                            let sign = if m.mine { 1. } else { -1. };
+                            for n in 0..16 {
+                                let y = (n as f32 + 0.5) / 16.;
+                                let x = 8. * (1. - (1. - y * y).sqrt());
+                                ui.painter().rect_filled(
+                                    Rect::from_two_pos(
+                                        edge + vec2(-sign, n as f32 - 16.),
+                                        edge + vec2(x * sign, n as f32 - 15.),
+                                    ),
+                                    0,
+                                    color,
+                                );
+                            }
                         });
                     });
                     if self.tools.pin == Some(m.id) {
@@ -2872,12 +2649,8 @@ impl App {
         }
         let mut upload = false;
         let mut record = false;
-        let bg = if mobile {
-            self.colors.panel
-        } else {
-            self.colors.field
-        };
-        boxy(bg, 5).corner_radius(24).show(ui, |ui| {
+        let bg = self.colors.panel;
+        boxy(bg, 0).corner_radius(0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.;
                 upload = icon_button(ui, "clip", "Прикрепить файл", false, bg, 39.);
@@ -2898,7 +2671,9 @@ impl App {
                                 .show(ui, |ui| {
                                     let mut edit = TextEdit::multiline(&mut d.text)
                                         .id(egui::Id::new(("draft-input", r.chat)))
-                                        .hint_text("Сообщение")
+                                        .hint_text(
+                                            RichText::new("Сообщение").color(self.colors.muted),
+                                        )
                                         .font(font)
                                         .margin(Margin::ZERO)
                                         .frame(false)
@@ -3006,6 +2781,66 @@ impl App {
         }
     }
     fn popups(&mut self, ctx: &Context) {
+        if self.adding_contact {
+            let mut open = true;
+            Window::new("Добавить контакт")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width((ctx.screen_rect().width() - 56.).clamp(240., 380.))
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.contact_search)
+                            .hint_text("Поиск по имени или @username")
+                            .desired_width(f32::INFINITY),
+                    );
+                    self.people_directory(ui);
+                    ui.horizontal_wrapped(|ui| {
+                        if btn(ui, "Создать приглашение", self.colors.accent) {
+                            self.send(Action::Invite(false));
+                        }
+                        if ui.button("Создать группу").clicked() {
+                            self.adding_contact = false;
+                            self.group_form("");
+                        }
+                        self.scan_button(ui);
+                    });
+                    if !self.link.is_empty() {
+                        ui.label("Одноразовое приглашение");
+                        if ui.button("Показать QR-код").clicked() {
+                            self.qr(ui.ctx(), "Приглашение", self.link.clone());
+                        }
+                        if ui.button("Копировать ссылку").clicked() {
+                            copy(ui.ctx(), self.link.clone())
+                        }
+                        ui.add(TextEdit::singleline(&mut self.link).desired_width(f32::INFINITY));
+                    }
+                    ui.add(TextEdit::singleline(&mut self.invite).hint_text("Ссылка контакта"));
+                    if self.invite.trim().starts_with("mycel://device/") {
+                        if ui.button("Открыть привязку другого профиля").clicked()
+                            && self.can_switch()
+                        {
+                            self.groups.add_profile = true;
+                            self.incoming_link = Some(self.invite.trim().into());
+                            self.busy = true;
+                            self.send(Action::Lock);
+                        }
+                    } else if ui.button("Добавить по ссылке").clicked() {
+                        if self.invite.trim().starts_with("mycel://join/") {
+                            let link = self.invite.trim().to_owned();
+                            self.group_form(&link);
+                        } else {
+                            self.send(Action::Join(self.invite.clone()));
+                            self.adding_contact = false;
+                        }
+                    }
+                });
+            self.adding_contact &= open;
+            if !self.adding_contact {
+                self.contact_search.clear();
+            }
+        }
         self.tool_windows(ctx);
         self.folder_window(ctx);
         self.group_windows(ctx);
@@ -3315,6 +3150,7 @@ fn time(ts: u64) -> String {
 impl App {
     fn draw(&mut self, ctx: &Context) {
         self.poll_updates(ctx);
+        self.poll_program(ctx);
         self.write_drafts(ctx);
         #[cfg(windows)]
         self.imports(ctx);
@@ -3421,7 +3257,12 @@ impl App {
                 self.note = None;
             }
         }
-        let mobile = ctx.screen_rect().width() < 700.;
+        let mobile = ctx.screen_rect().width()
+            < if self.sound.live.is_some() {
+                800.
+            } else {
+                900.
+            };
         if !self.notice.is_empty() {
             TopBottomPanel::top("error").show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -3558,17 +3399,19 @@ impl App {
                     ui.vertical_centered(|ui| self.navigation(ui, true));
                 });
             SidePanel::left("sidebar")
-                .default_width(340.)
-                .width_range(268.0..=425.0)
+                .exact_width(340.)
+                .resizable(false)
                 .frame(Frame::new().fill(self.colors.panel).inner_margin(10))
                 .show(ctx, |ui| {
-                    TopBottomPanel::bottom("profile-dock")
-                        .frame(
-                            Frame::new()
-                                .fill(self.colors.panel)
-                                .inner_margin(Margin::symmetric(0, 5)),
-                        )
-                        .show_inside(ui, |ui| self.dock(ui));
+                    if self.sound.live.is_some() || self.sound.incoming.is_some() {
+                        TopBottomPanel::bottom("profile-dock")
+                            .frame(
+                                Frame::new()
+                                    .fill(self.colors.panel)
+                                    .inner_margin(Margin::symmetric(0, 5)),
+                            )
+                            .show_inside(ui, |ui| self.dock(ui));
+                    }
                     self.sidebar(ui);
                 });
         } else {
@@ -3576,8 +3419,8 @@ impl App {
                 TopBottomPanel::bottom("navigation")
                     .frame(
                         Frame::new()
-                            .fill(self.colors.rail)
-                            .inner_margin(Margin::symmetric(0, 6)),
+                            .fill(self.colors.panel)
+                            .inner_margin(Margin::symmetric(0, 4)),
                     )
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| self.navigation(ui, false));
@@ -3611,8 +3454,8 @@ impl App {
                     );
                     ui.vertical_centered(|ui| {
                         ui.add_space(((ui.available_height() - 136.) * 0.5).max(0.));
-                        self.art.brand(ui, 64.);
-                        ui.label(RichText::new("Mycel").strong().size(20.));
+                        self.art.brand(ui, 62.);
+                        ui.label(RichText::new("Mycel").font(theme::bold(18.)));
                         ui.label(
                             RichText::new("Выберите чат, чтобы начать общение")
                                 .color(self.colors.muted)

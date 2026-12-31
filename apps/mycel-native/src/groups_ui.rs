@@ -94,25 +94,6 @@ impl App {
         }
     }
     pub(super) fn group_sidebar(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if btn(ui, "+ Создать", self.colors.accent) {
-                self.group_form("");
-            }
-            if ui.button("Вступить").clicked() {
-                self.group_form("");
-                self.groups.joining = true;
-            }
-            if ui
-                .button(if self.groups.spaces_mode {
-                    "Пространства"
-                } else {
-                    "Профили"
-                })
-                .clicked()
-            {
-                self.groups.switcher = true;
-            }
-        });
         let q = self.search.to_lowercase();
         let other: Vec<_> = self
             .list
@@ -122,16 +103,39 @@ impl App {
             .cloned()
             .collect();
         if !other.is_empty() {
-            ui.small("Другие группы и профили");
             ScrollArea::vertical()
                 .id_salt("others")
-                .max_height(ui.available_height() * 0.43)
+                .max_height((ui.available_height() - 132.).max(60.))
                 .show(ui, |ui| {
                     for s in other {
-                        if ui
-                            .add_sized([ui.available_width(), 37.], Button::new(&s.name).truncate())
-                            .clicked()
-                        {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 54.), Sense::click());
+                        let p = ui.painter();
+                        if resp.hovered() {
+                            p.rect_filled(rect, 14, self.colors.selected);
+                        }
+                        theme::glyph(
+                            p,
+                            rect.left_center() + vec2(23., 0.),
+                            "people",
+                            20.,
+                            self.colors.muted,
+                        );
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            s.name.clone(),
+                            theme::bold(15.),
+                            self.colors.text,
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(
+                            (rect.width() - 51.).max(10.),
+                        );
+                        let text = p.layout_job(job);
+                        p.galley(
+                            rect.left_center() + vec2(48., -text.size().y * 0.5),
+                            text,
+                            self.colors.text,
+                        );
+                        if resp.clicked() {
                             self.switch_to(
                                 Created {
                                     id: s.id,

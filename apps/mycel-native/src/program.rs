@@ -6,6 +6,7 @@ use std::path::Path;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const RELEASES: &str = "https://api.github.com/repos/psoniik2000-tech/Mycel/releases/latest";
 const DOWNLOADS: &str = "https://github.com/psoniik2000-tech/Mycel/releases/download";
+#[derive(Clone)]
 struct Release {
     version: String,
     url: String,
@@ -98,6 +99,9 @@ pub(super) struct Program {
     release: Option<Release>,
     ready: Option<PathBuf>,
     status: String,
+    checked: Option<Instant>,
+    dismissed: bool,
+    installing: bool,
 }
 impl Program {
     fn start(&mut self, ctx: &Context) -> UnboundedSender<Result<Progress>> {
@@ -110,6 +114,8 @@ impl Program {
     }
     fn check(&mut self, ctx: Context) {
         let tx = self.start(&ctx);
+        self.checked = Some(Instant::now());
+        self.dismissed = false;
         self.release = None;
         tokio::spawn(async move {
             let _ = tx.send(mycel_core::https_text(RELEASES).await.and_then(|json| {
@@ -120,7 +126,7 @@ impl Program {
     }
     fn download(&mut self, ctx: Context, root: &Path) {
         let tx = self.start(&ctx);
-        let Some(file) = self.release.take() else {
+        let Some(file) = self.release.clone() else {
             return;
         };
         let folder = root.join("cache").join("updates");
@@ -128,6 +134,9 @@ impl Program {
             let res = async {
                 std::fs::create_dir_all(&folder)?;
                 let dest = folder.join(&file.name);
+                if dest.exists() && verify(&dest, &file).is_ok() {
+                    return Ok(Progress::Ready(dest));
+                }
                 let tmp = tempfile::NamedTempFile::new_in(&folder)?.into_temp_path();
                 let mut last = 0;
                 mycel_core::https_download(&file.url, &tmp, |done, _| {
@@ -175,7 +184,10 @@ impl Program {
                     self.ready = Some(p);
                     "Обновление проверено и готово к установке".into()
                 }
-                Err(e) => format!("Не удалось обновить Mycel · {e:#}"),
+                Err(e) => {
+                    self.installing = false;
+                    format!("Не удалось обновить Mycel · {e:#}")
+                }
             };
             self.rx = None;
             break;
@@ -183,6 +195,80 @@ impl Program {
     }
 }
 impl App {
+    pub(super) fn poll_program(&mut self, ctx: &Context) {
+        self.program.poll();
+        if self.program.ready.is_some()
+            && self.program.installing
+            && self.sound.live.is_none()
+            && self.sound.incoming.is_none()
+            && !self.sound.pending
+            && !self.busy
+        {
+            self.program.installing = false;
+            self.install_program(ctx);
+        }
+        let p = &mut self.program;
+        if !cfg!(test) && self.node.is_some() && p.rx.is_none() && p.release.is_none() {
+            let period = Duration::from_secs(6 * 3600);
+            let delay = p
+                .checked
+                .map_or(Duration::ZERO, |t| period.saturating_sub(t.elapsed()));
+            if delay.is_zero() {
+                p.check(ctx.clone());
+            } else {
+                ctx.request_repaint_after(delay);
+            }
+        }
+    }
+    pub(super) fn update_banner(&mut self, ui: &mut Ui) {
+        let p = &mut self.program;
+        let Some(file) = &p.release else { return };
+        if p.dismissed {
+            return;
+        }
+        let mut start = false;
+        boxy(
+            self.colors.panel.lerp_to_gamma(self.colors.accent, 0.16),
+            10,
+        )
+        .corner_radius(14)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Mycel {}", file.version));
+                if p.rx.is_some() {
+                    ui.label(&p.status);
+                } else if self.sound.live.is_some()
+                    || self.sound.incoming.is_some()
+                    || self.sound.pending
+                {
+                    ui.weak("После звонка");
+                } else {
+                    start = btn(
+                        ui,
+                        if p.ready.is_some() {
+                            "Установить"
+                        } else {
+                            "Обновить"
+                        },
+                        self.colors.accent,
+                    );
+                }
+                if ui.small_button("×").on_hover_text("Позже").clicked() {
+                    p.dismissed = true;
+                }
+            });
+            if p.status.starts_with("Не удалось") {
+                ui.weak(&p.status);
+            }
+        });
+        if start {
+            p.installing = true;
+            if p.ready.is_none() {
+                p.download(ui.ctx().clone(), &self.root);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
     pub(super) fn program_page(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             self.art.brand(ui, 56.);
@@ -209,7 +295,7 @@ impl App {
             ui.separator();
         }
         let p = &mut self.program;
-        p.poll();
+
         if p.rx.is_some() {
             ui.spinner();
         } else if ui.button("Проверить обновления").clicked() {
@@ -218,28 +304,15 @@ impl App {
         if !p.status.is_empty() {
             ui.label(&p.status);
         }
-        if p.release.is_some() && btn(ui, "Скачать обновление", self.colors.accent)
+        if p.release.is_some()
+            && p.ready.is_none()
+            && p.rx.is_none()
+            && btn(ui, "Скачать обновление", self.colors.accent)
         {
             p.download(ui.ctx().clone(), &self.root);
         }
-        if let Some(path) = p.ready.clone()
-            && ui.button("Установить обновление").clicked()
-            && self.can_switch()
-        {
-            #[cfg(windows)]
-            match std::process::Command::new(path).spawn() {
-                Ok(_) => {
-                    if let Some(shell) = &mut self.shell {
-                        shell.quitting = true;
-                    }
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                }
-                Err(e) => self.program.status = e.to_string(),
-            }
-            #[cfg(target_os = "android")]
-            if let Err(e) = crate::android::install(&path) {
-                self.program.status = e;
-            }
+        if p.ready.is_some() && ui.button("Установить обновление").clicked() {
+            self.install_program(ui.ctx());
         }
         ui.separator();
         ui.weak("Twemoji © Twitter и участники jdecked/twemoji · CC BY 4.0");
@@ -255,9 +328,43 @@ impl App {
         ui.collapsing("GTCRN · шумоподавление", |ui| {
             ui.label(include_str!("../assets/gtcrn/LICENSE"));
         });
+        ui.collapsing("Inter и Lucide", |ui| {
+            ui.label(include_str!("../assets/fonts/Inter-LICENSE.txt"));
+            ui.label(include_str!("../assets/fonts/Lucide-LICENSE.txt"));
+        });
         ui.collapsing("Лицензия на стикеры", |ui| {
             ui.label(include_str!("../../mycel-app/public/stickers/LICENSE.txt"));
         });
+    }
+    fn install_program(&mut self, ctx: &Context) {
+        if let Some(path) = self.program.ready.clone()
+            && self.can_switch()
+        {
+            let Some(release) = self.program.release.as_ref() else {
+                return;
+            };
+            if let Err(e) = verify(&path, release) {
+                self.program.ready = None;
+                self.program.status = format!("Не удалось проверить файл · {e}");
+                return;
+            }
+            #[cfg(not(windows))]
+            let _ = ctx;
+            #[cfg(windows)]
+            match std::process::Command::new(path).spawn() {
+                Ok(_) => {
+                    if let Some(shell) = &mut self.shell {
+                        shell.quitting = true;
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                Err(e) => self.program.status = e.to_string(),
+            }
+            #[cfg(target_os = "android")]
+            if let Err(e) = crate::android::install(&path) {
+                self.program.status = format!("Не удалось открыть установщик · {e}");
+            }
+        }
     }
 }
 #[test]
@@ -280,4 +387,25 @@ fn update_accepts_only_native_release_with_digest() {
     assert!(release(&doc.to_string(), "0.8.0", false).is_err());
     doc["assets"][0]["name"] = "Mycel-0.10.0-windows-setup.exe".into();
     assert!(release(&doc.to_string(), "0.8.0", false).unwrap().is_none());
+}
+
+#[test]
+fn native_upgrade_from_080_on_both_platforms() {
+    for (android, suffix) in [(true, "arm64-v8a.apk"), (false, "x64-setup.exe")] {
+        let name = format!("Mycel-Native_0.8.1_{suffix}");
+        let mut doc = serde_json::json!({"tag_name":"v0.8.1","assets":[{"name":name,"browser_download_url":format!("{DOWNLOADS}/v0.8.1/{name}"),"digest":format!("sha256:{:x}",Sha256::digest(b"abc")),"size":3}]});
+        let data = doc.to_string();
+        assert_eq!(
+            release(&data, "0.8.0", android).unwrap().unwrap().name,
+            name
+        );
+        assert!(release(&data, "0.8.1", android).unwrap().is_none());
+        assert!(release(&data, "0.8.0", !android).unwrap().is_none());
+        doc["draft"] = true.into();
+        assert!(
+            release(&doc.to_string(), "0.8.0", android)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

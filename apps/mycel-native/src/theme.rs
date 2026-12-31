@@ -18,6 +18,67 @@ pub(super) fn install(ctx: &Context) {
             break;
         }
     }
+    let mut add = |name: &str, data: &'static [u8], family: FontFamily| {
+        fonts
+            .font_data
+            .insert(name.into(), FontData::from_static(data).into());
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.into());
+    };
+    add(
+        "inter-cyrillic-ext-400-normal",
+        include_bytes!("../assets/fonts/inter-cyrillic-ext-400-normal.ttf"),
+        FontFamily::Proportional,
+    );
+    add(
+        "inter-latin-ext-400-normal",
+        include_bytes!("../assets/fonts/inter-latin-ext-400-normal.ttf"),
+        FontFamily::Proportional,
+    );
+    add(
+        "inter-cyrillic-400-normal",
+        include_bytes!("../assets/fonts/inter-cyrillic-400-normal.ttf"),
+        FontFamily::Proportional,
+    );
+    add(
+        "inter-latin-400-normal",
+        include_bytes!("../assets/fonts/inter-latin-400-normal.ttf"),
+        FontFamily::Proportional,
+    );
+    add(
+        "inter-cyrillic-ext-600-normal",
+        include_bytes!("../assets/fonts/inter-cyrillic-ext-600-normal.ttf"),
+        FontFamily::Name("Semibold".into()),
+    );
+    add(
+        "inter-latin-ext-600-normal",
+        include_bytes!("../assets/fonts/inter-latin-ext-600-normal.ttf"),
+        FontFamily::Name("Semibold".into()),
+    );
+    add(
+        "inter-cyrillic-600-normal",
+        include_bytes!("../assets/fonts/inter-cyrillic-600-normal.ttf"),
+        FontFamily::Name("Semibold".into()),
+    );
+    add(
+        "inter-latin-600-normal",
+        include_bytes!("../assets/fonts/inter-latin-600-normal.ttf"),
+        FontFamily::Name("Semibold".into()),
+    );
+    add(
+        "lucide",
+        include_bytes!("../assets/fonts/lucide.ttf"),
+        FontFamily::Name("Lucide".into()),
+    );
+    let fallbacks = fonts.families[&FontFamily::Proportional].clone();
+    fonts
+        .families
+        .get_mut(&FontFamily::Name("Semibold".into()))
+        .unwrap()
+        .extend(fallbacks);
     ctx.set_fonts(fonts);
     Palette::default().apply(ctx);
     ctx.style_mut(|s| {
@@ -77,11 +138,11 @@ impl Palette {
             ]
         } else if black {
             [
-                0xecebe7, 0x0b0b0d, 0x121418, 0x0, 0x999ea9, 0x1c1d22, 0x0, 0x191b21, 0x181b21,
+                0xecebe7, 0x0b0b0d, 0x121317, 0x0, 0x8f939c, 0x1c1d22, 0x0, 0x17181c, 0x17181c,
             ]
         } else {
             [
-                0xecebe7, 0x1b1e24, 0x22262d, 0x121418, 0x999ea9, 0x2a2e36, 0x16181d, 0x2b3039,
+                0xecebe7, 0x1b1e24, 0x22262d, 0x121418, 0x8f939c, 0x2a2e36, 0x16181d, 0x242830,
                 0x23272f,
             ]
         }
@@ -89,7 +150,11 @@ impl Palette {
         let mine = if accent == GOLD {
             color(if light { 0xf6dcae } else { 0x6b4c1f })
         } else {
-            panel.lerp_to_gamma(accent, if light { 0.25 } else { 0.42 })
+            if light {
+                panel.lerp_to_gamma(accent, 0.4)
+            } else {
+                background.lerp_to_gamma(accent, 0.45)
+            }
         };
         Self {
             light,
@@ -105,7 +170,7 @@ impl Palette {
             selected,
             mine,
             theirs,
-            label: text.lerp_to_gamma(accent, if light { 0.48 } else { 0.82 }),
+            label: text.lerp_to_gamma(accent, 0.4),
         }
     }
     pub fn apply(self, ctx: &Context) {
@@ -355,85 +420,24 @@ pub(super) fn nav(
     } else {
         palette.muted
     };
-    let stroke = Stroke::new(1.85_f32, ink);
-    let path = |pts: &[(f32, f32)]| {
-        p.add(Shape::line(
-            pts.iter().map(|&(x, y)| c + vec2(x, y)).collect(),
-            stroke,
-        ));
+    let name = match tab {
+        Tab::Chats => "chat",
+        Tab::People => "people",
+        Tab::Groups => "groups",
+        Tab::Calls => "phone",
+        Tab::Settings => "gear",
+        Tab::Archive => "archive",
     };
-    let circle = |x, y, d| {
-        p.circle_stroke(c + vec2(x, y), d, stroke);
-    };
-    match tab {
-        Tab::Chats => {
-            circle(0., -1., 9.);
-            path(&[(-7., 4.), (-9., 9.), (-3., 7.)]);
-        }
-        Tab::People => {
-            circle(-3., -5., 4.);
-            path(&[
-                (-10., 9.),
-                (-10., 6.),
-                (-8., 3.),
-                (-5., 2.),
-                (0., 2.),
-                (3., 3.),
-                (5., 6.),
-                (5., 9.),
-            ]);
-            path(&[(5., -9.), (8., -7.), (8., -4.), (5., -1.)]);
-            path(&[(7., 2.), (10., 5.), (10., 9.)]);
-        }
-        Tab::Groups => {
-            path(&[
-                (-8., 4.),
-                (-8., -8.),
-                (4., -8.),
-                (4., 1.),
-                (-5., 1.),
-                (-8., 4.),
-            ]);
-            path(&[
-                (-3., 4.),
-                (-3., 6.),
-                (6., 6.),
-                (10., 9.),
-                (10., -3.),
-                (7., -3.),
-            ]);
-        }
-        Tab::Calls => path(&[
-            (-9., -9.),
-            (-4., -9.),
-            (-2., -3.),
-            (-5., -1.),
-            (-2., 3.),
-            (1., 5.),
-            (3., 2.),
-            (9., 4.),
-            (9., 9.),
-            (4., 9.),
-            (-2., 7.),
-            (-7., 2.),
-            (-9., -4.),
-            (-9., -9.),
-        ]),
-        Tab::Settings => {
-            circle(0., 0., 3.);
-            circle(0., 0., 8.);
-            for k in 0..8 {
-                let v = Vec2::angled(k as f32 * std::f32::consts::FRAC_PI_4);
-                p.line_segment([c + v * 8., c + v * 10.], Stroke::new(3.0_f32, ink));
-            }
-        }
-        Tab::Archive => unreachable!(),
-    }
+    glyph(p, c, name, 22., ink);
     p.text(
         r.center_bottom() - vec2(0., 2.),
         Align2::CENTER_BOTTOM,
         label,
-        FontId::proportional(if w < 67. { 11. } else { 12. }),
+        if selected {
+            bold(11.5)
+        } else {
+            FontId::proportional(11.5)
+        },
         ink,
     );
     response.clicked()
@@ -611,4 +615,65 @@ impl Appearance {
             }
         });
     }
+}
+
+pub(super) fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Semibold".into()))
+}
+pub(super) fn glyph(p: &Painter, c: Pos2, name: &str, size: f32, ink: Color32) {
+    let ch = match name {
+        "chat" => '\u{e116}',
+        "people" => '\u{e1a4}',
+        "groups" => '\u{e40d}',
+        "phone" => '\u{e133}',
+        "gear" => '\u{e154}',
+        "bell" => '\u{e059}',
+        "palette" => '\u{e1dd}',
+        "shield" => '\u{e158}',
+        "lock" => '\u{e10b}',
+        "wifi" => '\u{e1ae}',
+        "devices" => '\u{e3a2}',
+        "archive" => '\u{e041}',
+        "camera" => '\u{e1a5}',
+        "camera-off" => '\u{e1a6}',
+        "screen" => '\u{e422}',
+        "folder" => '\u{e0d7}',
+        "profile" => '\u{e461}',
+        "back" => '\u{e048}',
+        "smile" => '\u{e164}',
+        "clip" => '\u{e12d}',
+        "link" => '\u{e102}',
+        "hash" => '\u{e0ef}',
+        "attach" => '\u{e13d}',
+        "send" => '\u{e4f2}',
+        "mic" => '\u{e118}',
+        "audio" => '\u{e0f1}',
+        "down" => '\u{e06d}',
+        "expand" => '\u{e112}',
+        "more" => '\u{e0b6}',
+        "vertical" => '\u{e0b7}',
+        "next" => '\u{e06f}',
+        "close" => '\u{e1b2}',
+        "check" => '\u{e06c}',
+        "checks" => '\u{e38e}',
+        "pin" => '\u{e259}',
+        "muted" => '\u{e05a}',
+        _ => {
+            p.text(
+                c,
+                Align2::CENTER_CENTER,
+                name,
+                FontId::proportional(size),
+                ink,
+            );
+            return;
+        }
+    };
+    p.text(
+        c,
+        Align2::CENTER_CENTER,
+        ch,
+        FontId::new(size, FontFamily::Name("Lucide".into())),
+        ink,
+    );
 }

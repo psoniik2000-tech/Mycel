@@ -72,6 +72,8 @@ impl App {
             }
             Ok(Response::Added(peer)) => {
                 self.account.results = None;
+                self.contact_search.clear();
+                self.adding_contact = false;
                 self.search.clear();
                 self.send(Action::Dm(peer));
             }
@@ -126,7 +128,7 @@ impl App {
         ui.collapsing("Сеть", |ui| network_fields(ui, &mut self.account.net));
     }
     pub(super) fn people_directory(&mut self, ui: &mut Ui) {
-        let q = self.search.trim().to_owned();
+        let q = self.contact_search.trim().to_owned();
         if q.trim_start_matches('@').len() < 2 {
             return;
         }
