@@ -253,76 +253,8 @@ fn set_present(app: AppHandle, v: bool) {
     present(&app, v && app.state::<Visible>().0.load(Ordering::Relaxed));
 }
 
-fn notification_media(kind: MediaKind, caption: Option<&str>) -> String {
-    let label = match kind {
-        MediaKind::File => "📎 Файл",
-        MediaKind::Photo => "📷 Фото",
-        MediaKind::Video => "🎬 Видео",
-        MediaKind::Voice => "🎤 Голосовое сообщение",
-        MediaKind::VideoNote => "📹 Видеосообщение",
-    };
-    match caption.filter(|c| !c.trim().is_empty()) {
-        Some(c) => format!("{label} · {c}"),
-        None => label.into(),
-    }
-}
-
-#[test]
-fn notification_distinguishes_media_and_keeps_caption() {
-    assert_eq!(
-        notification_media(MediaKind::Voice, None),
-        "🎤 Голосовое сообщение"
-    );
-    assert_eq!(
-        notification_media(MediaKind::Photo, Some("Кот")),
-        "📷 Фото · Кот"
-    );
-    assert_eq!(notification_media(MediaKind::Video, Some("  ")), "🎬 Видео");
-    assert_eq!(
-        notification_media(MediaKind::VideoNote, None),
-        "📹 Видеосообщение"
-    );
-    assert_eq!(notification_media(MediaKind::File, None), "📎 Файл");
-}
-
-/// The system notification for a new event from someone else: (title, body).
-fn note(n: &Node, ev: &Event, chat: &Chat) -> Option<(String, String)> {
-    if n.account_of(&ev.author_device) == n.account() {
-        return None;
-    }
-    let mut who = name_of(n, &ev.author_device);
-    let text = match ev.body.msg() {
-        EventBody::Call {
-            action: CallAction::Offer { .. } | CallAction::Invite { .. },
-            ..
-        } => return Some((who, "Входящий звонок".into())),
-        EventBody::Text { text, .. } if ev.body.sticker().is_some() => format!("{text} Стикер"),
-        EventBody::Text { text, .. } => text.clone(),
-        EventBody::Media { kind, caption, .. } => notification_media(*kind, caption.as_deref()),
-        EventBody::Poll { question, .. } => format!("📊 {question}"),
-        _ => return None,
-    };
-    if chat.is_none() {
-        who += " · Общий чат";
-    }
-    Some((who, text))
-}
-
-fn is_call_offer(ev: &Event) -> bool {
-    matches!(
-        ev.body,
-        EventBody::Call {
-            action: CallAction::Offer { .. } | CallAction::Invite { .. },
-            ..
-        }
-    )
-}
-
-fn fresh_call(ev: &Event) -> bool {
-    std::time::UNIX_EPOCH
-        .elapsed()
-        .is_ok_and(|now| now.as_millis().saturating_sub(u128::from(ev.timestamp_ms)) < 180_000)
-}
+mod notification_text;
+use notification_text::{note,is_call_offer,fresh_call};
 
 /// `space`, `chat`: Android groups a chat's messages and adds Reply / Read buttons (Push.kt).
 fn notify(app: &AppHandle, space: &str, chat: &str, ev: &Event, title: String, body: String) {
@@ -335,12 +267,54 @@ fn notify(app: &AppHandle, space: &str, chat: &str, ev: &Event, title: String, b
     {
         return;
     }
+    // Android's background path is entirely native. While in Mycel a different
+    // conversation gets one in-app card and a channel-aware tone, not two alerts.
+    #[cfg(target_os = "android")]
+    if !is_call_offer(ev) && can_auto_read(app) {
+        if *app.state::<OpenChat>().0.lock().unwrap() == format!("{space}/{chat}") {
+            return;
+        }
+        let allowed = vault::with_class("org.mycel.app.NotificationSettings", |env, class, ctx| {
+            env.call_static_method(
+                class,
+                "foregroundMessage",
+                "(Landroid/content/Context;)Z",
+                &[jni::objects::JValue::Object(ctx)],
+            )?
+            .z()
+        })
+        .unwrap_or(false);
+        if allowed {
+            let _ = app.emit("message-alert", serde_json::json!({
+                "space": space, "chat": chat, "message": hex(&ev.id), "title": title, "body": body,
+            }));
+        }
+        return;
+    }
     #[cfg(windows)]
-    windows_notifications::show(app, space, chat, &hex(&ev.id), &title, &body);
+    windows_notifications::show(
+        app,
+        space,
+        chat,
+        &hex(&ev.id),
+        &title,
+        &body,
+        app.state::<NotificationSound>().0.load(Ordering::Relaxed),
+    );
     #[cfg(not(any(windows, target_os = "android")))]
     {
         let _ = (space, chat, ev);
-        let _ = app.notification().builder().title(title).body(body).show();
+        #[cfg(target_os = "macos")]
+        let sound = "Ping";
+        #[cfg(not(target_os = "macos"))]
+        let sound = "message-new-instant";
+        let _ = app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .sound(sound)
+            .show();
     }
     #[cfg(target_os = "android")]
     let _ = (
@@ -379,7 +353,7 @@ fn event_notification_id(ev: &Event) -> String {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(windows, target_os = "android"))]
 fn removed_notification(node: &Node, ev: &Event) -> Option<String> {
     match &ev.body {
         EventBody::Delete { target } if node.event_removed(target).unwrap_or(false) => {
@@ -389,45 +363,10 @@ fn removed_notification(node: &Node, ev: &Event) -> Option<String> {
     }
 }
 
-#[cfg(target_os = "android")]
-fn remove_notification(space: &str, message: &str) {
-    let _ = vault::with_class("org.mycel.app.Push", |env, class, ctx| {
-        use jni::objects::{JObject, JValue};
-        let space = JObject::from(env.new_string(space)?);
-        let message = JObject::from(env.new_string(message)?);
-        env.call_static_method(
-            class,
-            "removeMessage",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
-            &[
-                JValue::Object(ctx),
-                JValue::Object(&space),
-                JValue::Object(&message),
-            ],
-        )?;
-        Ok(())
-    });
-}
-
-#[cfg(target_os = "android")]
-fn clear_chat_notifications(space: &str, chat: &str) {
-    let _ = vault::with_class("org.mycel.app.Push", |env, class, ctx| {
-        use jni::objects::{JObject, JValue};
-        let space = JObject::from(env.new_string(space)?);
-        let chat = JObject::from(env.new_string(chat)?);
-        env.call_static_method(
-            class,
-            "clearChat",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
-            &[
-                JValue::Object(ctx),
-                JValue::Object(&space),
-                JValue::Object(&chat),
-            ],
-        )?;
-        Ok(())
-    });
-}
+#[cfg(target_os="android")]
+mod android_notice;
+#[cfg(target_os="android")]
+use android_notice::{clear_chat_notifications,remove_notification};
 
 /// Set at startup: `Push.wake` (JNI) has no other way to reach the app.
 #[cfg(target_os = "android")]
@@ -480,233 +419,19 @@ extern "system" fn Java_org_mycel_app_Push_tokenChanged(
     }
 }
 
-/// A push came and no node lives in this process (Push.kt): opens the last space with its remembered
-/// password, pulls the mailbox (which sends the Delivered receipts) and closes. Returns space, chat,
-/// message id, title, body for Push.kt. Empty title and body remove that message's notification.
 #[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-extern "system" fn Java_org_mycel_app_Push_pull<'l>(
-    mut env: jni::JNIEnv<'l>,
-    _cls: jni::objects::JClass<'l>,
-    ctx: jni::objects::JObject<'l>,
-    root: jni::objects::JString<'l>,
-    cache: jni::objects::JString<'l>,
-) -> jni::sys::jboolean {
-    let res = (|| {
-        use jni::objects::JValue;
-        let root = PathBuf::from(String::from(env.get_string(&root).ok()?));
-        let cache = String::from(env.get_string(&cache).ok()?);
-        tmpdir(cache);
-        let list = spaces::List::load(&root).ok()?;
-        let id = list.last.clone()?;
-        let pw = vault::load_in(&mut env, &root, &id)?;
-        Some(tauri::async_runtime::block_on(pull(
-            &root,
-            &id,
-            &pw,
-            &list,
-            |chat, message, title, text| {
-                let result = env.with_local_frame(8, |env| {
-                let space = env.new_string(&id)?;
-                let chat = env.new_string(chat)?;
-                let message = env.new_string(message)?;
-                let title = env.new_string(title)?;
-                let text = env.new_string(text)?;
-                env.call_static_method(
-                    "org/mycel/app/Push",
-                    "reportPulled",
-                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-                    &[JValue::Object(&ctx), JValue::Object(&space), JValue::Object(&chat),
-                      JValue::Object(&message), JValue::Object(&title), JValue::Object(&text)],
-                )?;
-                Ok::<_, jni::errors::Error>(())
-            });
-                if result.is_err() {
-                    let _ = env.exception_clear();
-                }
-                result.is_ok()
-            },
-        )))
-    })();
-    if res.is_none() {
-        let _ = env.exception_clear();
-    }
-    u8::from(res.unwrap_or(false))
+mod android_background;
+#[cfg(target_os = "android")]
+use tauri::async_runtime::block_on as bg_block_on;
+#[cfg(target_os = "android")]
+fn bg_live()->Option<(Arc<Node>,String)>{
+    APP.get().and_then(|a|a.state::<App>().open().ok())
 }
-
 #[cfg(target_os = "android")]
-fn tmpdir(cache: String) {
-    if std::env::var_os("TMPDIR").is_none() {
-        // SAFETY: as in `run`: core reads it only once a node is open.
-        unsafe { std::env::set_var("TMPDIR", cache) };
-    }
-}
-
-/// A space opened without UI (a push or a notification button with no node in this process).
+fn bg_list(root:&Path)->Option<spaces::List>{spaces::List::load(root).ok()}
 #[cfg(target_os = "android")]
-async fn open_bg(
-    root: &Path,
-    id: &str,
-    pw: &str,
-    list: &spaces::List,
-    end: tokio::time::Instant,
-) -> Option<(Arc<Node>, tokio::sync::mpsc::Receiver<Event>)> {
-    let opts = Opts {
-        n0: list.n0,
-        extra_relays: list.relays.clone(),
-        mailbox: list.mailbox.clone(),
-        ..Default::default()
-    };
-    let (node, rx) = tokio::time::timeout_at(end, Node::open(&spaces::dir(root, id), pw, &opts))
-        .await
-        .ok()?
-        .ok()?;
-    if let Ok(t) = std::fs::read_to_string(root.join("push_token")) {
-        node.set_push_token(t.trim().to_string());
-    }
-    node.set_push_notify(root.join("push_notify").exists());
-    Some((node, rx))
-}
-
-/// A bounded mailbox pull for Android's background worker. Report events as they arrive.
-#[cfg(target_os = "android")]
-async fn pull(
-    root: &Path,
-    id: &str,
-    pw: &str,
-    list: &spaces::List,
-    mut report: impl FnMut(&str, &str, &str, &str) -> bool,
-) -> bool {
-    use tokio::time::{Duration, Instant, sleep_until};
-    let end = Instant::now() + Duration::from_secs(8);
-    let Some((node, mut rx)) = open_bg(root, id, pw, list, end).await else {
-        return false;
-    };
-    let mut notified = false;
-    // Something of a muted chat came: no content-free notice for it either.
-    let mut muted = false;
-    let done = {
-        let sync = node.sync_now();
-        let quiet = sleep_until(end);
-        tokio::pin!(sync, quiet);
-        let mut polled = None;
-        loop {
-            tokio::select! {
-                // Drain events while mailboxes are checked. A slow mirror can use the entire
-                // deadline even though a fast one already delivered and stored the message.
-                result = &mut sync, if polled.is_none() => {
-                    polled = Some(result);
-                    quiet.as_mut().reset(end.min(Instant::now() + Duration::from_secs(2)));
-                }
-                Some(ev) = rx.recv() => {
-                    if let Some(message) = removed_notification(&node, &ev) {
-                        notified |= report("", &message, "", "");
-                        continue;
-                    }
-                    let Ok((chat, _)) = node.event(&ev.id) else {
-                        continue;
-                    };
-                    if is_call_offer(&ev) && (!fresh_call(&ev) || node.call_busy().await) {
-                        continue;
-                    }
-                    if let Some((title, body)) = note(&node, &ev, &chat) {
-                        if spaces::List::arrived(root, id, &chat_id(&chat)) && !node.mentions_me(&ev)
-                        {
-                            muted = true;
-                        } else {
-                            notified |= report(&chat_id(&chat), &event_notification_id(&ev), &title, &body);
-                        }
-                    }
-                }
-                _ = &mut quiet => break,
-            }
-        }
-        polled.unwrap_or(false)
-    };
-    node.close().await;
-    done || muted || notified
-}
-
-/// A notification's Reply (`text`) or Read (`text` null) button (Push.kt): through the node open in
-/// this process, else the space is opened without UI as in `Push_pull`, given a moment to post, closed.
-/// 0 → it failed.
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-extern "system" fn Java_org_mycel_app_Push_act<'l>(
-    mut env: jni::JNIEnv<'l>,
-    _cls: jni::objects::JClass<'l>,
-    root: jni::objects::JString<'l>,
-    cache: jni::objects::JString<'l>,
-    space: jni::objects::JString<'l>,
-    chat: jni::objects::JString<'l>,
-    message: jni::objects::JString<'l>,
-    text: jni::objects::JString<'l>,
-) -> u8 {
-    use tokio::time::{Duration, Instant, sleep, timeout_at};
-    let res = (|| {
-        let mut get = |s: &jni::objects::JString| env.get_string(s).ok().map(String::from);
-        let (root, cache, space, chat, message) = (
-            get(&root)?,
-            get(&cache)?,
-            get(&space)?,
-            get(&chat)?,
-            get(&message)?,
-        );
-        let text = if text.is_null() {
-            None
-        } else {
-            Some(get(&text)?)
-        };
-        let act = |n: &Node| {
-            let c = chat_of(n, &chat).ok()?;
-            match &text {
-                Some(t) => {
-                    let id = unhex(&message).ok()?;
-                    let (event_chat, ev) = n.event(&id).ok()?;
-                    if event_chat != c
-                        || !matches!(
-                            ev.body.msg(),
-                            EventBody::Text { .. }
-                                | EventBody::Media { .. }
-                                | EventBody::Poll { .. }
-                        )
-                    {
-                        return None;
-                    }
-                    n.send_text(&c, t, Some(id)).map(|_| ())
-                }
-                None => n.mark_read(&c),
-            }
-            .ok()
-        };
-        // Sending posts to the mailbox with tokio::spawn: run inside the runtime.
-        let live = APP.get().and_then(|a| a.state::<App>().open().ok());
-        if let Some((n, _)) = live.filter(|(_, id)| *id == space) {
-            return tauri::async_runtime::block_on(async { act(&n) });
-        }
-        tmpdir(cache);
-        let root = PathBuf::from(root);
-        let list = spaces::List::load(&root).ok()?;
-        let pw = vault::load_in(&mut env, &root, &space)?;
-        tauri::async_runtime::block_on(async {
-            // The BroadcastReceiver must finish quickly even when the mailbox is slow.
-            let end = Instant::now() + Duration::from_secs(6);
-            let (node, _rx) = open_bg(&root, &space, &pw, &list, end).await?;
-            if text.is_none() {
-                let sync_end = end.min(Instant::now() + Duration::from_secs(2));
-                let _ = timeout_at(sync_end, node.sync_now()).await;
-            }
-            let r = act(&node);
-            // Peers online get it at once; the mailbox post runs in the background.
-            sleep(Duration::from_secs(2)).await;
-            node.close().await;
-            r
-        })
-    })();
-    if res.is_none() {
-        let _ = env.exception_clear();
-    }
-    res.is_some() as u8
+fn bg_muted(root:&Path,id:&str,chat:&Chat,n:&Node,e:&Event)->bool{
+    spaces::List::arrived(root,id,&chat_id(chat)) && !n.mentions_me(e)
 }
 
 #[derive(Serialize, Clone)]
@@ -722,6 +447,9 @@ struct Msg {
     ts: u64,
     /// Own messages: 0 ⏱, 1 ✓, 2 ✓✓ (§7.4).
     status: u8,
+    /// Separate from the read ticks. Omitted when receipts are private or not applicable.
+    #[serde(rename = "voicePlayed", skip_serializing_if = "Option::is_none")]
+    voice_played: Option<bool>,
     media: Option<Media>,
     call: Option<CallView>,
     reply: Option<Reply>,
@@ -1020,6 +748,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             sticker: None,
             ts: ev.timestamp_ms,
             status: 2,
+            voice_played: None,
             media: None,
             call: Some(c),
             reply: None,
@@ -1051,6 +780,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
             sticker: None,
             ts: ev.timestamp_ms,
             status: 2,
+            voice_played: None,
             media: None,
             call: None,
             reply: None,
@@ -1099,6 +829,7 @@ fn msg(n: &Node, ev: &Event, cx: &Ctx) -> Option<Msg> {
         sticker: ev.body.sticker().map(Into::into),
         ts: ev.timestamp_ms,
         status: 0,
+        voice_played: None,
         media: mv,
         call: None,
         reply,
@@ -1293,23 +1024,8 @@ fn blob_meta(mime: &str, name: Option<String>) -> BlobRef {
     }
 }
 
-fn mime_of(ext: &str) -> &'static str {
-    match ext {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "mp4" | "m4v" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "mkv" => "video/x-matroska",
-        "mp3" => "audio/mpeg",
-        "ogg" | "opus" => "audio/ogg",
-        "pdf" => "application/pdf",
-        "txt" => "text/plain",
-        _ => "application/octet-stream",
-    }
-}
+mod media_format;
+use media_format::mime_of;
 
 /// (id, status) of own messages in a chat.
 fn statuses(n: &Node, chat: &Chat) -> Vec<(String, u8)> {
@@ -1324,14 +1040,22 @@ fn chat_msgs(
     profiles: &HashMap<[u8; 32], mycel_core::Profile>,
 ) -> R<Vec<Msg>> {
     let st: HashMap<_, _> = statuses(n, chat).into_iter().collect();
-    let hist = n.history(chat).map_err(err)?;
+    let hist = n.visible_history(chat).map_err(err)?;
     let cx = Ctx::new(n, &hist, &chat_id(chat), profiles);
+    let played = hist
+        .iter()
+        .any(|e| matches!(media(e), Some((MediaKind::Voice, _))))
+        .then(|| n.played_voices(chat, &hist))
+        .flatten();
     Ok(hist
         .iter()
-        .filter_map(|e| msg(n, e, &cx))
-        .map(|m| Msg {
-            status: st.get(&m.id).copied().unwrap_or(0),
-            ..m
+        .filter_map(|e| {
+            let mut m = msg(n, e, &cx)?;
+            m.status = st.get(&m.id).copied().unwrap_or(0);
+            if m.mine && matches!(media(e), Some((MediaKind::Voice, _))) {
+                m.voice_played = played.as_ref().map(|ids| ids.contains(&e.id));
+            }
+            Some(m)
         })
         .collect())
 }
@@ -1632,9 +1356,15 @@ async fn unlock(
             if !current && !is(st.call_node()) {
                 break;
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(windows, target_os = "android"))]
             if let Some(message) = removed_notification(&node, &ev) {
-                remove_notification(&space, &message);
+                #[cfg(target_os = "android")]
+                {
+                    remove_notification(&space, &message);
+                    let _ = app.emit("dismiss-alert", (&space, &message));
+                }
+                #[cfg(windows)]
+                windows_notifications::dismiss(&app, String::new(), Some(message));
             }
             let Ok((chat, _)) = node.event(&ev.id) else {
                 continue;
@@ -1757,32 +1487,10 @@ fn port_of(url: &str) -> u16 {
         .unwrap_or(3340)
 }
 
-/// UPnP on the router: opens (or closes) the anchor's TCP `port` to this PC.
-// shortcut: a 7-day lease where a permanent one is refused, renewed on each app start.
 #[cfg(not(target_os = "android"))]
-async fn upnp(port: u16, open: bool) -> anyhow::Result<()> {
-    use igd_next::PortMappingProtocol::TCP;
-    let gw = gateway().await?;
-    if open {
-        // The address this PC uses towards the router.
-        let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        s.connect(gw.addr)?;
-        let local = std::net::SocketAddr::new(s.local_addr()?.ip(), port);
-        if gw.add_port(TCP, port, local, 0, "Mycel").await.is_err() {
-            gw.add_port(TCP, port, local, 7 * 86400, "Mycel").await?;
-        }
-    } else {
-        gw.remove_port(TCP, port).await?;
-    }
-    Ok(())
-}
-
+mod relay_map;
 #[cfg(not(target_os = "android"))]
-async fn gateway() -> anyhow::Result<igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>> {
-    let mut o = igd_next::SearchOptions::default();
-    o.timeout = Some(std::time::Duration::from_secs(3));
-    Ok(igd_next::aio::tokio::search_gateway(o).await?)
-}
+use relay_map::{gateway, upnp};
 
 /// Lets the "send" window show picked photos through the asset protocol.
 #[tauri::command]
@@ -2094,6 +1802,15 @@ fn can_auto_read(app: &AppHandle) -> bool {
     return app.state::<Visible>().0.load(Ordering::Relaxed);
 }
 
+#[tauri::command]
+async fn mark_voice_played(app: AppHandle, st: State<'_, App>, id: String) -> R<()> {
+    let (n, space) = st.open()?;
+    if !archive_only(&data_dir(&app)?, &space, &n)? {
+        n.mark_voice_played(unhex(&id)?).map_err(err)?;
+    }
+    Ok(())
+}
+
 /// A visible chat or an explicit action sends a Read receipt (§7.4).
 #[tauri::command]
 async fn mark_read(
@@ -2116,9 +1833,9 @@ async fn mark_read(
 
 /// The space chat and every 1:1 chat with its last message and unread count.
 #[tauri::command]
-async fn chats(app: AppHandle, st: State<'_, App>) -> R<Vec<ChatRow>> {
+async fn chats(app: AppHandle, st: State<'_, App>) -> R<(Vec<ChatRow>, usize)> {
     let (n, space) = &st.open()?;
-    let profiles = n.profiles().map_err(err)?;
+    let (profiles, skipped) = n.profiles_with_skipped().map_err(err)?;
     let mut spaces = spaces::List::load(&data_dir(&app)?).map_err(|e| e.to_string())?;
     // Mute set on our other device (the later change wins in the node).
     if let Some(m) = n.setting("muted").and_then(|m| String::from_utf8(m).ok()) {
@@ -2134,7 +1851,8 @@ async fn chats(app: AppHandle, st: State<'_, App>) -> R<Vec<ChatRow>> {
     let members = n.members();
     let mut list = vec![None];
     list.extend(n.dms().map_err(err)?.into_iter().map(Some));
-    list.iter()
+    let rows = list
+        .iter()
         .map(|c| {
             let id = chat_id(c);
             let msgs = chat_msgs(n, c, &profiles)?;
@@ -2169,7 +1887,8 @@ async fn chats(app: AppHandle, st: State<'_, App>) -> R<Vec<ChatRow>> {
                 r.last.is_none() && flags.is_some_and(|s| s.hidden.contains(&r.id))
             })
         })
-        .collect()
+        .collect::<R<Vec<_>>>()?;
+    Ok((rows, skipped))
 }
 
 /// "Без звука": no system notifications for this chat; our other devices follow.
@@ -2468,32 +2187,8 @@ async fn send_scheduled_now(st: State<'_, App>, id: u64) -> R<()> {
     Ok(())
 }
 
-fn first_url(text: &str) -> Option<String> {
-    let w = text
-        .split_whitespace()
-        .find(|w| w.starts_with("http://") || w.starts_with("https://"))?;
-    Some(w.trim_end_matches(['.', ',', ')', '!', '?', ';']).into())
-}
-
-async fn fetch_preview(url: &str) -> Option<mycel_core::LinkPreview> {
-    let page = mycel_core::preview::fetch_page(url).await.ok()?;
-    if page.title.is_empty() && page.desc.is_empty() {
-        return None;
-    }
-    let image = match page.image {
-        Some(i) => match mycel_core::preview::fetch_bytes(&i, 2_000_000).await {
-            Ok((_, b)) => mycel_media::thumb(&b).ok().filter(|t| t.len() <= 40_000),
-            Err(_) => None,
-        },
-        None => None,
-    };
-    Some(mycel_core::LinkPreview {
-        url: url.into(),
-        title: page.title,
-        desc: page.desc,
-        image,
-    })
-}
+mod link_preview;
+use link_preview::{first_url, fetch_preview};
 
 /// A link card's tap: only web addresses go to the system browser.
 #[tauri::command]
@@ -2671,31 +2366,8 @@ async fn prepare(n: &Node, path: String, original: bool) -> R<Prepared> {
 #[cfg(windows)]
 use video_win::prepare as video_prepare;
 
-/// Android: poster + re-encode through Video.kt; "c,W,H" / "o,W,H" (see there).
 #[cfg(target_os = "android")]
-fn video_prepare(from: &Path, to: &Path, poster: &Path) -> Result<String, String> {
-    vault::with_class("org.mycel.app.Video", |env, class, ctx| {
-        use jni::objects::{JObject, JString, JValue};
-        let s = [from, to, poster]
-            .map(|p| env.new_string(p.to_string_lossy()).map(JObject::from))
-            .into_iter()
-            .collect::<jni::errors::Result<Vec<_>>>()?;
-        let r = env
-            .call_static_method(
-                class,
-                "prepare",
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-                &[
-                    JValue::Object(ctx),
-                    JValue::Object(&s[0]),
-                    JValue::Object(&s[1]),
-                    JValue::Object(&s[2]),
-                ],
-            )?
-            .l()?;
-        Ok(String::from(env.get_string(&JString::from(r))?))
-    })
-}
+use media_format::video_prepare;
 
 /// 📎 / drag-and-drop: photos and videos first, up to 10 per album, then the other files.
 /// `caption` goes with the first one. Returns the last event's id.
@@ -2751,11 +2423,23 @@ fn body<'a>(request: &'a tauri::ipc::Request<'_>) -> R<std::borrow::Cow<'a, [u8]
     }
 }
 
-/// PC: `space/chat` the user looks at (focused window, chat on screen); empty when none.
+/// `space/chat` the user looks at (focused window, chat on screen); empty when none.
 struct OpenChat(Mutex<String>);
+struct NotificationSound(AtomicBool);
+
+#[tauri::command]
+fn set_notification_sound(app: AppHandle, enabled: bool) {
+    app.state::<NotificationSound>()
+        .0
+        .store(enabled, Ordering::Relaxed);
+}
 
 #[tauri::command]
 fn set_open_chat(app: AppHandle, chat: String) {
+    #[cfg(windows)]
+    if !chat.is_empty() {
+        windows_notifications::dismiss(&app, chat.clone(), None);
+    }
     *app.state::<OpenChat>().0.lock().unwrap() = chat;
 }
 
@@ -2771,8 +2455,15 @@ async fn privacy(st: State<'_, App>) -> R<Privacy> {
 }
 
 #[tauri::command]
-async fn set_privacy(st: State<'_, App>, privacy: Privacy) -> R<()> {
-    st.node()?.set_privacy(privacy).map_err(err)
+async fn set_privacy(app: AppHandle, st: State<'_, App>, privacy: Privacy) -> R<()> {
+    let n = st.node()?;
+    let refresh = n.privacy().read_receipts != privacy.read_receipts;
+    n.set_privacy(privacy).map_err(err)?;
+    if refresh {
+        // Hide existing DM confirmations now, rather than waiting for the next message.
+        let _ = app.emit("history-changed", ());
+    }
+    Ok(())
 }
 
 /// A file picked in the WebView (Android has no paths): raw body saved as temp/`name`; returns the path for `send_files`.
@@ -3100,7 +2791,7 @@ async fn calls_list(st: State<'_, App>) -> R<Vec<CallView>> {
     list.extend(n.dms().map_err(err)?.into_iter().map(Some));
     let mut unique: HashMap<String, CallView> = HashMap::new();
     for c in list {
-        let hist = n.history(&c).map_err(err)?;
+        let hist = n.visible_history(&c).map_err(err)?;
         for row in calls(n, &hist, &chat_id(&c)).into_values() {
             match unique.entry(row.id.clone()) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -3132,10 +2823,14 @@ async fn calls_list(st: State<'_, App>) -> R<Vec<CallView>> {
 
 /// 📞/📹: sends an Offer to a chat (space chat: group call; 1:1 chat: just that member); returns the call id.
 #[tauri::command]
-async fn call_start(st: State<'_, App>, chat: String, video: bool) -> R<String> {
-    let n = &st.node()?;
+async fn call_start(st: State<'_, App>, chat: String, video: bool, space: String) -> R<String> {
+    let (node, current) = st.open()?;
+    let n = &node;
     if st.call_node()?.call_id().is_some() || n.call_busy().await {
         return Err("Аккаунт уже участвует в звонке".into());
+    }
+    if space != current || !st.node().is_ok_and(|open| Arc::ptr_eq(&open, n)) {
+        return Err("Аккаунт звонка закрыт".into());
     }
     Ok(hex(&n
         .call_offer(&chat_of(n, &chat)?, video)
@@ -3195,12 +2890,18 @@ async fn typing(st: State<'_, App>, chat: String, voice: bool) -> R<()> {
 }
 
 #[tauri::command]
-async fn call_end(st: State<'_, App>) -> R<()> {
-    if st.1.lock().unwrap().is_some() {
-        st.end_bg().await;
-        return Ok(());
+async fn call_end(st: State<'_, App>, id: String) -> R<()> {
+    let id = call_id(&id)?;
+    let node = st.call_node()?;
+    node.call_end_if(id).map_err(err)?;
+    let closed = {
+        let mut bg = st.1.lock().unwrap();
+        bg.take_if(|o| Arc::ptr_eq(&o.node, &node) && node.call_id().is_none())
+    };
+    if let Some(o) = closed {
+        o.node.close().await;
     }
-    st.node()?.call_end().map(|_| ()).map_err(err)
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -3235,7 +2936,14 @@ async fn call_send(st: State<'_, App>, request: tauri::ipc::Request<'_>) -> R<()
         .get("kind")
         .and_then(|v| v.to_str().ok()?.parse().ok())
         .ok_or("no kind")?;
-    st.call_node()?.call_send(kind, data).map_err(err)
+    let id = call_id(
+        request
+            .headers()
+            .get("call-id")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("no call id")?,
+    )?;
+    st.call_node()?.call_send_if(id, kind, data).map_err(err)
 }
 
 /// Incoming frames go to `ch` as raw bytes: kind (1), sender short id (4), seq (8, BE), data.
@@ -3306,6 +3014,7 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
     }
     // One row per account: its other devices are not listed (§4.4).
     all.retain(|m| n.account_of(m) == *m);
+    let presence = n.presences(&all);
     Ok(all
         .iter()
         .map(|m| {
@@ -3314,10 +3023,9 @@ async fn members(app: AppHandle, st: State<'_, App>) -> R<Vec<Member>> {
             } else {
                 prof.remove(m)
             };
-            let (link, _) = n.link(m);
-            let at = n.presence(m);
+            let at = &presence[m];
             Member {
-                link: link.map(|r| if r { "relay" } else { "direct" }),
+                link: at.link.map(|r| if r { "relay" } else { "direct" }),
                 online: at.online,
                 seen: at.seen,
                 hidden: at.hidden,
@@ -3882,6 +3590,10 @@ fn ptt_key(app: AppHandle, key: Option<String>) -> R<()> {
     Ok(())
 }
 
+// A plain cargo release without custom-protocol would ship a dependency on Vite.
+#[cfg(all(not(debug_assertions), not(test)))]
+const _: () = assert!(!tauri::is_dev(), "Build with the Tauri CLI to embed the UI");
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let b = tauri::Builder::default();
@@ -3910,6 +3622,7 @@ pub fn run() {
         .manage(App::default())
         .manage(Visible(AtomicBool::new(true)))
         .manage(OpenChat(Mutex::default()))
+        .manage(NotificationSound(AtomicBool::new(true)))
         .invoke_handler(tauri::generate_handler![
             stt::stt_model,
             stt::stt_download,
@@ -4011,10 +3724,12 @@ pub fn run() {
             peers,
             set_visible,
             set_open_chat,
+            set_notification_sound,
             set_present,
             privacy,
             set_privacy,
             mark_read,
+            mark_voice_played,
             set_muted,
             set_look,
             get_look,

@@ -46,3 +46,49 @@ async fn idle_resync_is_small() {
     assert!(sent < 4_000, "idle resync sent {sent} bytes");
     eprintln!("idle resync: {sent} bytes");
 }
+
+/// Include QUIC traffic when a group member is offline. The payload-only check
+/// above cannot catch reconnect loops or a second set of heartbeat connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "observes an entire minute of idle traffic with real loopback sockets"]
+async fn idle_group_with_disconnected_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _rx) = Node::open(&dir.path().join("a"), "local", &Opts::default())
+        .await
+        .unwrap();
+    a.create_space().unwrap();
+    let mut peers = vec![];
+    for i in 0..4 {
+        let (b, rx) = Node::open(&dir.path().join(i.to_string()), "local", &Opts::default())
+            .await
+            .unwrap();
+        b.join(&a.invite().await.unwrap()).await.unwrap();
+        peers.push((b, rx));
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for (peer, _) in peers.iter().skip(1) {
+        peer.close().await;
+    }
+    a.set_active(true);
+    a.sync_now().await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let before = a.net_info();
+    let payload = a.bytes_sent();
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    let after = a.net_info();
+    let sent = after.sent_bytes - before.sent_bytes;
+    eprintln!(
+        "idle 65s: quic_tx={sent} quic_rx={} app_attempted={} direct={} relayed={}",
+        after.received_bytes - before.received_bytes,
+        a.bytes_sent() - payload,
+        after.direct,
+        after.relayed
+    );
+    assert_eq!(after.call_bytes, [0; 4]);
+    assert!(
+        sent < 1024 * 1024,
+        "idle QUIC usage unexpectedly high: {sent}"
+    );
+    peers[0].0.close().await;
+    a.close().await;
+}

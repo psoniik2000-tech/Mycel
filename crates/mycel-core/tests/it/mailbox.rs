@@ -4,6 +4,50 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// A mirror that ignores its cursor used to send the same full page forever.
+#[tokio::test]
+async fn overlapping_wakeups_wait_and_a_stalled_mailbox_stops() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let opts = Opts {
+        mailbox: Some(format!("{url} {url}/")),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (n, _rx) = Node::open(dir.path(), "pw", &opts).await.unwrap();
+    n.create_space().unwrap();
+    let page = "0 AAAA\n".repeat(200);
+    let bytes = page.len() as u64;
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = l.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), l.accept())
+                    .await
+                    .is_err()
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
+                page.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(n.sync_now(), n.sync_now())
+    })
+    .await
+    .unwrap();
+    assert!(!first && !second);
+    assert!(!server.is_finished());
+    // At most one extra poll may have been started by opening the space.
+    assert!((2 * bytes..=3 * bytes).contains(&n.net_info().mailbox_received_bytes));
+    n.close().await;
+    server.abort();
+}
+
 /// Same protocol as `mailbox/worker.js`, in memory.
 async fn mock_mailbox() -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

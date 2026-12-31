@@ -1,0 +1,56 @@
+.auth-page {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+  padding: clamp(16px, 5vh, 56px) 16px;
+  background: var(--bg);
+}
+.auth-box {
+  margin: auto;
+  width: min(420px, 100%);
+  min-width: 0;
+  padding: clamp(20px, 5vw, 36px);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.auth-brand, .auth-row { display: flex; align-items: center; gap: 10px; }
+.auth-brand { margin-bottom: 24px; font-size: 19px; font-weight: 600; letter-spacing: -.025em; }
+.auth-box fieldset, .auth-box form, .auth-options {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.auth-box h1 { margin: 0 0 8px; line-height: 1.2; letter-spacing: -.035em; overflow-wrap: anywhere; }
+.auth-box p, .auth-box small { margin: 0; color: var(--muted); line-height: 1.5; }
+.auth-box small, .auth-box summary { font-size: 13px; }
+.auth-box summary { cursor: pointer; color: var(--muted); }
+.auth-box label { font-size: 14px; font-weight: 500; }
+.auth-box :is(input:not([type=checkbox]),textarea) { display: block; margin-top: 6px; font-size: 15px; font-weight: 400; }
+.auth-box :is(input,textarea):read-only { color: var(--muted); }
+.auth-box .check { display: flex; gap: 9px; align-items: center; font-weight: 400; }
+.auth-box .check input { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
+.auth-box button { min-height: 42px; }
+.auth-box button.primary { min-height: 46px; }
+.auth-box button.link, .auth-box button.auth-choice { border-color: transparent; background: transparent; }
+.auth-box button.link { color: var(--accent-label); }
+.auth-options { margin-top: 6px; padding-top: 12px; gap: 2px; border-top: 1px solid var(--line); }
+.auth-box button.auth-choice { padding: 9px 5px; gap: 12px; min-width: 0; text-align: left; }
+.auth-box button.auth-choice span { flex: 1; min-width: 0; }
+.auth-choice svg { flex: none; color: var(--muted); }
+.auth-row .auth-choice { flex: 1; }
+.auth-box .error { overflow-wrap: anywhere; }
+@media (hover: hover) {
+  .auth-box button:is(.auth-choice, .link):hover:not(:disabled) { background: var(--hover); }
+}
+@media (max-width: 460px) {
+  .auth-page { padding: 0; background: var(--panel); }
+  .auth-box { max-width: 100%; padding: 26px 22px; border: 0; box-shadow: none; }
+  .auth-box :is(input:not([type=checkbox]),textarea) { font-size: 16px; }
+}

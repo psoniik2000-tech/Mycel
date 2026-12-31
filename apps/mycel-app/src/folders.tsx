@@ -43,14 +43,26 @@ export function useFolders(space: () => string, rows: () => Row[], chatName: (id
 
   const Bar = () => (
     <Show when={live().length >= 2}>
-      <div class="folders">
+      <div class="folders" role="group" aria-label="Папки чатов"
+        onWheel={(e) => {
+          const bar = e.currentTarget;
+          if (!e.deltaX && bar.scrollWidth > bar.clientWidth) bar.scrollLeft += e.deltaY;
+        }}>
         <For each={[...BUILTIN.map(([k, n]) => ({ id: k, name: n, custom: false })), ...list().map((f) => ({ id: f.id, name: f.name, custom: true }))]}>
           {(t) => (
-            <button classList={{ active: tab() === t.id }} onClick={() => !held && pick(t.id)}
+            <button classList={{ active: tab() === t.id }} title={t.name} aria-pressed={tab() === t.id}
+              aria-label={t.name + (count(t.id) ? `, непрочитанных: ${count(t.id)}` : "")}
+              onClick={(e) => {
+                if (held) return;
+                pick(t.id);
+                e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+              }}
               onPointerDown={() => press(t.id, t.custom)} onPointerUp={() => clearTimeout(timer)} onPointerCancel={() => clearTimeout(timer)} onPointerLeave={() => clearTimeout(timer)}
               onContextMenu={(e) => { e.preventDefault(); t.custom && setMenu(t.id); }}>
-              {t.name}
-              <Show when={count(t.id)}><b class="badge">{count(t.id)}</b></Show>
+              {t.id === "unread" ? "Новые" : t.name}
+              <Show when={count(t.id) && (t.custom || t.id === "unread")}>
+                <b class="badge">{count(t.id) > 99 ? "99+" : count(t.id)}</b>
+              </Show>
             </button>
           )}
         </For>

@@ -377,6 +377,57 @@ async fn call_session_stays_open_for_rejoin() {
     }
 }
 
+/// A stale solo lobby must not hide a genuinely new incoming call.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_offer_replaces_stale_solo_lobby() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let (a, mut rx_a) = Node::open(a_dir.path(), "pa", &Opts::default())
+        .await
+        .unwrap();
+    let (b, mut rx_b) = Node::open(b_dir.path(), "pb", &Opts::default())
+        .await
+        .unwrap();
+    a.create_space().unwrap();
+    b.join(&a.invite().await.unwrap()).await.unwrap();
+
+    let (old, _) = a.call_offer(&None, false).unwrap();
+    assert_eq!(
+        recv_call(&mut rx_b).await,
+        (old, CallAction::Offer { video: false })
+    );
+    b.call_accept(old).unwrap();
+    assert_eq!(recv_call(&mut rx_a).await, (old, CallAction::Accept));
+    exchange(&a, &mut b.call_frames(), AUDIO, b"before").await;
+    b.call_end().unwrap();
+    assert_eq!(recv_call(&mut rx_a).await, (old, CallAction::End));
+    assert!(a.call_session().is_some_and(|(_, left)| left.is_some()));
+
+    let (new, _) = b.call_offer(&None, false).unwrap();
+    assert_eq!(
+        recv_call(&mut rx_a).await,
+        (new, CallAction::Offer { video: false })
+    );
+    assert!(
+        a.call_id().is_none(),
+        "stale lobby still blocks the new call"
+    );
+    a.call_accept(new).unwrap();
+    assert!(a.call_end_if(old).unwrap().is_none());
+    assert!(a.call_send_if(old, AUDIO, b"stale").is_err());
+    assert_eq!(a.call_id(), Some(new));
+    // The automatic End of the old lobby can travel in front of this Accept.
+    let mut events = [recv_call(&mut rx_b).await, recv_call(&mut rx_b).await];
+    events.sort_by_key(|(id, _)| *id == new);
+    assert_eq!(events, [(old, CallAction::End), (new, CallAction::Accept)]);
+    exchange(&a, &mut b.call_frames(), AUDIO, b"after").await;
+    exchange(&b, &mut a.call_frames(), AUDIO, b"other direction").await;
+    assert!(a.call_end_if(new).unwrap().is_some());
+    b.call_end().unwrap();
+    a.close().await;
+    b.close().await;
+}
+
 /// A lost video frame (full queue) or a peer's request makes our encoder emit a key frame, at most every ~400 ms.
 #[tokio::test(flavor = "multi_thread")]
 async fn key_frame_requested_after_loss() {

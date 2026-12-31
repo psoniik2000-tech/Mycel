@@ -1,6 +1,6 @@
 //! Calls (DESIGN.md §9): signalling as `Call` events in the chat, media on ALPN `mycel/call/1`.
-//! Mesh: each pair of participants holds one connection, dialled by the smaller device id.
-//! Frames are encoded in the UI (WebCodecs); here they are only encrypted and moved.
+//! Mesh: one connection per pair. The smaller id dials first, the answering side can recover.
+//! Frames are encoded by the client. The core encrypts and transports them.
 
 use crate::{Chat, Node, hex};
 use anyhow::{Context, Result, ensure};
@@ -9,8 +9,8 @@ use mycel_proto::{CallAction, Event, EventBody};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 
 /// Frame kinds: audio goes as a datagram (loss is fine), video as a reliable stream per frame.
@@ -25,6 +25,9 @@ const KEY_GAP: Duration = Duration::from_millis(400);
 const MAX_FRAME: usize = 4 << 20;
 const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const SOLO_LIMIT: Duration = Duration::from_secs(180);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+// Keep the initial quick retries and give a switching mobile network time to recover.
+const DIAL_DELAYS_MS: [u64; 9] = [0, 250, 500, 1000, 2000, 4000, 8000, 12000, 20000];
 /// After an epoch switch, frames under the old call secret are accepted this long (peers apply the commit later).
 const PREV_WINDOW: Duration = Duration::from_secs(30);
 
@@ -54,9 +57,38 @@ pub(crate) struct Call {
     asked_at: Option<Instant>,
     key_at: Option<Instant>,
     conns: HashMap<EndpointId, CallConn>,
+    participants: Roster,
+    dialers: HashMap<EndpointId, JoinHandle<()>>,
+    pending_redial: Option<(EndpointId, oneshot::Sender<()>)>,
     joined_at: Instant,
     solo_since: Option<Instant>,
     join_state: JoinState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CallPeerState {
+    Waiting,
+    Joined,
+    Left,
+    Declined,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Participant {
+    Joined,
+    Left,
+    Inactive,
+}
+
+/// Last signalling clock per device. A delayed End must not undo a later Accept.
+type Roster = HashMap<[u8; 32], (u64, Participant)>;
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        for task in self.dialers.values() {
+            task.abort();
+        }
+    }
 }
 
 enum JoinState {
@@ -218,12 +250,6 @@ impl Node {
 
     pub fn call_accept(self: &Arc<Self>, id: [u8; 16]) -> Result<Event> {
         ensure!(self.call.lock().unwrap().is_none(), "already in a call");
-        ensure!(
-            self.call_members(id)?
-                .iter()
-                .any(|d| *d != self.device_id()),
-            "Этот звонок уже завершён"
-        );
         self.join_call(id, self.call_chat(id)?, CallAction::Accept)
     }
 
@@ -262,7 +288,8 @@ impl Node {
 
     /// The chat a call was offered in.
     pub fn call_chat(&self, id: [u8; 16]) -> Result<Chat> {
-        self.all_events()?
+        self.readable_events()?
+            .0
             .into_iter()
             .find(|(_, e)| matches!(e.body, EventBody::Call { call_id, .. } if call_id == id))
             .map(|(c, _)| c)
@@ -271,10 +298,21 @@ impl Node {
 
     /// Leaves the current call (sends End); no-op outside a call.
     pub fn call_end(&self) -> Result<Option<Event>> {
-        let Some(c) = self.call.lock().unwrap().take() else {
-            return Ok(None);
-        };
-        self.finish_call(c).map(Some)
+        self.end_session(None)
+    }
+
+    /// A delayed UI action must not hang up a newer call.
+    pub fn call_end_if(&self, id: [u8; 16]) -> Result<Option<Event>> {
+        self.end_session(Some(id))
+    }
+
+    fn end_session(&self, id: Option<[u8; 16]>) -> Result<Option<Event>> {
+        let ended = self
+            .call
+            .lock()
+            .unwrap()
+            .take_if(|c| id.is_none_or(|i| c.id == i));
+        ended.map(|c| self.finish_call(c)).transpose()
     }
 
     fn finish_call(&self, c: Call) -> Result<Event> {
@@ -297,6 +335,57 @@ impl Node {
         self.call.lock().unwrap().as_ref().map(|c| c.id)
     }
 
+    /// Avoid encoding media when nobody can receive it.
+    pub fn call_media_ready(&self, id: [u8; 16]) -> bool {
+        self.call
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.id == id && !c.conns.is_empty())
+    }
+
+    /// Restart exhausted dialers only for members still active in this call.
+    pub fn retry_voice(self: &Arc<Self>, id: [u8; 16]) {
+        let peers: Vec<_> = {
+            let guard = self.call.lock().unwrap();
+            let Some(c) = guard.as_ref().filter(|c| c.id == id) else {
+                return;
+            };
+            c.participants
+                .iter()
+                .filter_map(|(p, (_, s))| (*s == Participant::Joined).then_some(*p))
+                .collect()
+        };
+        for peer in peers {
+            self.dial(id, peer, None);
+        }
+    }
+
+    /// Current signalling state without rescanning the history on each audio tick.
+    pub fn call_peer_state(&self, id: [u8; 16]) -> Option<CallPeerState> {
+        let guard = self.call.lock().unwrap();
+        let c = guard.as_ref().filter(|c| c.id == id)?;
+        Some(
+            if !c.conns.is_empty()
+                || c.participants
+                    .values()
+                    .any(|(_, s)| *s == Participant::Joined)
+            {
+                CallPeerState::Joined
+            } else if c
+                .participants
+                .values()
+                .any(|(_, s)| *s == Participant::Left)
+            {
+                CallPeerState::Left
+            } else if c.participants.is_empty() {
+                CallPeerState::Waiting
+            } else {
+                CallPeerState::Declined
+            },
+        )
+    }
+
     /// Current call and the time left waiting for a participant, if alone.
     pub fn call_session(&self) -> Option<([u8; 16], Option<Duration>)> {
         self.call
@@ -308,22 +397,42 @@ impl Node {
 
     /// Encrypts a frame and sends it to every connected participant.
     pub fn call_send(&self, kind: u8, data: &[u8]) -> Result<()> {
+        self.send_frame(None, kind, data)
+    }
+
+    /// Frame from one particular encoder session, possibly queued before a hangup.
+    pub fn call_send_if(&self, id: [u8; 16], kind: u8, data: &[u8]) -> Result<()> {
+        self.send_frame(Some(id), kind, data)
+    }
+
+    fn send_frame(&self, id: Option<[u8; 16]>, kind: u8, data: &[u8]) -> Result<()> {
         let me = self.device_id();
         let mut g = self.call.lock().unwrap();
         let c = g.as_mut().context("not in a call")?;
-        if kind == KEY_REQUEST && !gap_over(&mut c.asked_at) {
+        ensure!(id.is_none_or(|i| c.id == i), "call ended");
+        if c.conns.is_empty() || kind == KEY_REQUEST && !gap_over(&mut c.asked_at) {
             return Ok(());
         }
         c.seq += 1;
         let pkt = mycel_media::seal_frame(&c.key, kind, c.seq, data);
         let mut dropped = false;
+        let mut accepted = 0;
         for (conn, video, _) in c.conns.values() {
             if kind == AUDIO || kind == KEY_REQUEST {
-                let _ = conn.send_datagram(pkt.clone().into());
+                if conn.send_datagram(pkt.clone().into()).is_ok() {
+                    accepted += 1;
+                }
+            } else if video.try_send(pkt.clone()).is_err() {
+                dropped = true;
             } else {
-                dropped |= video.try_send(pkt.clone()).is_err();
+                accepted += 1;
             }
         }
+        let index = if kind == AUDIO { 1 } else { 3 };
+        self.call_bytes[index].fetch_add(
+            data.len() as u64 * accepted,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // A full queue dropped the frame: the next one must be a key frame, so tell our encoder.
         if dropped && gap_over(&mut c.key_at) {
             let tx = self.frames.lock().unwrap().clone();
@@ -371,32 +480,87 @@ impl Node {
             .collect()
     }
 
+    /// One invitation per call. Roster refreshes and replayed offers must not
+    /// start the ringtone after this account answered or declined elsewhere.
+    pub fn call_should_ring(&self, ev: &Event) -> bool {
+        let EventBody::Call {
+            call_id,
+            action: CallAction::Offer { .. } | CallAction::Invite { .. },
+        } = &ev.body
+        else {
+            return false;
+        };
+        if self.call_id() == Some(*call_id)
+            || !crate::now_ms().is_ok_and(|t| t.abs_diff(ev.timestamp_ms) < 60_000)
+        {
+            return false;
+        }
+        let own = self.devices();
+        if own.contains(&ev.author_device) {
+            return false;
+        }
+        let Ok((events, _)) = self.readable_events() else {
+            return false;
+        };
+        let mut present = false;
+        for (_, e) in events {
+            let EventBody::Call {
+                call_id: id,
+                action,
+            } = e.body
+            else {
+                continue;
+            };
+            if id != *call_id {
+                continue;
+            }
+            if own.contains(&e.author_device) {
+                return false;
+            }
+            if e.author_device == ev.author_device {
+                if e.id == ev.id {
+                    present = true;
+                } else if (e.lamport < ev.lamport
+                    && matches!(action, CallAction::Offer { .. } | CallAction::Invite { .. }))
+                    || (e.lamport > ev.lamport
+                        && matches!(action, CallAction::End | CallAction::Reject))
+                {
+                    return false;
+                }
+            }
+        }
+        present
+    }
+
     /// Devices in call `id` by the chat history: last action Offer/Accept = in, End/Reject = out.
     pub fn call_members(&self, id: [u8; 16]) -> Result<Vec<[u8; 32]>> {
+        Ok(self
+            .call_roster(id)?
+            .into_iter()
+            .filter_map(|(d, (_, state))| (state == Participant::Joined).then_some(d))
+            .collect())
+    }
+
+    fn call_roster(&self, id: [u8; 16]) -> Result<Roster> {
         let mut last = HashMap::new();
-        for (_, e) in self.all_events()? {
+        for (_, e) in self.readable_events()?.0 {
             if let EventBody::Call { call_id, action } = e.body
                 && call_id == id
             {
-                last.insert(e.author_device, action);
+                let state = match action {
+                    CallAction::End | CallAction::Reject => Participant::Inactive,
+                    _ => Participant::Joined,
+                };
+                last.insert(e.author_device, (e.lamport, state));
             }
         }
-        Ok(last
-            .into_iter()
-            .filter(|(_, a)| {
-                matches!(
-                    a,
-                    CallAction::Offer { .. } | CallAction::Accept | CallAction::Invite { .. }
-                )
-            })
-            .map(|(d, _)| d)
-            .collect())
+        Ok(last)
     }
 
     fn invited_chats(&self, id: [u8; 16]) -> Result<Vec<Chat>> {
         let me = self.device_id();
         let mut chats = vec![];
-        for (chat, e) in self.all_events()? {
+        for (chat, e) in self.readable_events()?.0 {
             if e.author_device == me
                 && matches!(e.body, EventBody::Call { call_id, action: CallAction::Invite { .. } } if call_id == id)
                 && !chats.contains(&chat)
@@ -415,8 +579,97 @@ impl Node {
         Ok(())
     }
 
+    /// An Offer can overtake the End of the previous call on a different QUIC stream.
+    /// Wait off the inbox loop so it can process that End, and deliver the Offer only once.
+    pub(crate) async fn forward_event(self: &Arc<Self>, ev: Event, tx: &mpsc::Sender<Event>) {
+        if let Some(wait) = self.redial(&ev, true) {
+            let (n, tx) = (self.clone(), tx.clone());
+            tokio::spawn(async move {
+                if let Ok(Ok(())) = timeout(Duration::from_secs(2), wait).await {
+                    n.redial(&ev, false);
+                }
+                let _ = tx.send(ev).await;
+            });
+            return;
+        }
+        self.on_call_event(&ev);
+        let wake = if let EventBody::Call {
+            call_id,
+            action: CallAction::End,
+        } = &ev.body
+        {
+            self.call
+                .lock()
+                .unwrap()
+                .as_mut()
+                .filter(|c| c.id == *call_id)
+                .and_then(|c| {
+                    c.pending_redial
+                        .take_if(|(p, _)| p.as_bytes() == &ev.author_device)
+                })
+        } else {
+            None
+        };
+        let _ = tx.send(ev).await;
+        if let Some((_, wake)) = wake {
+            let _ = wake.send(());
+        }
+    }
+
+    /// Only a new call from the last participant who explicitly left this chat can
+    /// replace our empty lobby. A missing media connection alone is never an End.
+    fn redial(&self, ev: &Event, may_wait: bool) -> Option<oneshot::Receiver<()>> {
+        let EventBody::Call {
+            call_id,
+            action: CallAction::Offer { .. },
+        } = &ev.body
+        else {
+            return None;
+        };
+        let peer = EndpointId::from_bytes(&ev.author_device).ok()?;
+        if self.call_id().is_none_or(|id| id == *call_id)
+            || crate::now_ms().ok()?.abs_diff(ev.timestamp_ms) >= SOLO_LIMIT.as_millis() as u64
+            || self.account_of(&ev.author_device) == self.account()
+        {
+            return None;
+        }
+        let (chat, _) = self.event(&ev.id).ok()?;
+        let mut current = self.call.lock().unwrap();
+        let c = current.as_mut()?;
+        let &(last, state) = c.participants.get(&ev.author_device)?;
+        if c.id == *call_id
+            || chat != c.chat
+            || !matches!(c.join_state, JoinState::Announced)
+            || last >= ev.lamport
+            || c.conns.keys().any(|p| *p != peer)
+            || c.participants
+                .iter()
+                .any(|(p, (_, s))| *p != ev.author_device && *s == Participant::Joined)
+        {
+            return None;
+        }
+        if state == Participant::Joined
+            && may_wait
+            && c.pending_redial
+                .as_ref()
+                .is_none_or(|(_, tx)| tx.is_closed())
+        {
+            let (tx, rx) = oneshot::channel();
+            c.pending_redial = Some((peer, tx));
+            return Some(rx);
+        }
+        if state == Participant::Left && c.conns.is_empty() {
+            let ended = current.take()?;
+            drop(current);
+            if let Err(e) = self.finish_call(ended) {
+                eprintln!("mycel: failed to leave old call lobby: {e}");
+            }
+        }
+        None
+    }
+
     /// Reacts to a peer's Call event: dial a newcomer (if we are the smaller id), drop a leaver.
-    pub(crate) fn on_call_event(self: &Arc<Self>, ev: &Event) {
+    fn on_call_event(self: &Arc<Self>, ev: &Event) {
         let EventBody::Call { call_id, action } = &ev.body else {
             return;
         };
@@ -454,9 +707,21 @@ impl Node {
         let Some(c) = g.as_mut().filter(|c| c.id == call_id) else {
             return;
         };
+        let prev = c.participants.get(&ev.author_device);
+        if prev.is_some_and(|(clock, _)| *clock >= ev.lamport) {
+            return;
+        }
+        let state = match action {
+            CallAction::End if matches!(prev, Some((_, Participant::Joined))) => Participant::Left,
+            CallAction::End | CallAction::Reject => Participant::Inactive,
+            _ => Participant::Joined,
+        };
+        c.participants.insert(ev.author_device, (ev.lamport, state));
         match action {
             CallAction::Accept => {
-                let dial = self.device_id() < ev.author_device && !c.conns.contains_key(&peer);
+                // Both sides may have seen a previous End. The higher id will wait
+                // for the preferred direction before trying its own path.
+                let dial = me != ev.author_device && !c.conns.contains_key(&peer);
                 drop(g);
                 if dial {
                     self.dial(call_id, ev.author_device, None);
@@ -484,6 +749,9 @@ impl Node {
                 }
             }
             CallAction::End | CallAction::Reject => {
+                if let Some(task) = c.dialers.remove(&peer) {
+                    task.abort();
+                }
                 if let Some((conn, ..)) = c.conns.remove(&peer) {
                     conn.close(0u32.into(), b"end");
                 }
@@ -497,7 +765,7 @@ impl Node {
     fn call_secret(&self, id: [u8; 16], chat: &Chat) -> Result<CallSecret> {
         let mut video = false;
         let mut invite = None;
-        for (_, e) in self.all_events()? {
+        for (_, e) in self.readable_events()?.0 {
             match e.body {
                 EventBody::Call {
                     call_id,
@@ -572,10 +840,21 @@ impl Node {
             CallAction::Offer { video } => *video,
             _ => video,
         };
-        let members = self.call_members(id)?;
         let own_devices = self.devices();
+        // Take the final roster snapshot under the same lock as on_call_event:
+        // a racing End is either in this snapshot or applied to the new session.
         let mut current = self.call.lock().unwrap();
         ensure!(current.is_none(), "already in a call");
+        let mut participants = self.call_roster(id)?;
+        participants.retain(|p, _| !own_devices.contains(p));
+        let members: Vec<_> = participants
+            .iter()
+            .filter_map(|(p, (_, state))| (*state == Participant::Joined).then_some(*p))
+            .collect();
+        ensure!(
+            !matches!(action, CallAction::Accept) || !members.is_empty(),
+            "Этот звонок уже завершён"
+        );
         let joined_at = Instant::now();
         *current = Some(Call {
             id,
@@ -589,6 +868,9 @@ impl Node {
             asked_at: None,
             key_at: None,
             conns: HashMap::new(),
+            participants,
+            dialers: HashMap::new(),
+            pending_redial: None,
             joined_at,
             solo_since: Some(joined_at),
             join_state: JoinState::Starting,
@@ -618,9 +900,7 @@ impl Node {
             }
         });
         for p in &members {
-            if me < *p && !own_devices.contains(p) {
-                self.dial(id, *p, None);
-            }
+            self.dial(id, *p, None);
         }
         // Participants outside our chat never see our Accept: we dial them all.
         for a in invited.iter().filter_map(|a| crate::peer_addr(a)) {
@@ -633,23 +913,74 @@ impl Node {
     }
 
     fn dial(self: &Arc<Self>, id: [u8; 16], peer: [u8; 32], addr: Option<EndpointAddr>) {
+        let Ok(p) = EndpointId::from_bytes(&peer) else {
+            return;
+        };
+        let mut current = self.call.lock().unwrap();
+        let Some(c) = current.as_mut().filter(|c| c.id == id) else {
+            return;
+        };
+        if c.conns.contains_key(&p)
+            || c.dialers.get(&p).is_some_and(|task| !task.is_finished())
+            || c.participants
+                .get(&peer)
+                .is_some_and(|(_, state)| *state != Participant::Joined)
+        {
+            return;
+        }
         let n = self.clone();
-        tokio::spawn(async move {
-            let addr = match addr {
-                Some(a) => a,
-                None => {
-                    n.st.lock()
-                        .unwrap()
-                        .store
-                        .peer(&peer)
-                        .ok()
-                        .and_then(|p| crate::peer_addr(&p))
-                        .context("peer address unknown")?
+        // The lower id normally dials on Accept. If that event is delayed or
+        // missing the answering endpoint must not wait for it indefinitely.
+        let session = c.joined_at;
+        let fallback = addr.is_none() && self.device_id() > peer;
+        let task = tokio::spawn(async move {
+            if fallback {
+                sleep(Duration::from_secs(3)).await;
+            }
+            let mut attempt = 0;
+            loop {
+                let delay = DIAL_DELAYS_MS[attempt];
+                if delay > 0 {
+                    sleep(Duration::from_millis(delay)).await;
                 }
-            };
-            let conn = n.net.connect(addr, CALL_ALPN).await?;
-            n.add_call_conn(conn, Some(id))
+                if n.net.is_closed()
+                    || !n.call.lock().unwrap().as_ref().is_some_and(|c| {
+                        c.id == id && !c.conns.contains_key(&p) && c.joined_at == session
+                    })
+                {
+                    return;
+                }
+                let target = addr.clone().or_else(|| {
+                    let st = n.st.lock().unwrap();
+                    crate::peer_addr(&st.store.peer(&peer).ok()?)
+                });
+                let result = async {
+                    let target = target.context("peer address unknown")?;
+                    timeout(DIAL_TIMEOUT, n.net.connect(target, CALL_ALPN)).await?
+                }
+                .await;
+                let err = match result {
+                    Ok(conn) => {
+                        if n.add_call_conn(conn.clone(), Some(id)).is_err() {
+                            return;
+                        }
+                        let connected = Instant::now();
+                        let reason = conn.closed().await;
+                        if connected.elapsed() >= DIAL_TIMEOUT {
+                            attempt = 0;
+                        }
+                        reason.to_string()
+                    }
+                    Err(e) => e.to_string(),
+                };
+                attempt += 1;
+                if attempt == DIAL_DELAYS_MS.len() {
+                    eprintln!("mycel: call dial to {} failed: {err}", hex(&peer[..4]));
+                    return;
+                }
+            }
         });
+        c.dialers.insert(p, task);
     }
 
     /// Keeps a call connection (ours or incoming) and forwards its decrypted frames.
@@ -665,8 +996,33 @@ impl Node {
         {
             let mut current = self.call.lock().unwrap();
             let call = current.as_mut().context("not in a call")?;
-            ensure!(id.is_none_or(|i| i == call.id), "call ended");
-            call.conns.insert(peer, (conn.clone(), vtx, (0, 0)));
+            // End can race an in-flight dial, followed by a rejoin with the same id.
+            if let Some(id) = id {
+                ensure!(
+                    id == call.id
+                        && call
+                            .dialers
+                            .get(&peer)
+                            .is_some_and(|t| t.id() == tokio::task::id()),
+                    "call dial cancelled"
+                );
+            }
+            ensure!(
+                call.participants
+                    .get(&from)
+                    .is_none_or(|(_, state)| *state == Participant::Joined),
+                "peer left the call"
+            );
+            // Both paths can complete together. Keep the same direction at both ends.
+            if let Some((current, ..)) = call.conns.get(&peer)
+                && current.close_reason().is_none()
+                && id.is_some() != (self.device_id() < from)
+            {
+                anyhow::bail!("call path already established");
+            }
+            if let Some((old, ..)) = call.conns.insert(peer, (conn.clone(), vtx, (0, 0))) {
+                old.close(0u32.into(), b"replaced");
+            }
             call.update_solo();
         }
         // Video frames in order, one uni stream each (the receiver reads streams in order).
@@ -695,6 +1051,15 @@ impl Node {
             {
                 call.conns.remove(&peer);
                 call.update_solo();
+                // Outgoing connections have their own bounded retry loop. On an
+                // incoming path we can still recover if the original dialer stopped.
+                if id.is_none()
+                    && matches!(call.participants.get(&from), Some((_, Participant::Joined)))
+                {
+                    let call_id = call.id;
+                    drop(g);
+                    n.dial(call_id, from, None);
+                }
             }
         });
         let n = self.clone();
@@ -720,6 +1085,8 @@ impl Node {
             eprintln!("mycel: undecryptable call frame from {}", hex(&from[..4]));
             return;
         };
+        let index = if kind == AUDIO { 0 } else { 2 };
+        self.call_bytes[index].fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
         if kind == KEY_REQUEST {
             let mut g = self.call.lock().unwrap();
             if !g.as_mut().is_some_and(|c| gap_over(&mut c.key_at)) {
@@ -754,6 +1121,200 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn only_a_fresh_redial_after_end_can_replace_the_lobby() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, _) = Node::open(dir.path(), "test", &crate::Opts::default())
+            .await
+            .unwrap();
+        node.create_space().unwrap();
+        let (old, original) = node.call_offer(&None, false).unwrap();
+        let peer = *mycel_net::SecretKey::generate().public().as_bytes();
+        let other = *mycel_net::SecretKey::generate().public().as_bytes();
+        let event = |clock: u8, author, chat, id, action| {
+            let e = Event {
+                id: [clock; 32],
+                lamport: clock.into(),
+                author_device: author,
+                body: EventBody::Call {
+                    call_id: id,
+                    action,
+                },
+                ..original.clone()
+            };
+            node.st.lock().unwrap().store_event(&e, &chat).unwrap();
+            e
+        };
+        let offer = CallAction::Offer { video: false };
+        let unsolicited = event(2, peer, None, [2; 16], offer.clone());
+        assert!(node.redial(&unsolicited, true).is_none());
+        assert_eq!(node.call_id(), Some(old), "outgoing call was interrupted");
+        node.on_call_event(&event(3, peer, None, old, CallAction::Accept));
+        node.on_call_event(&event(4, peer, None, old, CallAction::End));
+        let mut stale = event(5, peer, None, [5; 16], offer.clone());
+        stale.timestamp_ms -= SOLO_LIMIT.as_millis() as u64;
+        for ignored in [
+            stale,
+            unsolicited,
+            event(6, other, None, [6; 16], offer.clone()),
+            event(7, peer, Some(peer), [7; 16], offer.clone()),
+        ] {
+            assert!(node.redial(&ignored, true).is_none());
+            assert_eq!(node.call_id(), Some(old));
+        }
+
+        node.on_call_event(&event(9, peer, None, old, CallAction::Accept));
+        node.on_call_event(&event(8, peer, None, old, CallAction::End));
+        let (tx, mut rx) = mpsc::channel(8);
+        let new = event(11, peer, None, [11; 16], offer);
+        node.forward_event(new.clone(), &tx).await;
+        assert_eq!(node.call_id(), Some(old), "delayed End undid the rejoin");
+        assert!(rx.try_recv().is_err(), "must wait for a confirmed End");
+        let end = event(10, peer, None, old, CallAction::End);
+        node.forward_event(end.clone(), &tx).await;
+        assert_eq!(rx.recv().await, Some(end));
+        assert_eq!(
+            timeout(Duration::from_secs(1), rx.recv()).await.unwrap(),
+            Some(new)
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(node.call_id().is_none());
+        node.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answering_peer_can_connect_before_accept_is_delivered() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (a, rx1) = Node::open(dirs[0].path(), "a", &crate::Opts::default())
+            .await
+            .unwrap();
+        let (b, rx2) = Node::open(dirs[1].path(), "b", &crate::Opts::default())
+            .await
+            .unwrap();
+        let (caller, answer, mut rx) = if a.device_id() < b.device_id() {
+            (a, b, rx2)
+        } else {
+            (b, a, rx1)
+        };
+        caller.create_space().unwrap();
+        answer.join(&caller.invite().await.unwrap()).await.unwrap();
+        let (id, _) = caller.call_offer(&None, false).unwrap();
+        timeout(Duration::from_secs(10), async {
+            while !matches!(rx.recv().await.unwrap().body, EventBody::Call { .. }) {}
+            // Join locally without forwarding the Accept event to the caller.
+            answer.enter_call(id, None, &CallAction::Accept).unwrap();
+            let mut incoming = caller.call_frames();
+            loop {
+                answer.call_send_if(id, AUDIO, b"voice").unwrap();
+                if let Ok(Some(f)) = timeout(Duration::from_millis(60), incoming.recv()).await {
+                    assert_eq!(f.data, b"voice");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        caller.call_end().unwrap();
+        answer.call_end().unwrap();
+        caller.close().await;
+        answer.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnects_a_lost_channel_but_stops_dialling_after_end() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (a, _ra) = Node::open(dirs[0].path(), "a", &crate::Opts::default())
+            .await
+            .unwrap();
+        let (b, mut rb) = Node::open(dirs[1].path(), "b", &crate::Opts::default())
+            .await
+            .unwrap();
+        a.create_space().unwrap();
+        b.join(&a.invite().await.unwrap()).await.unwrap();
+        let (id, _) = a.call_offer(&None, false).unwrap();
+        timeout(Duration::from_secs(10), async {
+            while !matches!(rb.recv().await.unwrap().body, EventBody::Call { .. }) {}
+        })
+        .await
+        .unwrap();
+        b.call_accept(id).unwrap();
+        let (dialer, other) = if a.device_id() < b.device_id() {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+        let peer = other.net.id();
+        let link = || {
+            dialer
+                .call
+                .lock()
+                .unwrap()
+                .as_ref()?
+                .conns
+                .get(&peer)
+                .map(|(c, ..)| c.clone())
+        };
+        timeout(Duration::from_secs(10), async {
+            while link().is_none() {
+                sleep(Duration::from_millis(20)).await;
+            }
+            let conn = link().unwrap();
+            conn.close(0u32.into(), b"test path outage");
+            let mut frames = other.call_frames();
+            loop {
+                dialer.call_send(AUDIO, b"back").unwrap();
+                if let Ok(Some(f)) = timeout(Duration::from_millis(50), frames.recv()).await {
+                    assert_eq!(f.data, b"back");
+                    assert_ne!(link().unwrap().stable_id(), conn.stable_id());
+                    break;
+                }
+            }
+            // Simulate the original dialer losing its network task as well.
+            // Only the endpoint that received the first path can recover it.
+            let previous = link().unwrap();
+            dialer
+                .call
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .dialers
+                .remove(&peer)
+                .unwrap()
+                .abort();
+            previous.close(0u32.into(), b"incoming path outage");
+            let mut receive = dialer.call_frames();
+            loop {
+                other.call_send_if(id, AUDIO, b"reverse").unwrap();
+                if let Ok(Some(f)) = timeout(Duration::from_millis(50), receive.recv()).await {
+                    assert_eq!(f.data, b"reverse");
+                    assert_ne!(link().unwrap().stable_id(), previous.stable_id());
+                    break;
+                }
+            }
+            other.call_end().unwrap();
+            while dialer.call_peer_state(id) != Some(CallPeerState::Left) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(link().is_none());
+        assert!(
+            !dialer
+                .call
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .dialers
+                .contains_key(&peer)
+        );
+        dialer.call_end().unwrap();
+        a.close().await;
+        b.close().await;
+    }
+
+    #[tokio::test]
     async fn solo_call_expires_and_records_end() {
         let dir = tempfile::tempdir().unwrap();
         let (node, _events) = Node::open(dir.path(), "test", &crate::Opts::default())
@@ -761,6 +1322,7 @@ mod tests {
             .unwrap();
         node.create_space().unwrap();
         let (id, _) = node.call_offer(&None, false).unwrap();
+        assert!(node.call_peer_state(id) == Some(CallPeerState::Waiting));
         node.call.lock().unwrap().as_mut().unwrap().solo_since = Some(Instant::now() - SOLO_LIMIT);
         timeout(Duration::from_secs(5), async {
             while !node.call_members(id).unwrap().is_empty() {

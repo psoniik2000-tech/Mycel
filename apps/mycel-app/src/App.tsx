@@ -13,7 +13,8 @@ import {
 import { useFolders } from "./folders";
 import { type Poll, PollCard, PollDialog } from "./poll";
 import logo from "../app-icon.svg";
-import { Toast, toast } from "./toast";
+import { dismissAlerts, messageAlert, type MessageAlert, Toast, toast } from "./toast";
+import { createMutable } from "solid-js/store";
 import { label, Media, MediaView, setSttKind, setSttMode, setSttView, sttKind, sttMb, sttMode, sttView } from "./media";
 import { Album, albums } from "./album";
 import { Shot, useBack, Viewer } from "./viewer";
@@ -21,7 +22,7 @@ import { EMOJI, emojiOnly, recentEmoji, useEmoji } from "./emoji";
 import { Emoji, LargeEmoji, rich, richLinks } from "./rich";
 import { Picker, Sticker } from "./stickers";
 import { analyzeVoice, record, recordNative, Recording } from "./capture";
-import { CallMedia, camError, Peer, ring } from "./call";
+import { CallMedia, camError, loadVoice, Peer, ring } from "./call";
 import { Signal, VoiceSettings } from "./voice";
 import { groupTitle, mode, ModeChoice, ModeSettings, setMode, simple, SIMPLE_NAME } from "./simple";
 import { Appearance, msgSize } from "./look";
@@ -32,10 +33,11 @@ import { lastSeen, PrivacySettings } from "./privacy";
 import { mentionIds, mentionText, useMention } from "./mention";
 import { ForwardList } from "./forward";
 
-// status (own messages, §7.4): 0 ⏱ sending, 1 ✓ some member has it, 2 ✓✓ every member has it.
+// status (own messages, §7.4): 0 ⏱ sending, 1 ✓ some member has it, 2 ✓✓ at least one other account read it.
 type Msg = { id: string; author: string; authorName?: string | null; mine: boolean; text: string; sticker?: string | null; ts: number; status: number; media: Media | null; call: CallView | null;
   reply: { id: string; author: string; text: string } | null; edited: boolean; pinned: boolean;
   reactions: [string, string[]][];
+  voicePlayed?: boolean;
   // ttl: seconds after ts it disappears (0 = never); fwd: «Переслано от …»; service: a line like «X включил(а) автоудаление».
   ttl: number; fwd: string | null; service: boolean;
   // The page's card, fetched by the sender; image = WebP bytes.
@@ -100,6 +102,8 @@ const errText = (e: unknown): string =>
 const [now, setNow] = createSignal(Date.now());
 setInterval(() => setNow(Date.now()), 15_000);
 const android = /Android/.test(navigator.userAgent);
+const windows = /Windows/.test(navigator.userAgent);
+const [incomingSound, setIncomingSound] = createSignal(localStorage.getItem("incomingSound") !== "off");
 const vib = (ms: number) => android && void invoke("vibrate", { ms }).catch(() => {});
 // n0, relays and the anchor are per space: the key carries the space id (a new space, not yet
 // named, uses the bare key).
@@ -346,6 +350,27 @@ export default function App() {
   const [incoming, setIncoming] = createSignal<CallSignal>();
   const [pendingAnswer, setPendingAnswer] = createSignal<CallSignal>();
   const [pendingNotification, setPendingNotification] = createSignal<MessageNotification>();
+  if (windows) createEffect(() => {
+    const enabled = incomingSound();
+    localStorage.setItem("incomingSound", enabled ? "on" : "off");
+    void invoke("set_notification_sound", { enabled }).catch(() => {});
+  });
+  if (android) {
+    createEffect(() => stage() !== "main" && dismissAlerts());
+    onMount(() => {
+      const shown = listen<MessageAlert>("message-alert", ({ payload }) => {
+        if (stage() !== "main" || document.hidden || !status()?.spaces.some((s) => s.id === payload.space && !s.archiveOnly)) return;
+        messageAlert(payload, () => setPendingNotification({ space: payload.space, chat: payload.chat, message: payload.message }));
+      });
+      const removed = listen<[string, string]>("dismiss-alert", ({ payload }) => dismissAlerts(payload[0], undefined, payload[1]));
+      const hide = () => document.hidden && dismissAlerts();
+      document.addEventListener("visibilitychange", hide);
+      onCleanup(() => {
+        document.removeEventListener("visibilitychange", hide);
+        for (const sub of [shown, removed]) void sub.then((stop) => stop()).catch(() => {});
+      });
+    });
+  }
   const [theme, setTheme] = createSignal(localStorage.getItem("theme") ?? "system");
   createEffect(() => {
     document.documentElement.dataset.theme = theme();
@@ -498,6 +523,15 @@ export default function App() {
   const endedCalls = new Map<string, number>();
   const onCall = (c: CallSignal) => {
     const key = c.space + c.id;
+    const current = active();
+    // Drop a disconnected solo lobby before deciding whether this offer may ring.
+    if (c.action === "offer" && c.ring && current && current.space === c.space && current.id !== c.id && !current.peers.length) {
+      media?.stop();
+      media = undefined;
+      setTiles([]);
+      setActive(undefined);
+      void invoke("call_end").catch(() => {});
+    }
     const device = key + c.device;
     if (c.action === "end") endedCalls.set(device, Math.max(c.ts, endedCalls.get(device) ?? 0));
     if (c.own && (c.action === "offer" || c.action === "accept")) handledCalls.add(key);
@@ -1113,6 +1147,13 @@ function AppSettings() {
   return (
     <>
       <h3>Приложение</h3>
+      <Show when={windows}>
+        <label class="check">
+          <input type="checkbox" checked={incomingSound()} onChange={(e) => setIncomingSound(e.currentTarget.checked)} />
+          Звук входящих сообщений
+        </label>
+        <p class="muted small">Если Windows разрешает звук, он прозвучит сразу. Поверх полноэкранной игры плашки не появятся: до трёх последних подождут выхода из неё.</p>
+      </Show>
       <label class="check">
         <input type="checkbox" checked={messageSound()} onChange={(e) => setMessageSound(e.currentTarget.checked)} />
         Звук отправки сообщений
@@ -1150,7 +1191,8 @@ function AppSettings() {
       <Show when={android}>
         <h3>Уведомления Android</h3>
         <button onClick={() => setNotifySetup(true)}>Настроить уведомления</button>
-        <button onClick={() => notificationSettings("system")}>Настройки уведомлений и баннеров</button>
+        <button onClick={() => notificationSettings("system")}>Звук и баннеры в настройках Android</button>
+        <p class="muted small">Смахните плашку в любую сторону или нажмите ×. Звук зависит от выбранного канала и режима «Не беспокоить».</p>
         <p class="muted">На Xiaomi: Настройки → Уведомления и строка состояния (или Центр управления) → Всплывающие уведомления → Mycel.</p>
         <Show when={backgroundStatus()}><p class="muted">{backgroundStatus()}</p></Show>
         <Show when={vendorStatus()}>
@@ -1657,8 +1699,13 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   const toggleMute = (on: boolean) =>
     invoke("set_muted", { chat: chat(), on }).then(loadChats, (e) => setCallErr("Не удалось изменить уведомления: " + errText(e)));
   createEffect(() => chatVisible() && msgs() && untrack(markRead));
-  // PC: no notification only for the chat the user is looking at.
-  if (!android) createEffect(() => invoke("set_open_chat", { chat: chatVisible() && !archiveOnly() ? `${p.space.id}/${chat()}` : "" }).catch(() => {}));
+  // Only the chat visible in the focused window stays quiet.
+  createEffect(() => {
+    const open = chatVisible() && !archiveOnly();
+    if (android && open) dismissAlerts(p.space.id, chat());
+    void invoke("set_open_chat", { chat: open ? `${p.space.id}/${chat()}` : "" }).catch(() => {});
+  });
+  onCleanup(() => { void invoke("set_open_chat", { chat: "" }).catch(() => {}); });
   const sum = (rs: ChatRow[]) => rs.reduce((n, r) => n + r.unread, 0);
   const archived = () => rows().filter((r) => r.archived);
   const unread = () => sum(rows().filter((r) => !r.archived));
@@ -1712,7 +1759,13 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     const old = new Map(msgs().map((m) => [m.id, m]));
     setMsgs(fresh.map((m) => {
       const o = old.get(m.id);
-      return o && JSON.stringify(o) === JSON.stringify(m) ? o : m;
+      // A delivery tick or a playback mark must not tear down a playing audio element.
+      if (o?.media?.kind === "voice" && m.media?.kind === "voice") {
+        o.status = m.status;
+        o.voicePlayed = m.voicePlayed;
+      }
+      if (o && JSON.stringify(o) === JSON.stringify(m)) return o;
+      return m.media?.kind === "voice" ? createMutable(m) : m;
     }));
     loadChats();
   };
@@ -1847,6 +1900,15 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
   });
   const onCall = (c: CallSignal) => {
     const a = active();
+    // A caller that left can leave a local three-minute lobby mounted. It must not
+    // suppress a genuinely new offer in the same space or the user never hears it.
+    if (c.action === "offer" && c.ring && a && a.space === c.space && a.id !== c.id && !a.peers.length) {
+      media?.stop();
+      media = undefined;
+      setTiles([]);
+      setActive(undefined);
+      void invoke("call_end").catch(() => {});
+    }
     if (a?.id === c.id && a.space === c.space && !c.own) {
       if (c.action === "accept") setActive({ ...a, started: a.started || Date.now(), peers: [...new Set([...a.peers, c.author])] });
       if (c.action === "end" || c.action === "reject") {
@@ -1897,7 +1959,13 @@ function Main(p: { dir: string; theme: string; setTheme: (t: string) => void; ac
     const unTyping = await listen<TypingSignal>("typing", (e) => onTyping(e.payload));
     const unStatus = await listen<[string, number][]>("status", (e) => {
       const st = new Map(e.payload);
-      setMsgs((all) => all.map((m) => (st.has(m.id) && st.get(m.id) !== m.status ? { ...m, status: st.get(m.id)! } : m)));
+      setMsgs((all) => all.map((m) => {
+        const status = st.get(m.id);
+        if (status === undefined || status === m.status) return m;
+        if (m.media?.kind !== "voice") return { ...m, status };
+        m.status = status;
+        return m;
+      }));
       loadChats(); // the row's tick
     });
     await reload();
@@ -2732,7 +2800,8 @@ function Chat(p: {
   let pressTimer = 0, held = false, touch: { x: number; y: number } | undefined;
   const [swipe, setSwipe] = createSignal<{ id: string; dx: number }>();
   const press = (e: PointerEvent, m: Msg) => {
-    if (e.pointerType !== "touch" || sel().length || m.id.startsWith("tmp-")) return;
+    if (e.pointerType !== "touch" || sel().length || m.id.startsWith("tmp-") ||
+        (e.target as Element).closest(".voice button, .wave")) return;
     const { clientX: x, clientY: y } = e;
     touch = { x, y };
     held = false;
@@ -3280,7 +3349,11 @@ function Chat(p: {
                           )}
                         </Show>
                         <Show when={items().length > 1} fallback={
-                          <Show when={m.media}><MediaView id={m.id} m={m.media!} onView={() => openView(m.id)} /></Show>
+                          <Show when={m.media}>
+                            <MediaView id={m.id} m={m.media!} onView={() => openView(m.id)}
+                              canReport={!m.mine && !p.readOnly && !m.id.startsWith("tmp-")}
+                              played={m.mine && !p.readOnly ? m.voicePlayed : undefined} group={!p.chat} />
+                          </Show>
                         }>
                           <Album items={items()} onView={openView} />
                         </Show>
@@ -3613,7 +3686,7 @@ function Calls(p: { calls: CallView[]; onCall: (video: boolean, to: string) => v
 }
 
 function Incoming(p: { c: CallSignal; account?: string; onAccept: () => void; onReject: () => void }) {
-  onCleanup(ring("in"));
+  onCleanup(ring("in", loadVoice().out));
   return (
     <div class="call-screen incoming">
       <Avatar id={p.c.author} />
@@ -3645,6 +3718,7 @@ function CallScreen(p: { a: Active; space: string; waitingMs?: number; tiles: Pe
   const [cam, setCam] = createSignal(p.media.cam);
   const [gear, setGear] = createSignal(false);
   const [camErr, setCamErr] = createSignal(p.media.camErr);
+  const [micErr, setMicErr] = createSignal(p.media.micErr);
   const [front, setFront] = createSignal(true);
   const [screen, setScreen] = createSignal(p.media.screen);
   const [waitingAt, setWaitingAt] = createSignal(Date.now());
@@ -3652,6 +3726,8 @@ function CallScreen(p: { a: Active; space: string; waitingMs?: number; tiles: Pe
   const [invites, setInvites] = createSignal<Record<string, { until: number; rejected?: boolean }>>({});
   const [addErr, setAddErr] = createSignal("");
   p.media.onScreenEnd = () => setScreen(false);
+  p.media.onMicError = setMicErr;
+  onCleanup(() => { p.media.onMicError = undefined; });
   const toggleScreen = async () => {
     setCamErr("");
     try {
@@ -3740,6 +3816,10 @@ function CallScreen(p: { a: Active; space: string; waitingMs?: number; tiles: Pe
     }>
     <div class="call-screen">
       <CallTop onMini={() => setMini(true)} label={dur()} />
+      <div class="call-status-hud" classList={{ bad: !!(camErr() || micErr() || p.media.weak()) }}>
+        <span class="call-status-dot" />
+        <span>{p.media.weak() ? "Слабая связь" : micErr() ? "Микрофон недоступен" : p.tiles.length ? `${p.tiles.length + 1} участника` : "Только вы"}</span>
+      </div>
       <div class="call-grid">
         <For each={p.tiles}>
           {(t) => (
@@ -3761,6 +3841,7 @@ function CallScreen(p: { a: Active; space: string; waitingMs?: number; tiles: Pe
       <Show when={camErr()} fallback={
         <Show when={p.media.weak() && (cam() || screen())}><p class="call-err weak">Слабая сеть: ваше видео на паузе, идёт только звук</p></Show>
       }><p class="error call-err">{camErr()}</p></Show>
+      <Show when={micErr()}><p class="error call-err mic-err">{micErr()}</p></Show>
       <div class="call-buttons">
         <button class="round" classList={{ off: !mic() }} onClick={toggleMic}
           title={mic() ? "Выключить микрофон" : "Включить микрофон"}>{mic() ? <Mic size={24} /> : <MicOff size={24} />}</button>

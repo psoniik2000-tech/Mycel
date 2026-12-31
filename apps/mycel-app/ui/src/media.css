@@ -1,0 +1,17 @@
+.media-buttons { display: contents; }
+.media-buttons [hidden], .media-buttons:not(.locked) .mic .lucide-send,
+.media-buttons.locked .mic svg:not(.lucide-send), .media-buttons.locked .rec-time + span,
+.media-buttons:not(.locked) .recording button, .has-text .media-buttons:not(.recording-now) .mic { display: none; }
+.media-buttons .mic { order: 20; }
+.media-buttons.recording-now .recording { z-index: 4; left: 8px; right: 68px; background: var(--panel); }
+.media-buttons.recording-now .recording .link { margin-left: auto; }
+.media-buttons .drop { position: fixed; }
+.media button.photo { display: block; border: 0; padding: 0; }
+.media .blur { width: 100%; height: 100%; filter: blur(6px); }
+.viewer { background: #07080bf2; }
+.voice:not(.listening) .lucide-pause, .voice.listening .lucide-play,
+.voice:not(.seeking) .lucide-loader-circle, .voice.seeking .play svg:not(.lucide-loader-circle) { display:none; }
+.voice.dragging .wave-pin { opacity:1; }
+.voice .lucide-loader-circle, .transcribe .lucide-loader-circle { animation: spin 1s linear infinite; }
+.check:has(#media-compress:checked) + .media-compression .original,
+.check:has(#media-compress:not(:checked)) + .media-compression .compressed { display:none; }

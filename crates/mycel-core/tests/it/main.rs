@@ -1,0 +1,23 @@
+// One test binary instead of one per file: each linked ~130 MB (exe + pdb) of the same code.
+mod account_name;
+mod admins;
+mod call;
+mod cluster;
+mod contacts;
+mod devices;
+mod directory;
+mod disappearing;
+mod dm;
+mod edit_delete;
+mod mailbox;
+mod media;
+mod mentions;
+mod mls_store;
+mod privacy;
+mod receipts;
+mod server;
+mod settings_sync;
+mod sync_traffic;
+mod three_nodes;
+mod typing;
+mod via_server;

@@ -38,12 +38,34 @@ pub type JoinInbox = mpsc::Receiver<(EndpointId, Vec<u8>, oneshot::Sender<Vec<u8
 /// Incoming `mycel/blobs/1`, `mycel/call/1` and `mycel/dir/1` connections; the owner checks membership and serves them.
 pub type ConnInbox = mpsc::Receiver<Connection>;
 
+type Dial = tokio::sync::OnceCell<Result<Connection, Arc<iroh::endpoint::ConnectError>>>;
+
+#[derive(Default)]
+struct FailedProbe {
+    attempts: u8,
+    next: Option<std::time::Instant>,
+}
+impl FailedProbe {
+    fn failed(&mut self, now: std::time::Instant) {
+        let delay = [65, 130, 260, 300][self.attempts.min(3) as usize];
+        self.next = Some(now + Duration::from_secs(delay));
+        self.attempts = self.attempts.saturating_add(1);
+    }
+}
+
+struct Seen {
+    at: u64,
+    disconnected: Option<std::time::Instant>,
+}
+
 #[derive(Clone)]
 pub struct Net {
     ep: Endpoint,
     conns: Arc<Mutex<HashMap<EndpointId, Connection>>>,
+    dials: Arc<Mutex<HashMap<EndpointId, Arc<Dial>>>>,
+    offline: Arc<Mutex<HashMap<EndpointId, FailedProbe>>>,
     /// Unix ms of the last message received from each peer.
-    seen: Arc<Mutex<HashMap<EndpointId, u64>>>,
+    seen: Arc<Mutex<HashMap<EndpointId, Seen>>>,
     tx: mpsc::Sender<(EndpointId, SyncMsg)>,
     /// Our relays: every dial also tries them, so peers whose stored address names a dead relay
     /// (n0 blocked) are still found on the relay we share.
@@ -102,6 +124,8 @@ impl Net {
         let net = Self {
             ep,
             conns: Default::default(),
+            dials: Default::default(),
+            offline: Default::default(),
             seen: Default::default(),
             tx,
             relays: Default::default(),
@@ -291,6 +315,15 @@ impl Net {
         self.sent.load(Ordering::Relaxed)
     }
 
+    /// Received and sent QUIC bytes across all protocols, including closed connections.
+    pub fn traffic(&self) -> (u64, u64) {
+        let m = &self.ep.metrics().socket;
+        (
+            m.recv_data_ipv4.get() + m.recv_data_ipv6.get() + m.recv_data_relay.get(),
+            m.send_ipv4.get() + m.send_ipv6.get() + m.send_relay.get(),
+        )
+    }
+
     /// One uni stream per message; the stream end is the frame boundary.
     pub async fn send(&self, to: EndpointAddr, msg: &SyncMsg) -> Result<()> {
         let bytes = postcard::to_allocvec(msg)?;
@@ -309,12 +342,61 @@ impl Net {
             conn.close(0u32.into(), b"stale");
         }
         let res = async {
-            let conn = self.ep.connect(self.reach(to), ALPN).await?;
-            self.track(conn.clone());
+            let conn = self.sync_connection(to).await?;
             write(&conn, &bytes).await
         }
         .await;
         self.note(res)
+    }
+
+    /// Simultaneous sends to a cold peer share one handshake, including its failure.
+    async fn sync_connection(&self, to: EndpointAddr) -> Result<Connection> {
+        let id = to.id;
+        let dial = {
+            let mut dials = self.dials.lock().unwrap();
+            if let Some(existing) = self.conns.lock().unwrap().get(&id)
+                && existing.close_reason().is_none()
+            {
+                return Ok(existing.clone());
+            }
+            dials.entry(id).or_default().clone()
+        };
+        let result = dial
+            .get_or_init(|| async {
+                self.ep
+                    .connect(self.reach(to), ALPN)
+                    .await
+                    .map(|conn| self.track(conn))
+                    .map_err(Arc::new)
+            })
+            .await;
+        let mut dials = self.dials.lock().unwrap();
+        if dials
+            .get(&id)
+            .is_some_and(|current| Arc::ptr_eq(current, &dial))
+        {
+            dials.remove(&id);
+            if result.is_err() && !self.conns.lock().unwrap().contains_key(&id) {
+                self.offline
+                    .lock()
+                    .unwrap()
+                    .entry(id)
+                    .or_default()
+                    .failed(std::time::Instant::now());
+            }
+        }
+        Ok(result.clone()?)
+    }
+
+    /// Back off only redundant background probes. A message, call, manual sync,
+    /// network transition or inbound connection can still reach the peer immediately.
+    pub fn defer_idle(&self, id: EndpointId) -> bool {
+        self.offline
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|v| v.next)
+            .is_some_and(|until| std::time::Instant::now() < until)
     }
 
     /// Keeps the error of a failed dial or send (`last_error`).
@@ -410,13 +492,46 @@ impl Net {
                 .find(|p| p.is_selected())
                 .is_some_and(|p| p.is_relay())
         });
-        (link, self.seen.lock().unwrap().get(&peer).copied())
+        (link, self.seen.lock().unwrap().get(&peer).map(|s| s.at))
+    }
+
+    /// Only a live session can be in a short handover, never one restored from disk.
+    pub fn reconnecting(&self, peer: EndpointId) -> bool {
+        self.seen
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .and_then(|s| s.disconnected)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(8))
     }
 
     /// Caches the connection for replies and reads envelopes from it until it closes.
-    fn track(&self, conn: Connection) {
+    fn track(&self, conn: Connection) -> Connection {
         let peer = conn.remote_id();
-        self.conns.lock().unwrap().insert(peer, conn.clone());
+        let mut selected = conn.clone();
+        {
+            let mut conns = self.conns.lock().unwrap();
+            if let Some(old) = conns.get(&peer)
+                && old.close_reason().is_none()
+            {
+                // Crossed dials: both ends keep the smaller id's outgoing connection.
+                // Give in-flight streams on the other one time to finish before stopping heartbeats.
+                let keep_old = old.side() != conn.side()
+                    && (old.side() == iroh::endpoint::Side::Client) == (self.id() < peer);
+                let extra = if keep_old {
+                    selected = old.clone();
+                    conn.clone()
+                } else {
+                    old.clone()
+                };
+                tokio::spawn(async move {
+                    tokio::time::sleep(ACK_TIMEOUT).await;
+                    extra.close(0u32.into(), b"superseded");
+                });
+            }
+            conns.insert(peer, selected.clone());
+            self.offline.lock().unwrap().remove(&peer);
+        }
         let (tx, seen) = (self.tx.clone(), self.seen.clone());
         let (conns, lost) = (self.conns.clone(), self.lost.clone());
         tokio::spawn(async move {
@@ -424,7 +539,13 @@ impl Net {
                 let Ok(bytes) = rs.read_to_end(MAX_MSG).await else {
                     continue;
                 };
-                seen.lock().unwrap().insert(peer, now_ms());
+                seen.lock().unwrap().insert(
+                    peer,
+                    Seen {
+                        at: now_ms(),
+                        disconnected: None,
+                    },
+                );
                 if let Ok(msg) = postcard::from_bytes::<SyncMsg>(&bytes)
                     && tx.send((peer, msg)).await.is_err()
                 {
@@ -438,11 +559,15 @@ impl Net {
                 .is_some_and(|c| c.stable_id() == conn.stable_id())
             {
                 cs.remove(&peer);
+                if let Some(s) = seen.lock().unwrap().get_mut(&peer) {
+                    s.disconnected = Some(std::time::Instant::now());
+                }
                 if let Some(l) = &*lost.lock().unwrap() {
                     let _ = l.send(peer);
                 }
             }
         });
+        selected
     }
 }
 
@@ -569,8 +694,78 @@ async fn serve_join(
     Ok(())
 }
 
+#[test]
+fn failed_probes_back_off_and_remain_bounded() {
+    let now = std::time::Instant::now();
+    let mut probe = FailedProbe::default();
+    for seconds in [65, 130, 260, 300, 300] {
+        probe.failed(now);
+        assert_eq!(probe.next, Some(now + Duration::from_secs(seconds)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_messages_share_one_dial_and_count_actual_traffic() {
+        let mut cfg = iroh_relay::server::ServerConfig::default();
+        cfg.relay = Some(iroh_relay::server::RelayConfig::new(([127, 0, 0, 1], 0)));
+        let relay = iroh_relay::server::Server::spawn(cfg).await.unwrap();
+        let urls = [format!("http://{}", relay.http_addr().unwrap())];
+        let (a, _rx, ..) = Net::bind(SecretKey::generate(), 0, &urls, false)
+            .await
+            .unwrap();
+        let (b, mut rx, ..) = Net::bind(SecretKey::generate(), 0, &urls, false)
+            .await
+            .unwrap();
+        tokio::join!(a.online(), b.online());
+        let before = a.traffic();
+        let mut sends = tokio::task::JoinSet::new();
+        for i in 0..16 {
+            let (net, addr) = (a.clone(), b.addr());
+            sends.spawn(async move { net.send(addr, &SyncMsg::Digest([i; 32])).await.unwrap() });
+        }
+        let mut received = vec![];
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(done) = sends.join_next().await {
+                done.unwrap();
+                let Some((_, SyncMsg::Digest(hash))) = rx.recv().await else {
+                    panic!()
+                };
+                received.push(hash[0]);
+            }
+        })
+        .await
+        .unwrap();
+        received.sort_unstable();
+        assert_eq!(received, (0..16).collect::<Vec<_>>());
+        assert_eq!(a.ep.metrics().socket.num_conns_opened.get(), 1);
+        assert_eq!(b.ep.metrics().socket.num_conns_opened.get(), 1);
+        let (rx, tx) = a.traffic();
+        assert!(rx > before.0 && tx >= before.1 + 16 * 32);
+        assert!(b.traffic().0 >= 16 * 32);
+        assert!(!b.reconnecting(a.id()));
+        let mut lost = b.on_lost();
+        a.close().await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(8), lost.recv())
+                .await
+                .unwrap(),
+            Some(a.id())
+        );
+        assert!(b.reconnecting(a.id()));
+        b.seen
+            .lock()
+            .unwrap()
+            .get_mut(&a.id())
+            .unwrap()
+            .disconnected = Some(std::time::Instant::now() - Duration::from_secs(9));
+        assert!(!b.reconnecting(a.id()));
+        b.close().await;
+    }
+
     #[test]
     fn tls_twin() {
         let t = |u: &str| super::tls_twin(&u.parse().unwrap()).map(|u| u.to_string());

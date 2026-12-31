@@ -1,10 +1,4 @@
-import { createSignal } from "solid-js";
-
-export const [messageSound, setEnabled] = createSignal(localStorage.getItem("messageSound") !== "off");
-export const setMessageSound = (on: boolean) => {
-  setEnabled(on);
-  localStorage.setItem("messageSound", on ? "on" : "off");
-};
+const messageSound = () => localStorage.getItem("messageSound") !== "off";
 
 let context: AudioContext | undefined;
 

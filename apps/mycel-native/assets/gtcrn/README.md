@@ -1,0 +1,1 @@
+The optional strong noise filter uses the unmodified streaming model [GTCRN](https://github.com/Xiaobin-Rong/gtcrn/blob/502ebfab64da7c4a9af78dcb9c6ceef1ebb01c73/stream/onnx_models/gtcrn_simple.onnx) by Rong Xiaobin. See LICENSE in this folder. SHA256 is `b4718df6228e7bdf1a8a435cf98f838636eb2fd331acabf86ba87c5192ebcb87`. Inference is local.

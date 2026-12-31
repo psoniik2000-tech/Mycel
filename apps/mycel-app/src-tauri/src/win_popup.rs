@@ -1,0 +1,494 @@
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+use windows::{
+    UI::{
+        Notifications::{NotificationSetting, ToastNotificationManager, ToastNotificationMode},
+        Shell::FocusSessionManager,
+    },
+    Win32::{
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::*,
+        Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_NOSTOP, SND_SYSTEM},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::GetDpiForWindow,
+            Shell::{
+                QUNS_ACCEPTS_NOTIFICATIONS, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+                SHQueryUserNotificationState,
+            },
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{Error, HSTRING, Result, w},
+};
+
+const CLASS: windows::core::PCWSTR = w!("MycelMessagePopup");
+const LIMIT: usize = 3;
+const LIFE_MS: u32 = 6_500;
+const DEFER_LIMIT: Duration = Duration::from_secs(120);
+
+struct Popup {
+    hwnd: HWND,
+    chat: String,
+    message: String,
+    title: String,
+    body: String,
+    waiting: Option<Instant>,
+    open: Box<dyn FnOnce()>,
+}
+
+thread_local! {
+    static REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static POPUPS: RefCell<Vec<Popup>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Display {
+    Now,
+    Later,
+    System,
+}
+
+// Run on the UI apartment. On older Windows versions the mode API may be
+// unavailable. In that case leave a blocked presentation entirely to Windows.
+fn display() -> Display {
+    if FocusSessionManager::IsSupported().unwrap_or(false)
+        && FocusSessionManager::GetDefault()
+            .and_then(|m| m.IsFocusActive())
+            .unwrap_or(false)
+    {
+        return Display::System;
+    }
+    let mode = ToastNotificationManager::GetDefault()
+        .and_then(|m| m.NotificationMode())
+        .ok();
+    if mode.is_some_and(|m| m != ToastNotificationMode::Unrestricted) {
+        return Display::System;
+    }
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(QUNS_ACCEPTS_NOTIFICATIONS) => Display::Now,
+        Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN) if mode.is_some() => Display::Later,
+        _ => Display::System, // quiet time, locked, presentation, or unknown
+    }
+}
+
+pub(crate) fn notify(
+    app_id: &str,
+    chat: String,
+    message: String,
+    title: String,
+    body: String,
+    sound: bool,
+    open: impl FnOnce() + 'static,
+    system: impl FnOnce(String, String),
+) {
+    if POPUPS.with(|ps| {
+        ps.borrow()
+            .iter()
+            .any(|p| p.message == message && p.chat == chat)
+    }) {
+        return;
+    }
+    let app_id = HSTRING::from(app_id);
+    let setting =
+        ToastNotificationManager::CreateToastNotifierWithId(&app_id).and_then(|n| n.Setting());
+    if setting.is_ok_and(|s| s != NotificationSetting::Enabled) {
+        return;
+    }
+    let policy = display();
+    if policy == Display::System {
+        // Do not override the user's Focus / DND rules or surface a private window.
+        if sound {
+            system(title, body);
+        }
+        return;
+    }
+    if sound {
+        // The system sounds session honors its volume, mute and chosen scheme.
+        // Play exactly once on arrival. The timer below only reveals the visual.
+        let _ = unsafe {
+            PlaySoundW(
+                w!("Notification.Default"),
+                None,
+                SND_ALIAS | SND_ASYNC | SND_SYSTEM | SND_NODEFAULT | SND_NOSTOP,
+            )
+        };
+    }
+    if let Err(error) = show_popup(chat, message, title, body, policy == Display::Later, open) {
+        eprintln!("Windows notification: {error}");
+    }
+}
+pub(crate) fn dismiss(chat: Option<String>, message: Option<String>) {
+    let windows = POPUPS.with(|ps| {
+        ps.borrow()
+            .iter()
+            .filter(|p| {
+                message
+                    .as_ref()
+                    .map_or(chat.as_ref().is_none_or(|k| *k == p.chat), |id| {
+                        id == &p.message
+                    })
+            })
+            .map(|p| p.hwnd)
+            .collect::<Vec<_>>()
+    });
+    for hwnd in windows {
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+fn work_area() -> Result<RECT> {
+    unsafe {
+        let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info).ok()?;
+        Ok(info.rcWork)
+    }
+}
+
+// Native calls can re-enter the window proc. Never keep the RefCell borrowed across them.
+fn reflow() -> Result<()> {
+    let visible = POPUPS.with(|ps| {
+        ps.borrow()
+            .iter()
+            .rev()
+            .filter(|p| p.waiting.is_none())
+            .map(|p| p.hwnd)
+            .collect::<Vec<_>>()
+    });
+    if visible.is_empty() {
+        return Ok(());
+    }
+    let work = work_area()?;
+    let mut bottom = work.bottom;
+    for hwnd in visible {
+        let margin = scaled(hwnd, 14);
+        let width = scaled(hwnd, 340).min(work.right - work.left);
+        let height = scaled(hwnd, 92);
+        bottom -= margin + height;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                (work.right - width - margin).max(work.left),
+                bottom.max(work.top),
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn show_popup(
+    chat: String,
+    message: String,
+    title: String,
+    body: String,
+    defer: bool,
+    open: impl FnOnce() + 'static,
+) -> Result<()> {
+    unsafe {
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        REGISTERED.with(|registered| -> Result<()> {
+            if !registered.get() {
+                if RegisterClassW(&WNDCLASSW {
+                    hCursor: LoadCursorW(None, IDC_HAND)?,
+                    hInstance: instance,
+                    lpfnWndProc: Some(window_proc),
+                    lpszClassName: CLASS,
+                    ..Default::default()
+                }) == 0
+                {
+                    return Err(Error::from_thread());
+                }
+                registered.set(true);
+            }
+            Ok(())
+        })?;
+        let work = work_area()?;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CLASS,
+            w!("Mycel"),
+            WS_POPUP,
+            work.left,
+            work.top,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        let oldest = POPUPS.with(|ps| {
+            let mut ps = ps.borrow_mut();
+            ps.push(Popup {
+                hwnd,
+                chat,
+                message,
+                title,
+                body,
+                waiting: defer.then(Instant::now),
+                open: Box::new(open),
+            });
+            (ps.len() > LIMIT).then(|| ps[0].hwnd)
+        });
+        if let Some(old) = oldest {
+            let _ = DestroyWindow(old);
+        }
+        let displayed = if defer { Ok(()) } else { reflow() };
+        if displayed.is_err()
+            || SetTimer(Some(hwnd), 1, if defer { 800 } else { LIFE_MS }, None) == 0
+        {
+            let error = displayed.err().unwrap_or_else(Error::from_thread);
+            let _ = DestroyWindow(hwnd);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn timer(hwnd: HWND) {
+    let waiting = POPUPS.with(|ps| {
+        ps.borrow()
+            .iter()
+            .find(|p| p.hwnd == hwnd)
+            .and_then(|p| p.waiting)
+    });
+    if waiting.is_some_and(|since| since.elapsed() < DEFER_LIMIT) {
+        match display() {
+            Display::Later => return,
+            Display::Now => {
+                POPUPS.with(|ps| {
+                    if let Some(p) = ps.borrow_mut().iter_mut().find(|p| p.hwnd == hwnd) {
+                        p.waiting = None;
+                    }
+                });
+                if reflow().is_ok() && unsafe { SetTimer(Some(hwnd), 1, LIFE_MS, None) } != 0 {
+                    return;
+                }
+            }
+            Display::System => {}
+        }
+    }
+    let _ = unsafe { DestroyWindow(hwnd) };
+}
+
+fn take_popup(hwnd: HWND) -> Option<Popup> {
+    POPUPS.with(|ps| {
+        let mut ps = ps.borrow_mut();
+        let i = ps.iter().position(|p| p.hwnd == hwnd)?;
+        Some(ps.remove(i))
+    })
+}
+
+fn scaled(hwnd: HWND, value: i32) -> i32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    (value * if dpi == 0 { 96 } else { dpi as i32 } + 48) / 96
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_PAINT => {
+                let text = POPUPS.with(|ps| {
+                    ps.borrow()
+                        .iter()
+                        .find(|p| p.hwnd == hwnd)
+                        .map(|p| (p.title.clone(), p.body.clone()))
+                });
+                if let Some((title, body)) = text {
+                    paint(hwnd, &title, &body);
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let mut bounds = RECT::default();
+                let _ = GetClientRect(hwnd, &mut bounds);
+                let x = lparam.0 as i16 as i32;
+                let y = (lparam.0 >> 16) as i16 as i32;
+                let close = x >= bounds.right - scaled(hwnd, 36) && y < scaled(hwnd, 35);
+                let target = take_popup(hwnd);
+                let _ = DestroyWindow(hwnd);
+                if let Some(popup) = target.filter(|_| !close) {
+                    (popup.open)();
+                }
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            WM_TIMER => {
+                timer(hwnd);
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                let _ = take_popup(hwnd);
+                let _ = reflow();
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn paint(hwnd: HWND, title: &str, body: &str) {
+    let px = |v| scaled(hwnd, v);
+    let bounds = |l, t, r, b| RECT {
+        left: px(l),
+        top: px(t),
+        right: px(r),
+        bottom: px(b),
+    };
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let _ = FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
+        let stripe = bounds(0, 0, 4, 92);
+        let _ = FillRect(dc, &stripe, GetSysColorBrush(COLOR_HIGHLIGHT));
+        SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+        let draw = |text: &str, mut rect: RECT, size, weight| {
+            let font = CreateFontW(
+                -px(size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            );
+            let previous = SelectObject(dc, font.into());
+            let mut text: Vec<u16> = text
+                .chars()
+                .take(1_024)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .encode_utf16()
+                .collect();
+            let _ = DrawTextW(
+                dc,
+                &mut text,
+                &mut rect,
+                DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let _ = SelectObject(dc, previous);
+            let _ = DeleteObject(font.into());
+        };
+        let right = client.right;
+        let at = |top, bottom, margin| RECT {
+            left: px(16),
+            right: right - px(margin),
+            top: px(top),
+            bottom: px(bottom),
+        };
+        draw("Mycel", at(10, 29, 42), 12, 400);
+        draw(title, at(33, 54, 16), 15, 600);
+        draw(body, at(61, 82, 16), 14, 400);
+        draw(
+            "×",
+            RECT {
+                left: right - px(27),
+                ..at(7, 32, 6)
+            },
+            19,
+            400,
+        );
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+#[test]
+fn native_popup_accepts_click_without_activating() {
+    use std::rc::Rc;
+
+    let opened = Rc::new(Cell::new(false));
+    let clicked = opened.clone();
+    show_popup(
+        "main/".into(),
+        "id".into(),
+        "Тестовый отправитель".into(),
+        "Сообщение".into(),
+        false,
+        move || {
+            clicked.set(true);
+        },
+    )
+    .unwrap();
+    let hwnd = POPUPS.with(|ps| ps.borrow().last().unwrap().hwnd);
+    unsafe {
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let activated = GetForegroundWindow() == hwnd;
+        let _ = SendMessageW(hwnd, WM_LBUTTONUP, None, Some(LPARAM(10 | (60 << 16))));
+        assert!(!IsWindow(Some(hwnd)).as_bool());
+        assert!(visible && !activated);
+    }
+    assert!(opened.get());
+
+    for i in 0..4 {
+        show_popup(
+            "main/".into(),
+            i.to_string(),
+            "Test".into(),
+            "Body".into(),
+            false,
+            || {},
+        )
+        .unwrap();
+    }
+    let windows = POPUPS.with(|ps| {
+        ps.borrow()
+            .iter()
+            .map(|p| (p.message.clone(), p.hwnd))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(windows.len(), LIMIT);
+    assert_eq!(windows[0].0, "1");
+    unsafe {
+        let mut rect = RECT::default();
+        GetClientRect(windows[1].1, &mut rect).unwrap();
+        let close = LPARAM(((rect.right - 12) | (15 << 16)) as isize);
+        let _ = SendMessageW(windows[1].1, WM_LBUTTONUP, None, Some(close));
+        assert!(!IsWindow(Some(windows[1].1)).as_bool());
+        for id in [0, 2] {
+            assert!(IsWindowVisible(windows[id].1).as_bool());
+            DestroyWindow(windows[id].1).unwrap();
+        }
+    }
+    show_popup(
+        "main/".into(),
+        "hidden".into(),
+        "Test".into(),
+        "Body".into(),
+        true,
+        || {},
+    )
+    .unwrap();
+    let hidden = POPUPS.with(|ps| ps.borrow().last().unwrap().hwnd);
+    unsafe {
+        assert!(!IsWindowVisible(hidden).as_bool());
+        DestroyWindow(hidden).unwrap();
+    }
+    assert!(POPUPS.with(|ps| ps.borrow().is_empty()));
+}

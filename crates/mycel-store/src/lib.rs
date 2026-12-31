@@ -318,12 +318,17 @@ fn derive(dir: &Path, password: &str) -> Result<String> {
     let salt_path = dir.join("salt");
     let salt = match std::fs::read(&salt_path) {
         Ok(s) => s,
-        Err(_) => {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && !dir.join("mycel.db").try_exists()? =>
+        {
             let mut s = vec![0u8; 16];
             getrandom::fill(&mut s).map_err(|e| anyhow::anyhow!("rng: {e}"))?;
-            std::fs::write(&salt_path, &s)?;
+            use std::io::Write;
+            std::fs::File::create_new(&salt_path)?.write_all(&s)?;
             s
         }
+        Err(e) => return Err(e).context("cannot read the existing database salt"),
     };
     let mut key = [0u8; 32];
     argon2::Argon2::default()
@@ -354,6 +359,16 @@ mod tests {
         );
         drop(s);
         assert!(Store::open(&dir, "bad").is_err());
+        let salt = dir.join("salt");
+        let saved = std::fs::read(&salt).unwrap();
+        std::fs::remove_file(&salt).unwrap();
+        assert!(Store::open(&dir, "pw").is_err());
+        assert!(!salt.exists());
+        std::fs::write(&salt, saved).unwrap();
+        assert_eq!(
+            Store::open(&dir, "pw").unwrap().events(b"").unwrap(),
+            vec![b"x".to_vec()]
+        );
         let s = Store::open(&dir, "pw").unwrap();
         s.insert_envelope(b"e", b"y").unwrap();
         assert_eq!(s.prune(2).unwrap(), 2); // old events ts=1 go, fresh envelope stays

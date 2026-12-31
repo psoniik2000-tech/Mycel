@@ -22,7 +22,7 @@ use n0_future::StreamExt;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -36,7 +36,7 @@ mod fcm;
 pub mod preview;
 mod privacy;
 mod serverbox;
-pub use call::{AUDIO, Frame, KEY_REQUEST, LinkStats, VIDEO_DELTA, VIDEO_KEY};
+pub use call::{AUDIO, CallPeerState, Frame, KEY_REQUEST, LinkStats, VIDEO_DELTA, VIDEO_KEY};
 pub use mycel_crypto::safety_code;
 pub use mycel_net::RelayUrl;
 pub use mycel_proto;
@@ -88,9 +88,18 @@ pub type Chat = Option<[u8; 32]>;
 /// A member profile: (name, avatar letter, color index, last-resort KeyPackage).
 pub type Profile = (String, String, u8, Vec<u8>);
 
+/// A single ordered read for the inbox, including profile events sent in DMs.
+#[derive(Default)]
+pub struct InboxHistory {
+    pub chats: HashMap<Chat, Vec<Event>>,
+    pub profiles: HashMap<[u8; 32], Profile>,
+    pub skipped: usize,
+}
+
 /// Latest Account event of each author: (timestamp, account, devices) (§4.4).
 type Accounts = HashMap<[u8; 32], (u64, [u8; 32], Vec<[u8; 32]>)>;
 type EnvelopeIndex = ([u8; 32], [u8; 32], u8);
+type MediaLocks = HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>;
 
 /// What a linked device gets from the account root in its join answer: the space Welcome,
 /// (group, partner, is a contact group, Welcome) of every 1:1 group, the history and the root's
@@ -204,13 +213,16 @@ impl State {
     /// The account of someone else's device: its root when the root lists it and it names the
     /// root, else the device itself (an older app = an account of one device).
     fn account_of(&self, d: &[u8; 32]) -> Result<[u8; 32]> {
-        let a = self.accounts()?;
-        Ok(match a.get(d) {
+        Ok(Self::account_in(&self.accounts()?, d))
+    }
+
+    fn account_in(a: &Accounts, d: &[u8; 32]) -> [u8; 32] {
+        match a.get(d) {
             Some((_, acc, _)) if acc != d && a.get(acc).is_some_and(|(_, _, l)| l.contains(d)) => {
                 *acc
             }
             _ => *d,
-        })
+        }
     }
 
     fn my_account(&self, me: [u8; 32]) -> Result<[u8; 32]> {
@@ -588,10 +600,13 @@ pub struct Node {
     extra_relays: Vec<String>,
     /// Encrypted media blobs (ciphertext, by BLAKE3 hash); a tag per hash keeps it from GC.
     blobs: FsStore,
+    media_locks: Mutex<MediaLocks>,
+    data_saver: std::sync::atomic::AtomicBool,
     dir: PathBuf,
     keep_blobs: bool,
     max_blob: u64,
     call: Mutex<Option<call::Call>>,
+    call_bytes: [AtomicU64; 4],
     frames: Mutex<Option<mpsc::Sender<call::Frame>>>,
     mailbox: Vec<Mailbox>,
     /// Feeds envelopes pulled from the mailbox to the inbox loop.
@@ -641,6 +656,10 @@ pub struct Typing {
 struct Mailbox {
     http: reqwest::Client,
     url: String,
+    /// Pulls must read and advance each mirror's own cursor in order.
+    poll: tokio::sync::Mutex<()>,
+    received: AtomicU64,
+    sent: Arc<AtomicU64>,
 }
 
 /// Envelopes per mailbox page (the worker returns at most this many).
@@ -668,6 +687,9 @@ impl Mailbox {
         Ok(Self {
             http: tls_client(std::time::Duration::from_secs(30))?,
             url: url.trim_end_matches('/').to_string(),
+            poll: Default::default(),
+            received: Default::default(),
+            sent: Default::default(),
         })
     }
 
@@ -727,10 +749,12 @@ impl Node {
         let mut relays = st.relays()?;
         relays.extend(opts.own_relay.clone());
         relays.extend(opts.extra_relays.iter().cloned());
+        let mut urls = HashSet::new();
         let mailbox = opts
             .mailbox
             .iter()
             .flat_map(|m| m.split_whitespace())
+            .filter(|url| urls.insert(url.trim_end_matches('/')))
             .map(Mailbox::new)
             .collect::<Result<Vec<_>>>()?;
         let (net, mut inbox, joins, conns) = Net::bind(key, opts.port, &relays, opts.n0).await?;
@@ -748,6 +772,7 @@ impl Node {
             n0: opts.n0,
             extra_relays: opts.extra_relays.clone(),
             blobs,
+            media_locks: Default::default(),
             dir: std::path::absolute(dir)?,
             keep_blobs: opts.keep_blobs,
             max_blob: if opts.max_blob == 0 {
@@ -756,6 +781,8 @@ impl Node {
                 opts.max_blob
             },
             call: Mutex::new(None),
+            call_bytes: Default::default(),
+            data_saver: Default::default(),
             frames: Mutex::new(None),
             mailbox,
             box_tx,
@@ -776,22 +803,29 @@ impl Node {
         let n = node.clone();
         tokio::spawn(async move {
             loop {
-                let before = n.group_size();
                 // Biased: `close` drains what came in before its barrier on the mailbox queue.
-                let (from, res) = tokio::select! {
+                let (from, msg) = tokio::select! {
                     biased;
-                    Some((from, msg)) = inbox.recv() => (Some(from), n.handle(from, msg)),
-                    Some(envs) = box_rx.recv() => (None, n.take_envs(envs)),
+                    Some((from, msg)) = inbox.recv() => (Some(from), msg),
+                    Some(envs) = box_rx.recv() => (None, SyncMsg::Envs(envs)),
                     else => break,
+                };
+                // Typing, digests and presence cannot change MLS membership or create receipts.
+                let before = matches!(msg, SyncMsg::Envs(_)).then(|| n.group_size());
+                let res = match (from, msg) {
+                    (Some(id), msg) => n.handle(id, msg),
+                    (None, SyncMsg::Envs(envs)) => n.take_envs(envs),
+                    _ => unreachable!(),
                 };
                 let history_changed = std::mem::take(&mut n.st.lock().unwrap().history_changed);
                 // Someone joined: they cannot read our older profile, so send it again.
-                if n.group_size() > before
+                if before.is_some_and(|size| n.group_size() > size)
                     && let Err(e) = n.refresh_profile(true)
                 {
                     eprintln!("mycel: profile resend failed: {e}");
                 }
                 match res {
+                    Ok(evs) if evs.is_empty() && !history_changed => continue,
                     Ok(mut evs) => {
                         if evs.iter().any(|(_, ev)| {
                             matches!(
@@ -818,8 +852,7 @@ impl Node {
                             if n.screen_call(&ev) {
                                 continue;
                             }
-                            n.on_call_event(&ev);
-                            let _ = tx.send(ev).await;
+                            n.forward_event(ev, &tx).await;
                         }
                     }
                     Err(e) => eprintln!("mycel: dropped message from {from:?}: {e}"),
@@ -839,10 +872,16 @@ impl Node {
                 if n.net.is_closed() {
                     break;
                 }
-                if n.net.link(peer).0.is_none()
-                    && let Err(e) = n.sync_with(Some(peer))
-                {
-                    eprintln!("mycel: reconnect failed: {e}");
+                let mut peers = HashSet::from([peer]);
+                while let Ok(peer) = lost.try_recv() {
+                    peers.insert(peer);
+                }
+                for peer in peers {
+                    if n.net.link(peer).0.is_none()
+                        && let Err(e) = n.sync_with(Some(peer), false)
+                    {
+                        eprintln!("mycel: reconnect failed: {e}");
+                    }
                 }
             }
         });
@@ -896,7 +935,7 @@ impl Node {
                 let due = back || synced.elapsed() >= n.resync_interval();
                 if due {
                     synced = Instant::now();
-                    if let Err(e) = n.sync() {
+                    if let Err(e) = n.sync_peers(!back) {
                         eprintln!("mycel: resync failed: {e}");
                     }
                     if let Err(e) = n.expire() {
@@ -967,6 +1006,7 @@ impl Node {
     /// Settings → Связь: what the connection goes through right now.
     pub fn net_info(&self) -> NetInfo {
         let (direct, relayed) = self.net.link_counts();
+        let (received_bytes, sent_bytes) = self.net.traffic();
         NetInfo {
             home: self.relay_now(),
             ours: self.relays(),
@@ -974,6 +1014,19 @@ impl Node {
             n0: self.n0,
             direct,
             relayed,
+            received_bytes,
+            sent_bytes,
+            call_bytes: self.call_traffic(),
+            mailbox_received_bytes: self
+                .mailbox
+                .iter()
+                .map(|b| b.received.load(Ordering::Relaxed))
+                .sum(),
+            mailbox_sent_bytes: self
+                .mailbox
+                .iter()
+                .map(|b| b.sent.load(Ordering::Relaxed))
+                .sum(),
             public: self
                 .net
                 .public_addrs()
@@ -982,6 +1035,21 @@ impl Node {
                 .collect(),
             error: self.net.last_error(),
         }
+    }
+
+    /// Voice rx/tx and video rx/tx payloads. A UI sample must not reset loss statistics.
+    pub fn call_traffic(&self) -> [u64; 4] {
+        std::array::from_fn(|i| self.call_bytes[i].load(Ordering::Relaxed))
+    }
+
+    /// The client keeps this preference per profile. Apply it only to optional
+    /// media replication. Messages and receipts still reach every mailbox.
+    pub fn set_data_saver(&self, enabled: bool) {
+        self.data_saver.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn data_saver(&self) -> bool {
+        self.data_saver.load(Ordering::Relaxed)
     }
 
     /// Bytes of sync messages this node has sent (tests watch sync traffic with it).
@@ -1276,6 +1344,10 @@ impl Node {
         let mut history = vec![];
         let mut size = 0;
         for (c, e) in events.iter().rev() {
+            // Older devices decode the entire link pack as a single postcard value.
+            if matches!(e.body, EventBody::ProfilePhoto { .. }) {
+                continue;
+            }
             size += postcard::to_allocvec(e)?.len();
             if size > LINK_HISTORY {
                 break;
@@ -1624,6 +1696,28 @@ impl Node {
         Ok(out)
     }
 
+    /// A future event tag must not hide the rest of the conversation. This read
+    /// path never rewrites storage. Backup, pruning and timer logic remain strict.
+    pub fn visible_history(&self, chat: &Chat) -> Result<Vec<Event>> {
+        let rows = self.st.lock().unwrap().store.events(chat_key(chat))?;
+        let now = now_ms()?;
+        Ok(rows
+            .iter()
+            .filter_map(|b| postcard::from_bytes::<Event>(b).ok())
+            .filter(|e| e.expires_ms().is_none_or(|t| t > now))
+            .collect())
+    }
+
+    fn readable_events(&self) -> Result<(Vec<(Chat, Event)>, usize)> {
+        let rows = self.st.lock().unwrap().store.all_events()?;
+        let events: Vec<_> = rows
+            .iter()
+            .filter_map(|(c, b)| Some((chat_from(c), postcard::from_bytes(b).ok()?)))
+            .collect();
+        let skipped = rows.len() - events.len();
+        Ok((events, skipped))
+    }
+
     /// The chat's disappearing-message timer in seconds (0 = off): its latest setting.
     // shortcut: the setting is an event, so `prune` past retention turns the timer off; keep it in chat state if that bites.
     pub fn timer(&self, chat: &Chat) -> Result<u32> {
@@ -1639,6 +1733,27 @@ impl Node {
                 _ => None,
             })
             .unwrap_or(0))
+    }
+
+    /// Change the shared title from an administrator device.
+    pub fn set_group_name(&self, name: &str) -> Result<Event> {
+        let name = name.trim();
+        ensure!(
+            self.admins()?.contains(&self.account()),
+            "only an administrator can rename the group"
+        );
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 96,
+            "invalid group name"
+        );
+        self.send_event(
+            &None,
+            EventBody::ChatMeta {
+                name: Some(name.into()),
+                avatar: None,
+                disappearing: None,
+            },
+        )
     }
 
     /// Sets the chat's timer for everyone in it (0 = off); later messages carry it.
@@ -1701,25 +1816,55 @@ impl Node {
     }
 
     /// Newest Profile event of each author, from every chat (contacts send theirs in the pair chat).
-    fn profile_events(&self) -> Result<HashMap<[u8; 32], Event>> {
+    fn profile_events(
+        &self,
+        mut inbox: Option<&mut InboxHistory>,
+    ) -> Result<(HashMap<[u8; 32], Event>, usize)> {
         let mut out: HashMap<[u8; 32], Event> = HashMap::new();
-        for (_, e) in self.all_events()? {
+        let (events, skipped) = self.readable_events()?;
+        let now = now_ms()?;
+        for (chat, e) in events {
             if matches!(e.body, EventBody::Profile { .. })
                 && out
                     .get(&e.author_device)
                     .is_none_or(|o| o.timestamp_ms <= e.timestamp_ms)
             {
                 out.insert(e.author_device, e);
+            } else if let Some(view) = &mut inbox
+                && !matches!(e.body, EventBody::Profile { .. })
+                && e.expires_ms().is_none_or(|t| t > now)
+            {
+                view.chats.entry(chat).or_default().push(e);
             }
         }
-        Ok(out)
+        Ok((out, skipped))
     }
 
     /// Latest profile of each member and contact: (name, avatar, color, key package). A device
     /// of an account shows the account's name and avatar (§4.4), with its own KeyPackage.
     pub fn profiles(&self) -> Result<HashMap<[u8; 32], Profile>> {
-        let raw: HashMap<_, _> = self
-            .profile_events()?
+        Ok(self.profiles_with_skipped()?.0)
+    }
+
+    /// The count is for the UI, which must distinguish partial history from an empty inbox.
+    pub fn profiles_with_skipped(&self) -> Result<(HashMap<[u8; 32], Profile>, usize)> {
+        self.profiles_and_history(None)
+    }
+
+    pub fn inbox_history(&self) -> Result<InboxHistory> {
+        let mut inbox = InboxHistory::default();
+        let (profiles, skipped) = self.profiles_and_history(Some(&mut inbox))?;
+        inbox.profiles = profiles;
+        inbox.skipped = skipped;
+        Ok(inbox)
+    }
+
+    fn profiles_and_history(
+        &self,
+        inbox: Option<&mut InboxHistory>,
+    ) -> Result<(HashMap<[u8; 32], Profile>, usize)> {
+        let (events, skipped) = self.profile_events(inbox)?;
+        let raw: HashMap<_, _> = events
             .into_iter()
             .filter_map(|(a, e)| match e.body {
                 EventBody::Profile {
@@ -1731,13 +1876,15 @@ impl Node {
                 _ => None,
             })
             .collect();
-        Ok(raw
-            .iter()
-            .map(|(d, p)| {
-                let (n, a, c, _) = raw.get(&self.account_of(d)).unwrap_or(p);
-                (*d, (n.clone(), a.clone(), *c, p.3.clone()))
-            })
-            .collect())
+        Ok((
+            raw.iter()
+                .map(|(d, p)| {
+                    let (n, a, c, _) = raw.get(&self.account_of(d)).unwrap_or(p);
+                    (*d, (n.clone(), a.clone(), *c, p.3.clone()))
+                })
+                .collect(),
+            skipped,
+        ))
     }
 
     /// Sends our name and avatar to the space chat and every contact, with a fresh last-resort
@@ -1763,7 +1910,7 @@ impl Node {
     /// or always with `force` (a newcomer cannot read what was sent before its join).
     fn refresh_profile(&self, force: bool) -> Result<()> {
         let me = self.device_id();
-        let last = self.profile_events()?.remove(&me);
+        let last = self.profile_events(None)?.0.remove(&me);
         if let Some(Event {
             timestamp_ms,
             body:
@@ -2044,12 +2191,17 @@ impl Node {
             ensure!(self.has_blob(b).await, "media is not downloaded yet");
             let tmp = dst.temp()?;
             let hash = Hash::from_bytes(b.hash);
-            self.blobs.export(hash, &tmp).finish().await?;
-            // The tag keeps it from GC.
-            dst.blobs.tags().set(hex(&b.hash), hash).await?;
+            let enc = self.media_enc(b);
+            if enc.is_file() {
+                tokio::fs::copy(enc, &tmp).await?;
+            } else {
+                self.blobs.export(hash, &tmp).finish().await?;
+            }
             let added = dst.blobs.add_path(&tmp).temp_tag().await;
             let _ = std::fs::remove_file(&tmp);
-            drop(added?);
+            let added = added?;
+            ensure!(added.hash() == hash, "damaged media file");
+            dst.blobs.tags().set(hex(&b.hash), hash).await?;
         }
         self.copy_msgs(targets, dst, to)
     }
@@ -2128,9 +2280,27 @@ impl Node {
         if !gone.iter().any(|e| media(e).is_some()) {
             return Ok(());
         }
+        // Playback marks, like the transcript, belong to this particular copy of a note.
+        let remaining = self.all_events()?;
+        let voices: HashSet<_> = gone
+            .iter()
+            .filter(|e| matches!(media(e), Some((MediaKind::Voice, _))))
+            .map(|e| e.id)
+            .collect();
+        if !voices.is_empty() {
+            let marks: Vec<_> = remaining
+                .iter()
+                .filter_map(|(_, e)| match e.body {
+                    EventBody::VoicePlayed { target } if voices.contains(&target) => Some(e.id),
+                    _ => None,
+                })
+                .collect();
+            if !marks.is_empty() {
+                self.wipe(&marks)?;
+            }
+        }
         // A forwarded copy shares the blob: keep it while another message still shows it.
-        let kept: HashSet<_> = self
-            .all_events()?
+        let kept: HashSet<_> = remaining
             .iter()
             .filter_map(|(_, e)| media(e).map(|(_, b)| b.hash))
             .collect();
@@ -2179,13 +2349,16 @@ impl Node {
     /// means "read by at least one", like 1:1.
     // shortcut: "has it" = a receipt up to an event with lamport >= ours; use per-author clocks if concurrent sends mislead it.
     pub fn statuses(&self, chat: &Chat) -> Result<Vec<(EventId, u8)>> {
+        Ok(self.statuses_in(chat, &self.visible_history(chat)?))
+    }
+
+    pub fn statuses_in(&self, chat: &Chat, hist: &[Event]) -> Vec<(EventId, u8)> {
         let (me, mine) = (self.device_id(), self.mine());
-        let hist = self.history(chat)?;
         let lamport: HashMap<_, _> = hist.iter().map(|e| (e.id, e.lamport)).collect();
         let hidden = self.hides_reads(chat);
         // Highest lamport delivered / read by anyone else.
         let (mut delivered, mut read) = (None, None);
-        for e in &hist {
+        for e in hist {
             if let EventBody::Receipt { up_to, kind } = &e.body
                 && !mine.contains(&e.author_device)
                 && let Some(&l) = lamport.get(up_to)
@@ -2198,8 +2371,7 @@ impl Node {
                 *s = (*s).max(Some(l));
             }
         }
-        Ok(hist
-            .iter()
+        hist.iter()
             .filter(|e| mine.contains(&e.author_device) && is_msg(&e.body))
             .map(|e| {
                 let has = |s: Option<u64>| s.is_some_and(|l| l >= e.lamport);
@@ -2212,7 +2384,61 @@ impl Node {
                 };
                 (e.id, s)
             })
-            .collect())
+            .collect()
+    }
+
+    /// Own voice notes played by at least one other account in this chat's history.
+    /// None means the user opted out. Never infer playback from ordinary read receipts.
+    pub fn played_voices(&self, chat: &Chat, hist: &[Event]) -> Option<HashSet<EventId>> {
+        if self.hides_reads(chat) {
+            return None;
+        }
+        let mine = self.mine();
+        let played: HashSet<_> = hist
+            .iter()
+            .filter_map(|e| match e.body {
+                EventBody::VoicePlayed { target } if !mine.contains(&e.author_device) => {
+                    Some(target)
+                }
+                _ => None,
+            })
+            .collect();
+        Some(
+            hist.iter()
+                .filter(|e| {
+                    played.contains(&e.id)
+                        && mine.contains(&e.author_device)
+                        && matches!(media(e), Some((MediaKind::Voice, _)))
+                })
+                .map(|e| e.id)
+                .collect(),
+        )
+    }
+
+    /// Called by the player only after audio has actually run. A replay on this or
+    /// a linked device does not send another mark or move the chat's read cursor.
+    pub fn mark_voice_played(&self, target: EventId) -> Result<()> {
+        let (chat, note) = self.event(&target)?;
+        if !matches!(media(&note), Some((MediaKind::Voice, _)))
+            || self.hides_reads(&chat)
+            || self.st.lock().unwrap().gid(&chat).is_err()
+        {
+            return Ok(());
+        }
+        let mine = self.mine();
+        if mine.contains(&note.author_device) {
+            return Ok(());
+        }
+        let hist = self.history(&chat)?; // excludes expired notes
+        if hist.iter().any(|e| e.id == target)
+            && !hist.iter().any(|e| {
+                mine.contains(&e.author_device)
+                    && matches!(e.body, EventBody::VoicePlayed { target: t } if t == target)
+            })
+        {
+            self.send_event(&chat, EventBody::VoicePlayed { target })?;
+        }
+        Ok(())
     }
 
     /// A mailbox accepted our event: just now (memory, persisted here) or before a restart (store).
@@ -2230,8 +2456,11 @@ impl Node {
     // shortcut: "newer" by lamport, as in `statuses`: in a group, one written offline that arrives after
     // I read later ones counts as read; keep per-author marks if that misleads.
     pub fn unread(&self, chat: &Chat) -> Result<Vec<EventId>> {
+        self.unread_in(chat, &self.visible_history(chat)?)
+    }
+
+    pub fn unread_in(&self, chat: &Chat, hist: &[Event]) -> Result<Vec<EventId>> {
         let mine = self.mine();
-        let hist = self.history(chat)?;
         let lamport: HashMap<_, _> = hist.iter().map(|e| (e.id, e.lamport)).collect();
         let read = hist
             .iter()
@@ -2332,8 +2561,22 @@ impl Node {
         chat: &Chat,
         kind: MediaKind,
         src: &Path,
+        meta: BlobRef,
+        caption: Option<String>,
+    ) -> Result<Event> {
+        self.send_media_reply(chat, kind, src, meta, caption, None)
+            .await
+    }
+
+    /// The quoted event is carried in the existing Media field, as with text messages.
+    pub async fn send_media_reply(
+        &self,
+        chat: &Chat,
+        kind: MediaKind,
+        src: &Path,
         mut meta: BlobRef,
         caption: Option<String>,
+        reply_to: Option<EventId>,
     ) -> Result<Event> {
         let size = self.check_size(src)?;
         let tmp = self.temp()?;
@@ -2368,7 +2611,7 @@ impl Node {
                 kind,
                 blob: meta,
                 caption,
-                reply_to: None,
+                reply_to,
             },
             None,
         )
@@ -2376,10 +2619,22 @@ impl Node {
 
     /// True once the whole blob is here.
     pub async fn has_blob(&self, blob: &BlobRef) -> bool {
-        self.blobs
-            .has(Hash::from_bytes(blob.hash))
-            .await
-            .unwrap_or(false)
+        self.media_enc(blob).is_file()
+            || self
+                .blobs
+                .has(Hash::from_bytes(blob.hash))
+                .await
+                .unwrap_or(false)
+    }
+
+    /// An album, a forwarded copy and the anchor can request the same file concurrently.
+    async fn lock_media(&self, hash: [u8; 32]) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.media_locks.lock().unwrap();
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(hash).or_default().clone()
+        };
+        lock.lock_owned().await
     }
 
     /// Downloads a blob from its author, else from any other member that has it (e.g. an anchor),
@@ -2395,6 +2650,7 @@ impl Node {
             "blob is over {} bytes",
             self.max_blob
         );
+        let _guard = self.lock_media(blob.hash).await;
         // Restored from a backup: the ciphertext is here, outside the blob store.
         if self.media_enc(blob).exists() {
             return Ok(0);
@@ -2406,9 +2662,7 @@ impl Node {
             return Ok(0);
         }
         let peers: Vec<_> = self.st.lock().unwrap().store.peers()?;
-        // Dial the author, the anchors (they keep every blob) and everyone else at once and
-        // download from whoever answers first: one after another, each offline member cost a
-        // full dial timeout. Anchors and the author are dialed first.
+        // Try the author and anchors first. Limit concurrent connections for large groups.
         let mut addrs: Vec<(bool, EndpointAddr)> = peers
             .iter()
             .filter_map(|p| {
@@ -2418,22 +2672,27 @@ impl Node {
             })
             .collect();
         addrs.sort_by_key(|(later, _)| *later);
-        let mut dials: n0_future::FuturesUnordered<_> = addrs
-            .into_iter()
-            .map(|(_, a)| {
+        let mut remaining = addrs.into_iter();
+        let mut dials = n0_future::FuturesUnordered::new();
+        let mut last = anyhow::anyhow!("no member is reachable");
+        loop {
+            while dials.len() < 3 {
+                let Some((_, a)) = remaining.next() else {
+                    break;
+                };
                 let net = self.net.clone();
-                async move {
+                dials.push(async move {
                     tokio::time::timeout(
                         std::time::Duration::from_secs(8),
                         net.connect(a, BLOBS_ALPN),
                     )
                     .await
                     .context("peer did not answer")?
-                }
-            })
-            .collect();
-        let mut last = anyhow::anyhow!("no member is reachable");
-        while let Some(conn) = dials.next().await {
+                });
+            }
+            let Some(conn) = dials.next().await else {
+                break;
+            };
             match conn {
                 Ok(conn) => match self.fetch_from(conn, hash, &mut progress).await {
                     Ok(n) => return Ok(n),
@@ -2456,16 +2715,17 @@ impl Node {
 
     /// Streams the encrypted blob directly from the store.
     fn upload_blob(&self, hash: Hash, size: u64) {
+        let single_copy = cfg!(target_os = "android") || self.data_saver();
         let boxes: Vec<_> = self
             .mailbox
             .iter()
-            .map(|b| (b.http.clone(), b.url.clone()))
+            .map(|b| (b.http.clone(), b.url.clone(), b.sent.clone()))
             .collect();
         let key = self.net.secret_key().clone();
         let blobs = self.blobs.clone();
         tokio::spawn(async move {
             let path = format!("/blob/{}", hash.to_hex());
-            for (http, base) in boxes {
+            for (http, base, sent) in boxes {
                 let input = blobs.reader(hash);
                 let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(input));
                 let mut req = http
@@ -2477,8 +2737,12 @@ impl Node {
                     req = req.header(k, v);
                 }
                 match req.send().await.and_then(|r| r.error_for_status()) {
-                    Ok(_) if cfg!(target_os = "android") => break,
-                    Ok(_) => {}
+                    Ok(_) => {
+                        sent.fetch_add(size, Ordering::Relaxed);
+                        if single_copy {
+                            break;
+                        }
+                    }
                     Err(e) => eprintln!("mycel: mailbox blob upload failed: {e}"),
                 }
             }
@@ -2505,6 +2769,7 @@ impl Node {
             let mut size = 0;
             let mut hasher = blake3::Hasher::new();
             while let Some(chunk) = r.chunk().await? {
+                b.received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 size += chunk.len() as u64;
                 ensure!(size <= serverbox::MAX_BLOB as u64, "blob too big");
                 hasher.update(&chunk);
@@ -2550,6 +2815,7 @@ impl Node {
     /// The ciphertext stays in `dir/media`; the plaintext only in `dir/view`, wiped each start.
     // shortcut: plaintext in `dir/view` while the app runs (<img>/<video>, "open with"); decrypt on the fly via a custom protocol if that matters.
     pub async fn media_path(&self, blob: &BlobRef) -> Result<PathBuf> {
+        let _guard = self.lock_media(blob.hash).await;
         let out = self.media_file(blob);
         if out.exists() {
             return Ok(out);
@@ -2892,10 +3158,14 @@ impl Node {
 
     /// Exchanges addresses with every known peer and asks for what we miss (offering what they miss).
     fn sync(&self) -> Result<()> {
+        self.sync_peers(false)
+    }
+
+    fn sync_peers(&self, idle: bool) -> Result<()> {
         if let Err(error) = self.repair_offline_contacts() {
             eprintln!("mycel: contact device repair failed: {error}");
         }
-        self.sync_with(None)
+        self.sync_with(None, idle)
     }
 
     pub fn history_updates(&self) -> tokio::sync::watch::Receiver<()> {
@@ -2903,9 +3173,13 @@ impl Node {
     }
 
     /// `sync` with one peer only (`Some`) or with all of them.
-    fn sync_with(&self, only: Option<EndpointId>) -> Result<()> {
+    fn sync_with(&self, only: Option<EndpointId>, idle: bool) -> Result<()> {
         let st = self.st.lock().unwrap();
         if !st.in_space()? {
+            return Ok(());
+        }
+        let peers = st.store.peers()?;
+        if peers.is_empty() {
             return Ok(());
         }
         let (sees, envs) = (st.audience()?, st.env_groups()?);
@@ -2914,13 +3188,14 @@ impl Node {
         if online {
             st.touch_active()?;
         }
-        for p in st.store.peers()? {
-            let Some(id) = peer_addr(&p).map(|a| *a.id.as_bytes()) else {
+        for p in peers {
+            let Some(peer) = peer_addr(&p) else {
                 continue;
             };
-            if only.is_some_and(|o| *o.as_bytes() != id) {
+            if (idle && self.net.defer_idle(peer.id)) || only.is_some_and(|o| o != peer.id) {
                 continue;
             }
+            let id = *peer.id.as_bytes();
             let ids = have_ids(&envs, &sees, &id, mine.contains(&id));
             let to = vec![p];
             self.broadcast(to.clone(), SyncMsg::Peers(self.peer_list(&st, &id)?));
@@ -3062,6 +3337,7 @@ impl Node {
         done: Option<(Arc<Stored>, [u8; 32], Chat)>,
     ) {
         let (http, url) = (b.http.clone(), format!("{}{path}", b.url));
+        let sent = b.sent.clone();
         tokio::spawn(async move {
             for wait in [2, 10, 60, 0] {
                 let mut req = http.post(&url).body(body.clone());
@@ -3070,6 +3346,7 @@ impl Node {
                 }
                 match req.send().await.and_then(|r| r.error_for_status()) {
                     Ok(_) => {
+                        sent.fetch_add(body.len() as u64, Ordering::Relaxed);
                         if let Some((s, id, chat)) = done {
                             s.0.lock().unwrap().insert(id);
                             s.1.send_replace(chat);
@@ -3108,6 +3385,7 @@ impl Node {
             let node = Arc::clone(self);
             pulls.spawn(async move {
                 let b = &node.mailbox[i];
+                let _guard = b.poll.lock().await;
                 // Each mailbox counts its own seq: the first keeps the old keys.
                 let at = match i {
                     0 => String::new(),
@@ -3250,11 +3528,13 @@ impl Node {
             .and_then(|v| v.try_into().ok())
             .map_or(0, u64::from_le_bytes);
         loop {
+            let after = seq;
             let text = self
                 .box_get(b, &format!("/box/{topic}?after={seq}"))
                 .await?
                 .text()
                 .await?;
+            b.received.fetch_add(text.len() as u64, Ordering::Relaxed);
             // Closed meanwhile (reopened elsewhere): leave the seq, the next open pulls these again.
             if self.st.lock().unwrap().closed {
                 bail!("node closed");
@@ -3267,11 +3547,19 @@ impl Node {
                     continue;
                 };
                 n += 1;
-                seq = seq.max(s.parse()?);
+                let next: u64 = s.parse()?;
+                if next <= after {
+                    continue;
+                }
+                seq = seq.max(next);
                 match data_encoding::BASE64.decode(body.as_bytes()) {
                     Ok(b) => envs.extend(postcard::from_bytes::<Envelope>(&b).ok()),
                     Err(e) => eprintln!("mycel: bad mailbox entry: {e}"),
                 }
+            }
+            if seq == after {
+                ensure!(n < BOX_PAGE, "mailbox page did not advance");
+                break;
             }
             if offline {
                 let mut st = self.st.lock().unwrap();
@@ -3324,7 +3612,7 @@ impl Node {
         };
         let msg = SyncMsg::Typing { group_id, voice };
         for addr in peers.iter().filter_map(|p| peer_addr(p)) {
-            if addr.id == self.net.id() {
+            if addr.id == self.net.id() || self.net.defer_idle(addr.id) {
                 continue;
             }
             let (net, msg) = (self.net.clone(), msg.clone());
@@ -3373,7 +3661,18 @@ impl Node {
             let (net, messages) = (self.net.clone(), messages.clone());
             tokio::spawn(async move {
                 for msg in messages.iter() {
-                    for wait in [1, 3, 9, 0] {
+                    // A late online or offline snapshot would overwrite a newer report.
+                    let retries: &[u64] = match msg {
+                        SyncMsg::Presence { .. }
+                        | SyncMsg::Peers(_)
+                        | SyncMsg::Digest(_)
+                        | SyncMsg::Have { .. } => &[0],
+                        _ => &[1, 3, 9, 0],
+                    };
+                    for &wait in retries {
+                        if net.is_closed() {
+                            return;
+                        }
                         match net.send(addr.clone(), msg).await {
                             Ok(()) => break,
                             Err(e) if wait == 0 => {
@@ -4060,6 +4359,14 @@ pub struct NetInfo {
     /// Open sync connections, direct and via a relay.
     pub direct: usize,
     pub relayed: usize,
+    /// This endpoint's P2P traffic since opening the space, excluding HTTP mailbox and server traffic.
+    pub received_bytes: u64,
+    pub sent_bytes: u64,
+    /// Accepted call payload bytes within P2P traffic: audio rx/tx, video rx/tx.
+    pub call_bytes: [u64; 4],
+    /// HTTP payloads only: downloaded mailbox pages and blobs, accepted envelope and blob uploads.
+    pub mailbox_received_bytes: u64,
+    pub mailbox_sent_bytes: u64,
     /// Our addresses as seen from the internet.
     pub public: Vec<String>,
     /// Last failed dial or send: (unix ms, error).
@@ -4316,6 +4623,34 @@ impl hyper::service::Service<hyper::Request<hyper::body::Incoming>> for BoxSvc {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn incompatible_record_does_not_hide_history_or_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, _rx) = Node::open(&dir.path().join("n"), "pa", &Opts::default())
+            .await
+            .unwrap();
+        node.create_space().unwrap();
+        node.set_profile("Alice", "", 0).unwrap();
+        let msg = node.send_text(&None, "before", None).unwrap();
+        let mut bytes = postcard::to_allocvec(&msg).unwrap();
+        let body = postcard::to_allocvec(&msg.body).unwrap();
+        let i = bytes.windows(body.len()).position(|b| b == body).unwrap();
+        bytes[i] = 100;
+        node.st
+            .lock()
+            .unwrap()
+            .store
+            .insert_event(&[7; 32], chat_key(&None), 10, 1, &bytes)
+            .unwrap();
+        assert!(node.all_events().is_err());
+        assert!(node.visible_history(&None).unwrap().contains(&msg));
+        let (profiles, skipped) = node.profiles_with_skipped().unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(profiles[&node.device_id()].0, "Alice");
+        assert!(node.unread(&None).is_ok());
+        assert!(node.all_events().is_err());
+    }
+
     #[test]
     fn poll_counts_latest_votes_until_closed() {
         let ev = |id: u8, dev: u8, body| Event {
@@ -4354,6 +4689,109 @@ mod tests {
         let p = &polls(&hist)[&poll];
         assert!(p.closed);
         assert_eq!(p.votes, [vec![], vec![[9; 32], [8; 32]]]);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn voice_playback_is_per_note_private_and_independent_of_reads() {
+        async fn until(check: impl Fn() -> bool) {
+            for _ in 0..150 {
+                if check() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("two local peers did not converge");
+        }
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        // Also works on CI hosts without LAN addresses or multicast discovery.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}");
+        let _relay = spawn_relay(&url).await.unwrap();
+        let opts = Opts {
+            extra_relays: vec![url],
+            ..Default::default()
+        };
+        let (a, _rx_a) = Node::open(dirs[0].path(), "pa", &opts).await.unwrap();
+        let (b, _rx_b) = Node::open(dirs[1].path(), "pb", &opts).await.unwrap();
+        a.create_space().unwrap();
+        a.set_profile("А", "", 0).unwrap();
+        b.join(&a.invite().await.unwrap()).await.unwrap();
+        let (to_a, to_b) = (Some(a.device_id()), Some(b.device_id()));
+        until(|| b.profiles().unwrap().contains_key(&a.device_id())).await;
+        b.open_dm(a.device_id()).unwrap();
+        b.send_text(&to_a, "hi", None).unwrap();
+        until(|| !a.unread(&to_b).unwrap().is_empty()).await;
+        let note = || {
+            a.send_msg(
+                &to_b,
+                EventBody::Media {
+                    kind: MediaKind::Voice,
+                    blob: BlobRef {
+                        hash: [7; 32],
+                        key: [0; 32],
+                        size: 10,
+                        mime: "audio/webm".into(),
+                        name: None,
+                        preview: None,
+                        duration_ms: Some(1000),
+                        dims: None,
+                    },
+                    reply_to: None,
+                    caption: None,
+                },
+                None,
+            )
+            .unwrap()
+            .id
+        };
+        let first = note();
+        let second = note();
+        let text = a.send_text(&to_b, "text", None).unwrap().id;
+        until(|| [first, second, text].iter().all(|id| b.event(id).is_ok())).await;
+        let played = || a.played_voices(&to_b, &a.history(&to_b).unwrap());
+        let marks = |n: &Node, c: &Chat| {
+            n.history(c)
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::VoicePlayed { .. }))
+                .count()
+        };
+        let receipts = |n: &Node, enabled| {
+            let mut p = n.privacy();
+            p.read_receipts = enabled;
+            n.set_privacy(p).unwrap();
+        };
+        b.mark_read(&to_a).unwrap();
+        until(|| a.statuses(&to_b).unwrap().contains(&(second, 2))).await;
+        assert!(played().unwrap().is_empty());
+        a.mark_voice_played(first).unwrap(); // own
+        b.mark_voice_played(text).unwrap(); // not a voice
+        receipts(&b, false);
+        b.mark_voice_played(second).unwrap();
+        assert_eq!(marks(&a, &to_b) + marks(&b, &to_a), 0);
+        receipts(&b, true);
+        let later = a.send_text(&to_b, "later", None).unwrap().id;
+        until(|| b.unread(&to_a).unwrap().contains(&later)).await;
+        b.mark_voice_played(second).unwrap();
+        b.mark_voice_played(second).unwrap(); // replay
+        until(|| played().unwrap().contains(&second)).await;
+        assert_eq!(played().unwrap(), HashSet::from([second]));
+        assert_eq!(marks(&b, &to_a), 1);
+        assert!(b.unread(&to_a).unwrap().contains(&later));
+        receipts(&a, false);
+        assert!(played().is_none());
+        receipts(&a, true);
+        a.delete(second, true).unwrap();
+        until(|| b.event_removed(&second).unwrap()).await;
+        assert_eq!(marks(&a, &to_b) + marks(&b, &to_a), 0);
+        assert!(b.mark_voice_played(second).is_err());
+        a.close().await;
+        b.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

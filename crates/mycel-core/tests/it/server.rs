@@ -141,7 +141,9 @@ async fn blob_comes_from_the_server_when_the_author_is_offline() {
     // The upload runs in the background: wait until the server has it, then A leaves.
     let at = format!("{url}/blob/{}", data_encoding::HEXLOWER.encode(&blob.hash));
     for i in 0.. {
-        if reqwest::get(&at).await.unwrap().status() == 200 {
+        if reqwest::get(&at).await.unwrap().status() == 200
+            && a.net_info().mailbox_sent_bytes >= blob.size
+        {
             break;
         }
         assert!(i < 100, "never uploaded");
@@ -151,9 +153,15 @@ async fn blob_comes_from_the_server_when_the_author_is_offline() {
     a.close().await;
     drop(a);
 
-    b.fetch(&blob, a_id, |_| {}).await.unwrap();
-    assert_eq!(
-        std::fs::read(b.media_path(&blob).await.unwrap()).unwrap(),
-        bytes
-    );
+    let before = b.net_info().mailbox_received_bytes;
+    let (one, two) = tokio::join!(b.fetch(&blob, a_id, |_| {}), b.fetch(&blob, a_id, |_| {}));
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_eq!(one.min(two), 0, "only one request downloads the blob");
+    assert!(one.max(two) >= blob.size);
+    let traffic = b.net_info().mailbox_received_bytes - before;
+    assert!(traffic >= one.max(two) && traffic < 2 * blob.size);
+    let (first, second) = tokio::join!(b.media_path(&blob), b.media_path(&blob));
+    let path = first.unwrap();
+    assert_eq!(path, second.unwrap());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
 }

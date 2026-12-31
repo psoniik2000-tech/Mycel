@@ -9,6 +9,7 @@ use crate::{Chat, Node, State, chat_key, hex, is_msg, now_ms, peer_addr};
 use anyhow::Result;
 use mycel_proto::{CallAction, Event, EventBody, SyncMsg};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 /// Who something is open to.
@@ -47,6 +48,8 @@ impl Default for Privacy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Presence {
     pub online: bool,
+    /// Path to the account's active device, or its available sync path (true = relay).
+    pub link: Option<bool>,
     /// Unix ms they were last active; `hidden`: only roughly known (we last heard from them).
     pub seen: Option<u64>,
     /// They hide it from us, or we hide ours from them.
@@ -295,6 +298,7 @@ impl Node {
             for p in st.store.peers()? {
                 if let Some(addr) = peer_addr(&p)
                     && addr.id != self.net.id()
+                    && !self.net.defer_idle(addr.id)
                     && st.knows(addr.id.as_bytes())?
                     && let Some(m) = st.presence_msg(addr.id.as_bytes(), me, online)?
                 {
@@ -317,47 +321,75 @@ impl Node {
     /// Online / last seen of a member or contact (an account), as far as both sides' settings
     /// allow. An older app sends no presence: online = connected.
     pub fn presence(&self, account: &[u8; 32]) -> Presence {
+        self.presences(std::slice::from_ref(account))[account]
+    }
+
+    /// Read and group reports once for the whole member list.
+    pub fn presences(&self, accounts: &[[u8; 32]]) -> HashMap<[u8; 32], Presence> {
         let me = self.device_id();
-        let (reports, visible) = {
+        let mut reports = HashMap::<_, Reports>::new();
+        let visible = {
             let st = self.st.lock().unwrap();
-            let mut r = st.reports().unwrap_or_default();
-            r.retain(|(d, _)| st.account_of(d).is_ok_and(|a| a == *account));
-            let who = st.privacy().unwrap_or_default().last_seen;
-            (r, st.allows(who, account, me).unwrap_or(false))
+            let devices = st.accounts().unwrap_or_default();
+            for (device, report) in st.reports().unwrap_or_default() {
+                reports
+                    .entry(State::account_in(&devices, &device))
+                    .or_default()
+                    .push((device, report));
+            }
+            let who = st.privacy().map_or(Who::Nobody, |p| p.last_seen);
+            accounts
+                .iter()
+                .map(|account| st.allows(who, account, me).unwrap_or(false))
+                .collect::<Vec<_>>()
         };
-        let (link, heard) = self.link(account);
-        let heard = reports
+        let now = now_ms().unwrap_or_default();
+        let modern = self.digest_peers.lock().unwrap();
+        accounts
             .iter()
-            .flat_map(|(d, r)| [Some(r.got), self.link(d).1])
-            .chain([heard])
-            .flatten()
-            .max();
-        if !visible || (!reports.is_empty() && reports.iter().all(|(_, r)| r.at.is_none())) {
-            return Presence {
-                online: false,
-                seen: heard,
-                hidden: true,
-            };
-        }
-        if reports.is_empty() {
-            return Presence {
-                online: link.is_some(),
-                seen: heard,
-                hidden: false,
-            };
-        }
-        // "Online" is repeated every sync; an old one is from an app killed while on screen, and a
-        // phone woken by a push would flash it until its fresh report arrives.
-        let fresh = now_ms()
-            .unwrap_or(0)
-            .saturating_sub(2 * crate::RESYNC.as_millis() as u64);
-        Presence {
-            online: reports.iter().any(|(d, r)| {
-                r.online && r.at.is_some() && r.got >= fresh && self.link(d).0.is_some()
-            }),
-            seen: reports.iter().filter_map(|(_, r)| r.at).max(),
-            hidden: false,
-        }
+            .zip(visible)
+            .map(|(account, visible)| {
+                let (mut link, mut heard) = self.link(account);
+                let mut seen = None;
+                let mut active_link = None;
+                let reports = reports.get(account).map_or(&[][..], Vec::as_slice);
+                // Only legacy clients lack presence support. A modern phone may be awake for push only.
+                let mut online = reports.is_empty() && link.is_some() && !modern.contains(account);
+                for (device, r) in reports {
+                    let (path, last) = self.link(device);
+                    heard = heard.max(last).max(Some(r.got));
+                    link = link.or(path);
+                    seen = seen.max(r.at);
+                    if r.online
+                        && r.at.is_some()
+                        && now
+                            .checked_sub(r.got)
+                            .is_some_and(|age| age < 2 * crate::RESYNC.as_millis() as u64)
+                        && (path.is_some()
+                            || mycel_net::EndpointId::from_bytes(device)
+                                .is_ok_and(|d| self.net.reconnecting(d)))
+                    {
+                        online = true;
+                        active_link = active_link.or(path);
+                    }
+                }
+                let hidden = !visible || (!reports.is_empty() && seen.is_none());
+                (
+                    *account,
+                    Presence {
+                        online: online && !hidden,
+                        seen: if hidden || reports.is_empty() {
+                            heard
+                        } else {
+                            seen
+                        }
+                        .map(|at| at.min(now)),
+                        hidden,
+                        link: active_link.or(link),
+                    },
+                )
+            })
+            .collect()
     }
 
     /// A contact removed on this device is a stranger to the "contacts" settings again.

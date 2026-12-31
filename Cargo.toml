@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/mycel-app/src-tauri"]
+members = ["crates/*", "apps/mycel-app/src-tauri", "apps/mycel-native"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -27,3 +27,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[patch.crates-io]
+# Avoid forking ip during Android startup. See vendor/netwatch/README.md.
+netwatch = { path = "vendor/netwatch" }

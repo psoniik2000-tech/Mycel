@@ -47,10 +47,19 @@ async fn presence_and_privacy() {
     .await;
     let (to_a, to_b) = (Some(ia), Some(ib));
 
+    // A background app can sync messages without broadcasting activity.
+    b.sync_now().await;
+    until("b reachable but away", || {
+        let p = a.presences(&[ib])[&ib];
+        p.link.is_some() && !p.online
+    })
+    .await;
+
     // On screen → online; away → offline with the time.
     a.set_active(true);
     b.set_active(true);
     until("b online", || a.presence(&ib).online).await;
+    assert!(a.presences(&[ia, ib])[&ib].online);
     b.set_active(false);
     until("b offline", || !a.presence(&ib).online).await;
     let p = a.presence(&ib);

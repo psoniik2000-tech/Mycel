@@ -1,0 +1,60 @@
+name: Sign native Android release
+# An owner push to release/native-sign/vX.Y.Z/<sha256> signs the matching
+# APK in that tag's draft. No repository code runs with the signing key.
+on:
+  push:
+    branches:
+      - 'release/native-sign/v*/*'
+
+permissions:
+  contents: write
+
+jobs:
+  sign:
+    if: github.actor == github.repository_owner && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check the release, source commit, package and digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^release/native-sign/(v[0-9]+\.[0-9]+\.[0-9]+)/([0-9a-f]{64})$ ]]
+          tag=${BASH_REMATCH[1]}
+          sha=${BASH_REMATCH[2]}
+          [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]
+          base="Mycel-Native_${tag#v}_arm64-v8a"
+          gh release download "$tag" -p "$base-local.apk" -O input.apk
+          echo "$sha  input.apk" | sha256sum -c -
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*.0.[0-9]' | sort -V | tail -1)
+          "$tools/aapt" dump badging input.apk > package.txt
+          grep -F "package: name='org.mycel.app' " package.txt | grep -F "versionName='${tag#v}'"
+          grep -Fx "native-code: 'arm64-v8a'" package.txt
+          echo "$tools" >> "$GITHUB_PATH"
+          printf 'APK=%s.apk\nTAG=%s\n' "$base" "$tag" >> "$GITHUB_ENV"
+      - name: Sign with the existing Mycel key
+        env:
+          KEY: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/mycel.jks"' EXIT
+          printf '%s' "$KEY" | base64 -d > "$RUNNER_TEMP/mycel.jks"
+          apksigner sign --ks "$RUNNER_TEMP/mycel.jks" --ks-key-alias "$ALIAS" \
+            --ks-pass env:PASS --key-pass env:PASS --v4-signing-enabled false --out "$APK" input.apk
+      - name: Verify the public release certificate and add the APK to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          apksigner verify --print-certs "$APK" | grep -F 'certificate SHA-256 digest: d3a19174003f4abe45f3a00cd07ba8766653bd094c52e439b97e11c05da68f1d'
+          zipalign -c -P 16 4 "$APK"
+          [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]]
+          sha256sum "$APK"
+          gh release upload "$TAG" "$APK"

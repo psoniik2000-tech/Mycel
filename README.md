@@ -1,13 +1,23 @@
 # Mycel
 
-Мессенджер без центральных серверов, устойчивый к блокировкам. Для закрытой группы до 50 человек. Работает на ПК (Windows, Linux, macOS) и телефоне (Android).
+Mycel — P2P-мессенджер с личными и групповыми чатами, файлами, голосовыми и видеозвонками. В [версии 0.8.0](https://github.com/psoniik2000-tech/Mycel/releases/tag/v0.8.0) Windows x64 и Android ARM64 используют общий интерфейс на Rust и egui без WebView.
 
-- P2P-сеть на QUIC (iroh), запасные транспорты: TLS на 443, Tor, локальная сеть, офлайн-пакеты
-- Сквозное шифрование (MLS), зашифрованное локальное хранилище
-- Текст, фото, видео, файлы, голосовые, видеокружки, позже — звонки
-- Ядро на Rust, интерфейс на Tauri 2
+Перед обновлением сохраните резервную копию. На Windows полностью закройте прежний Mycel, включая значок в трее. Новый ярлык называется **Mycel Native**. В Android устанавливайте APK поверх приложения, подписанного тем же ключом. При конфликте подписей сохраните установленное приложение и его данные.
 
-Статус: работает на ПК (текст, медиа, звонки); Android в разработке. Текущее состояние и задачи — [docs/STATUS.md](docs/STATUS.md), описание — [docs/DESIGN.md](docs/DESIGN.md).
+## Нативный клиент
+
+Сначала установите Rust, инструменты сборки MSVC, CMake, Ninja, LLVM и Perl. Для Android нужны JDK 17, Android SDK 37, NDK и цель `aarch64-linux-android`. Команда npm устанавливает в том числе графику Twemoji для встраивания в приложение.
+
+```powershell
+npm ci --prefix apps/mycel-app
+cargo test --locked -p mycel-native --lib
+.\scripts\native-release.ps1 -Platform windows
+.\scripts\native-release.ps1 -Platform android -LocalAndroidKey
+```
+
+Файлы появятся в `target/release/bundle/nsis` и `target/release/bundle/android`. Ключ для локальной проверки Android отличается от ключа GitHub. Для выпуска используйте `keystore.properties` или подпись в GitHub Actions. Публичный APK должен иметь сертификат прежних релизов. Локальный APK публиковать нельзя.
+
+Исходники прежней версии с Tauri остались в `apps/mycel-app`. [Состояние проекта](docs/STATUS.md) · [Проверки на устройствах](docs/TASKS.md) · [Архитектура](docs/DESIGN.md)
 
 Эмодзи — [Twemoji](https://github.com/jdecked/twemoji) (© Twitter, Inc и участники), графика под [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 

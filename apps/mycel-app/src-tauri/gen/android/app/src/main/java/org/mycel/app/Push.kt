@@ -223,6 +223,11 @@ object Push {
           setSound(Settings.System.DEFAULT_NOTIFICATION_URI, AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_NOTIFICATION).build())
         },
+        NotificationChannel("mycel-calls", "Входящие звонки", NotificationManager.IMPORTANCE_HIGH).apply {
+          setSound(Settings.System.DEFAULT_RINGTONE_URI, AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build())
+          setShowBadge(false)
+        },
         NotificationChannel("msg-wake", "Входящие события", NotificationManager.IMPORTANCE_HIGH).apply {
           setShowBadge(false)
         },
@@ -315,7 +320,7 @@ object Push {
     }
     val latest = previews.last()
     val style = NotificationCompat.InboxStyle().setSummaryText("Новые сообщения: ${previews.size}")
-    previews.takeLast(5).asReversed().forEach { style.addLine("${it.title}: ${it.text}") }
+    previews.takeLast(3).asReversed().forEach { style.addLine("${it.title}: ${it.text}") }
     nm.notify(SUMMARY_ID, NotificationCompat.Builder(c, messageChannel(nm))
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(latest.title)
@@ -349,6 +354,7 @@ object Push {
   private fun tag(space: String, chat: String, message: String) = "$MESSAGE_TAG$space/$chat/$message"
 
   @JvmStatic @Synchronized fun clearChat(c: Context, space: String, chat: String) {
+    FloatingMessage.clearChat(c, space, chat)
     val nm = c.getSystemService(NotificationManager::class.java)
     val prefix = tag(space, chat, "")
     val children = children(nm)
@@ -358,6 +364,7 @@ object Push {
   }
 
   @Synchronized fun remove(c: Context, space: String, chat: String, message: String) {
+    FloatingMessage.remove(c, space, message)
     val nm = c.getSystemService(NotificationManager::class.java)
     val key = tag(space, chat, message)
     nm.cancel(key, MESSAGE_ID)
@@ -376,13 +383,21 @@ object Push {
   }
 
   /** One native child per message lets Android expose a separate direct reply for each. */
+  @JvmStatic fun callFinished(c: Context) {
+    c.getSystemService(NotificationManager::class.java).cancel("call", NOTE_ID)
+  }
+
+  @JvmStatic fun messageSound(c: Context, space: String, enabled: Boolean) {
+    c.getSharedPreferences("message_sound", Context.MODE_PRIVATE).edit().putBoolean(space, enabled).apply()
+  }
+
   @JvmStatic @Synchronized fun show(c: Context, space: String, chat: String, message: String, title: String, text: String) {
     if (isForeground(c)) return
     val nm = channels(c)
     if (message.isNotEmpty()) nm.cancel(VISIBLE_PUSH_TAG, 0)
     val uri = route(space, chat, message)
     val target = open(c, uri)
-    val channel = if (message.isEmpty()) "msg-wake" else messageChannel(nm)
+    val channel = if (message.isEmpty()) "mycel-calls" else messageChannel(nm)
     val floating = if (message.isEmpty()) null else runCatching {
       if (FloatingMessage.canShow(c)) floatingChannel(c, channel) else null
     }.onFailure { Log.w("Mycel", "Could not prepare floating message channel", it) }.getOrNull()
@@ -392,15 +407,17 @@ object Push {
       .setContentText(text)
       .setStyle(NotificationCompat.BigTextStyle().bigText(text))
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-      .setAutoCancel(message.isEmpty())
+      .setAutoCancel(true)
       .setDefaults(NotificationCompat.DEFAULT_ALL)
       .setPriority(if (floating == null) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
       .setContentIntent(target)
-    if (Build.VERSION.SDK_INT >= 26 && floating != null && nm.getNotificationChannel(channel)?.sound == null) {
+    if (message.isNotEmpty() &&
+        (!c.getSharedPreferences("message_sound", Context.MODE_PRIVATE).getBoolean(space, true) ||
+         (Build.VERSION.SDK_INT >= 26 && floating != null && nm.getNotificationChannel(channel)?.sound == null))) {
       b.setSilent(true)
     }
     if (message.isEmpty()) {
-      nm.notify("call", NOTE_ID, b.setCategory(NotificationCompat.CATEGORY_CALL).build())
+      nm.notify("call", NOTE_ID, b.setCategory(NotificationCompat.CATEGORY_CALL).setTimeoutAfter(45_000L).build())
       clearWake(c)
       return
     }

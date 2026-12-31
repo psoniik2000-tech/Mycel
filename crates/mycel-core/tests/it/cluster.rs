@@ -5,7 +5,7 @@ use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn names_reach_the_other_server_and_apps_fall_back() {
-    let (ua, ub) = ("http://127.0.0.1:34891", "http://127.0.0.1:34892");
+    let (ua, ub) = ("http://127.0.0.1:34895", "http://127.0.0.1:34896");
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let sa = mycel_core::spawn_anchor(ua, da.path()).await.unwrap();
     let sb = mycel_core::spawn_anchor(ub, db.path()).await.unwrap();

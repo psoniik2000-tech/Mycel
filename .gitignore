@@ -1,4 +1,6 @@
 /target/
+/apps/mycel-app/ui/pkg/
+/apps/mycel-app/public/app-icon.svg
 **/target/
 node_modules/
 dist/

@@ -187,6 +187,30 @@ pub enum EventBody {
     PollClose {
         poll: EventId,
     },
+    /// Playback is per message, never "up to". Append only: existing postcard tags stay stable.
+    VoicePlayed {
+        target: EventId,
+    },
+    /// Keep the v0.5.7 postcard tag and field order, including photo removal.
+    ProfilePhoto {
+        changed_ms: u64,
+        image: Option<Vec<u8>>,
+    },
+}
+
+#[test]
+fn profile_photo_v057_wire_format() {
+    for (bytes, image) in [
+        (&[20, 1, 0][..], None),
+        (&[20, 1, 1, 1, 42][..], Some(vec![42])),
+    ] {
+        let body = EventBody::ProfilePhoto {
+            changed_ms: 1,
+            image,
+        };
+        assert_eq!(postcard::from_bytes::<EventBody>(bytes).unwrap(), body);
+        assert_eq!(postcard::to_allocvec(&body).unwrap(), bytes);
+    }
 }
 
 /// A sticker is a `Text` whose text is its emoji and whose first mention is this tag plus the id

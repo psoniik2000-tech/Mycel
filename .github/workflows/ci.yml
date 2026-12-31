@@ -38,7 +38,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - run: rustup target add wasm32-unknown-unknown
       - run: npm ci
+      - run: cargo test --manifest-path ui/Cargo.toml
       - run: npm run build
       - run: cargo clippy -p mycel-app -- -D warnings
 
@@ -60,7 +62,7 @@ jobs:
           cache-dependency-path: apps/mycel-app/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,armv7-linux-androideabi,wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           key: android
