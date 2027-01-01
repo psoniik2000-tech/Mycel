@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct Tools {
     pub look: Option<String>,
     pub contact: Option<Id>,
+    handle: Option<(Id, ContactHandle)>,
     pub members: bool,
     pub typing: HashMap<Chat, (Id, bool, Instant)>,
     pub forward: Vec<Id>,
@@ -23,6 +24,11 @@ pub(super) struct Tools {
     pub admin: Option<(Id, bool)>,
     pub pin: Option<Id>,
 }
+enum ContactHandle {
+    Loading(tokio::sync::oneshot::Receiver<Result<Option<String>, ()>>),
+    Ready(Result<Option<String>, ()>),
+}
+
 fn contact_action(
     ui: &mut Ui,
     c: Palette,
@@ -90,6 +96,11 @@ impl App {
         );
         self.tools.qr = Some((title.to_owned(), value, tex));
     }
+    #[cfg(test)]
+    pub(super) fn preview_handle(&mut self, id: Id, username: &str) {
+        self.tools.handle = Some((id, ContactHandle::Ready(Ok(Some(username.into())))));
+    }
+
     pub(super) fn contact_dialog(&mut self, ctx: &Context) {
         let data = self.inbox.clone();
         if self.tools.members {
@@ -117,8 +128,42 @@ impl App {
             return;
         }
         let Some(id) = self.tools.contact.take() else {
+            self.tools.handle = None;
             return;
         };
+        let owner = data.accounts.get(&id).copied().unwrap_or(id);
+        if self.tools.handle.as_ref().map(|(key, _)| *key) != Some(owner) {
+            self.tools.handle = None;
+            if !self.archive_only()
+                && let Some(n) = self.node.clone()
+            {
+                let server = self.account.directory.server.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let repaint = ctx.clone();
+                tokio::spawn(async move {
+                    let result = n
+                        .dir_name_of(&server, owner)
+                        .await
+                        .map(|r| r.map(|r| r.username))
+                        .map_err(|_| ());
+                    if tx.send(result).is_ok() {
+                        repaint.request_repaint();
+                    }
+                });
+                self.tools.handle = Some((owner, ContactHandle::Loading(rx)));
+            }
+        }
+        if let Some((_, state)) = &mut self.tools.handle
+            && let ContactHandle::Loading(rx) = state
+        {
+            match rx.try_recv() {
+                Ok(value) => *state = ContactHandle::Ready(value),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    *state = ContactHandle::Ready(Err(()))
+                }
+                _ => {}
+            }
+        }
         let name = data
             .people
             .iter()
@@ -146,6 +191,30 @@ impl App {
                         .wrap()
                         .halign(Align::Center),
                 );
+                match self.tools.handle.as_ref().map(|(_, h)| h) {
+                    Some(ContactHandle::Ready(Ok(Some(username)))) => {
+                        let login = format!("@{username}");
+                        if ui.link(&login).on_hover_text("Скопировать логин").clicked()
+                        {
+                            copy(ctx, login);
+                            self.notice = "Логин скопирован".into();
+                            self.error = false;
+                        }
+                    }
+                    Some(ContactHandle::Loading(_)) => {
+                        ui.weak("Проверяем логин…");
+                    }
+                    Some(ContactHandle::Ready(Ok(None))) => {
+                        ui.weak("Логин не найден");
+                    }
+                    Some(ContactHandle::Ready(Err(()))) => {
+                        if ui.link("Логин недоступен · Повторить").clicked()
+                        {
+                            self.tools.handle = None;
+                        }
+                    }
+                    None => {}
+                }
                 if !status.is_empty() {
                     let ink = if online {
                         if c.light {

@@ -161,7 +161,11 @@ impl App {
                     ScrollArea::vertical().max_height(height).show(ui, |ui| {
                         for space in &self.list.spaces {
                             let current = self.id.as_ref() == Some(&space.id);
-                            let title = space_label(&self.list, space);
+                            let title = self
+                                .account_names
+                                .get(&space.id)
+                                .cloned()
+                                .unwrap_or_else(|| space_label(&self.list, space));
                             if ui
                                 .add_sized(
                                     [width - 12., 40.],

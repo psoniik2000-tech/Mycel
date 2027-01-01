@@ -112,12 +112,12 @@ impl Emoji {
         let mut pick = None;
         ScrollArea::vertical()
             .id_salt(("emoji", self.group))
-            .max_height((ui.ctx().screen_rect().height() * 0.38).min(304.))
+            .max_height((ui.ctx().screen_rect().height() * 0.53).min(468.))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(2.);
                     for g in items.split_whitespace() {
-                        if self.button(ui, g, 36., false, field) {
+                        if self.button(ui, g, 42., false, field) {
                             pick = Some(g.to_owned());
                         }
                     }

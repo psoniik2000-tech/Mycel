@@ -354,7 +354,8 @@ impl Node {
                 let mut active_link = None;
                 let reports = reports.get(account).map_or(&[][..], Vec::as_slice);
                 // Only legacy clients lack presence support. A modern phone may be awake for push only.
-                let mut online = reports.is_empty() && link.is_some() && !modern.contains(account);
+                let mut online =
+                    reports.is_empty() && link.is_some() && !modern.contains_key(account);
                 for (device, r) in reports {
                     let (path, last) = self.link(device);
                     heard = heard.max(last).max(Some(r.got));

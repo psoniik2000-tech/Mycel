@@ -422,7 +422,7 @@ impl Sound {
             return 4;
         };
         if l.stats.is_empty() {
-            return if l.peer == CallPeerState::Joined && l.changed.elapsed().as_secs() >= 8 {
+            return if l.peer == CallPeerState::Joined && l.changed.elapsed().as_secs() >= 15 {
                 0
             } else {
                 1
@@ -461,7 +461,7 @@ fn unanswered_calls_are_not_route_failures() {
         (CallPeerState::Waiting, "Ожидание ответа…"),
         (CallPeerState::Declined, "Вызов отклонён"),
         (CallPeerState::Left, "Собеседник вышел"),
-        (CallPeerState::Joined, "Нет голосового маршрута"),
+        (CallPeerState::Joined, "Голос не подключён"),
     ] {
         sound.live.as_mut().unwrap().peer = peer;
         assert_eq!(sound.status().1, status);

@@ -47,7 +47,9 @@ struct FailedProbe {
 }
 impl FailedProbe {
     fn failed(&mut self, now: std::time::Instant) {
-        let delay = [65, 130, 260, 300][self.attempts.min(3) as usize];
+        // Keep the initial recovery fast. A long-offline device should not
+        // trigger a new QUIC handshake every five minutes all day.
+        let delay = [65, 130, 260, 300, 600, 900][self.attempts.min(5) as usize];
         self.next = Some(now + Duration::from_secs(delay));
         self.attempts = self.attempts.saturating_add(1);
     }
@@ -347,6 +349,54 @@ impl Net {
         }
         .await;
         self.note(res)
+    }
+
+    /// Only periodic sync has a short probe budget. A simultaneous user send
+    /// keeps waiting on the same dial and can take over if this future expires.
+    pub async fn idle_sync(&self, to: EndpointAddr, messages: Vec<SyncMsg>) {
+        let id = to.id;
+        if self.defer_idle(id) {
+            return;
+        }
+        let conn =
+            match tokio::time::timeout(Duration::from_secs(3), self.sync_connection(to)).await {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    let mut dials = self.dials.lock().unwrap();
+                    if dials
+                        .get(&id)
+                        .is_some_and(|d| Arc::strong_count(d) == 1 && !d.initialized())
+                    {
+                        dials.remove(&id);
+                        if !self.conns.lock().unwrap().contains_key(&id) {
+                            self.offline
+                                .lock()
+                                .unwrap()
+                                .entry(id)
+                                .or_default()
+                                .failed(std::time::Instant::now());
+                        }
+                    }
+                    return;
+                }
+            };
+        for msg in messages {
+            let Ok(bytes) = postcard::to_allocvec(&msg) else {
+                continue;
+            };
+            if bytes.len() > MAX_MSG {
+                continue;
+            }
+            self.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            if !matches!(
+                tokio::time::timeout(ACK_TIMEOUT, write(&conn, &bytes)).await,
+                Ok(Ok(()))
+            ) {
+                conn.close(0u32.into(), b"stale");
+                break;
+            }
+        }
     }
 
     /// Simultaneous sends to a cold peer share one handshake, including its failure.
@@ -698,7 +748,7 @@ async fn serve_join(
 fn failed_probes_back_off_and_remain_bounded() {
     let now = std::time::Instant::now();
     let mut probe = FailedProbe::default();
-    for seconds in [65, 130, 260, 300, 300] {
+    for seconds in [65, 130, 260, 300, 600, 900, 900] {
         probe.failed(now);
         assert_eq!(probe.next, Some(now + Duration::from_secs(seconds)));
     }
@@ -707,6 +757,50 @@ fn failed_probes_back_off_and_remain_bounded() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn offline_idle_probe_stops_and_recovers_on_inbound() {
+        let mut cfg = iroh_relay::server::ServerConfig::default();
+        cfg.relay = Some(iroh_relay::server::RelayConfig::new(([127, 0, 0, 1], 0)));
+        let relay = iroh_relay::server::Server::spawn(cfg).await.unwrap();
+        let urls = [format!("http://{}", relay.http_addr().unwrap())];
+        let (a, mut rx, ..) = Net::bind(SecretKey::generate(), 0, &urls, false)
+            .await
+            .unwrap();
+        let (baseline, _rx, ..) = Net::bind(SecretKey::generate(), 0, &urls, false)
+            .await
+            .unwrap();
+        tokio::join!(a.online(), baseline.online());
+        let key = SecretKey::generate();
+        let addr = EndpointAddr::new(key.public()).with_relay_url(urls[0].parse().unwrap());
+        let before = a.traffic().1;
+        let old = baseline.traffic().1;
+        let msg = SyncMsg::Digest([1; 32]);
+        let _ = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(15), baseline.send(addr.clone(), &msg)),
+            a.idle_sync(addr.clone(), vec![msg.clone()])
+        );
+        assert!(a.defer_idle(addr.id));
+        assert!(a.dials.lock().unwrap().is_empty());
+        let (sent, previous) = (a.traffic().1 - before, baseline.traffic().1 - old);
+        eprintln!("offline 15s previous={previous} idle={sent}");
+        let dials = a.ep.metrics().socket.num_conns_opened.get();
+        a.idle_sync(addr.clone(), vec![msg.clone()]).await;
+        assert_eq!(a.ep.metrics().socket.num_conns_opened.get(), dials);
+        let (b, mut reply, ..) = Net::bind(key, 0, &urls, false).await.unwrap();
+        b.online().await;
+        b.send(a.addr(), &msg).await.unwrap();
+        assert!(rx.recv().await.is_some());
+        assert!(!a.defer_idle(addr.id));
+        a.idle_sync(addr, vec![msg]).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), reply.recv())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        tokio::join!(a.close(), b.close(), baseline.close());
+    }
 
     #[tokio::test]
     async fn concurrent_messages_share_one_dial_and_count_actual_traffic() {

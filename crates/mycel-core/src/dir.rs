@@ -668,7 +668,15 @@ impl Node {
     /// Record of a device key, if it has a username.
     pub async fn dir_name_of(&self, server: &str, key: [u8; 32]) -> Result<Option<DirRecord>> {
         match self.dir_call(server, &DirReq::NameOf(key)).await?.1 {
-            DirResp::Found(r) => Ok(r),
+            DirResp::Found(Some(record)) => {
+                record.check()?;
+                ensure!(
+                    record.owner() == key || record.key == key,
+                    "unexpected account"
+                );
+                Ok(Some(record))
+            }
+            DirResp::Found(None) => Ok(None),
             _ => bail!("bad answer"),
         }
     }

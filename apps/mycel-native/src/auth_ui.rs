@@ -90,7 +90,16 @@ impl App {
             ui.label(RichText::new("Аккаунты и группы").font(theme::bold(24.)));
             let mut select = None;
             for space in &self.list.spaces {
-                if choice(ui, &space_label(&self.list, space), c, false) {
+                if choice(
+                    ui,
+                    &self
+                        .account_names
+                        .get(&space.id)
+                        .cloned()
+                        .unwrap_or_else(|| space_label(&self.list, space)),
+                    c,
+                    false,
+                ) {
                     select = Some(space.id.clone());
                 }
             }
@@ -222,7 +231,15 @@ impl App {
                 return;
             }
             if let Some(s) = self.list.space(&id) {
-                ui.label(RichText::new(space_label(&self.list, s)).font(theme::bold(24.)));
+                ui.label(
+                    RichText::new(
+                        self.account_names
+                            .get(&s.id)
+                            .cloned()
+                            .unwrap_or_else(|| space_label(&self.list, s)),
+                    )
+                    .font(theme::bold(24.)),
+                );
             }
             "Открыть"
         } else {

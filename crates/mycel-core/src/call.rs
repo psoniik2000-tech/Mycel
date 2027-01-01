@@ -27,7 +27,9 @@ const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const SOLO_LIMIT: Duration = Duration::from_secs(180);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 // Keep the initial quick retries and give a switching mobile network time to recover.
-const DIAL_DELAYS_MS: [u64; 9] = [0, 250, 500, 1000, 2000, 4000, 8000, 12000, 20000];
+const DIAL_DELAYS_MS: [u64; 11] = [
+    0, 250, 500, 1000, 2000, 4000, 8000, 12000, 20000, 25000, 30000,
+];
 /// After an epoch switch, frames under the old call secret are accepted this long (peers apply the commit later).
 const PREV_WINDOW: Duration = Duration::from_secs(30);
 
@@ -950,15 +952,26 @@ impl Node {
                 {
                     return;
                 }
-                let target = addr.clone().or_else(|| {
+                // Retry using newly learned addresses. A missing address record
+                // still permits dialing the authenticated endpoint over our relays.
+                let known = || {
                     let st = n.st.lock().unwrap();
-                    crate::peer_addr(&st.store.peer(&peer).ok()?)
-                });
-                let result = async {
-                    let target = target.context("peer address unknown")?;
-                    timeout(DIAL_TIMEOUT, n.net.connect(target, CALL_ALPN)).await?
+                    crate::peer_addr(&st.store.peer(&peer).ok()?).filter(|a| a.id == p)
+                };
+                let target = if attempt % 2 == 0 {
+                    addr.clone().or_else(known)
+                } else {
+                    known().or_else(|| addr.clone())
                 }
-                .await;
+                .unwrap_or_else(|| EndpointAddr::new(p));
+                // A cold relay connection on mobile can exceed the initial 2s budget.
+                let budget = if attempt == 0 {
+                    DIAL_TIMEOUT
+                } else {
+                    Duration::from_secs(6)
+                };
+                let result =
+                    async { timeout(budget, n.net.connect(target, CALL_ALPN)).await? }.await;
                 let err = match result {
                     Ok(conn) => {
                         if n.add_call_conn(conn.clone(), Some(id)).is_err() {

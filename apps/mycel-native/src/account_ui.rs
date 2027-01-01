@@ -120,7 +120,7 @@ impl App {
         ) {
             field(ui, &mut v.directory.server, "Сервер аккаунта");
             if v.method == Method::Register {
-                ui.weak("Пароль аккаунта должен содержать не менее 12 символов.");
+                ui.weak("Можно от 1 до 1024 символов. Короткий пароль легче угадать.");
             }
         }
         if self.auth.join || v.method == Method::Device {
@@ -180,7 +180,53 @@ impl App {
         ui.spacing_mut().item_spacing.y = 9.;
         ui.label(RichText::new("Имя").size(14.));
         theme::field(ui, TextEdit::singleline(&mut self.profile).char_limit(64));
-        ui.label(RichText::new("Аватар").size(14.));
+        let me = self.inbox.me;
+        let has_photo = matches!(self.photos.get(&me), Some((_, Some(_))));
+        ui.horizontal(|ui| {
+            let (r, photo) = ui.allocate_exact_size(Vec2::splat(72.), Sense::click());
+            self.face(
+                ui.painter(),
+                r.center(),
+                36.,
+                &self.profile,
+                Some(me),
+                false,
+            );
+            ui.add_space(6.);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
+                if theme::wide_button(
+                    ui,
+                    if has_photo {
+                        "Сменить фото"
+                    } else {
+                        "Поставить фото"
+                    },
+                ) || photo.clicked()
+                {
+                    #[cfg(not(target_os = "android"))]
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Фото", &["jpg", "jpeg", "png", "webp"])
+                        .pick_file()
+                    {
+                        self.send(Action::Avatar(Some(path)));
+                    }
+                    #[cfg(target_os = "android")]
+                    if let Err(e) = crate::android::pick_photo(
+                        self.tx.clone(),
+                        crate::android::PhotoTarget::Avatar,
+                    ) {
+                        self.error = true;
+                        self.notice = e;
+                    }
+                }
+                if has_photo && ui.link("Удалить фото").clicked() {
+                    self.send(Action::Avatar(None));
+                }
+            });
+        });
+        ui.weak("До 8 МБ · JPG, PNG или WebP. Фото обновляется сразу.");
+        ui.label(RichText::new("Аватар без фото").size(14.));
         theme::field(
             ui,
             TextEdit::singleline(&mut self.account.avatar)

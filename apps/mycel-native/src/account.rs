@@ -119,8 +119,8 @@ impl Credentials {
                 self.directory.username = username(&self.directory.username)?;
                 if self.method == Method::Register {
                     ensure!(
-                        (12..=1024).contains(&password.chars().count()),
-                        "Для пароля аккаунта нужно от 12 до 1024 символов"
+                        (1..=1024).contains(&password.chars().count()),
+                        "Для пароля аккаунта нужно от 1 до 1024 символов"
                     );
                 }
             }
@@ -342,8 +342,8 @@ pub async fn execute(n: &Node, mut d: Directory, command: Command) -> Result<Res
                 "Запрошена синхронизация с исходным устройством"
             } else {
                 ensure!(
-                    (12..=1024).contains(&password.chars().count()),
-                    "Для пароля аккаунта нужно от 12 до 1024 символов"
+                    (1..=1024).contains(&password.chars().count()),
+                    "Для пароля аккаунта нужно от 1 до 1024 символов"
                 );
                 let pin = n
                     .dir_register(&d.server, &d.username)
@@ -369,6 +369,20 @@ pub async fn execute(n: &Node, mut d: Directory, command: Command) -> Result<Res
     };
     d.save(n)?;
     Ok(Response::Registered(d, status.into()))
+}
+
+#[test]
+fn registration_accepts_short_passwords_without_trimming() {
+    let mut c = Credentials {
+        method: Method::Register,
+        ..Default::default()
+    };
+    c.directory.username = "test_user".into();
+    for pw in ["7", "я", " 12 "] {
+        c.validate("Test", pw, "").unwrap();
+    }
+    assert!(c.validate("Test", "", "").is_err());
+    assert!(c.validate("Test", &"ю".repeat(1025), "").is_err());
 }
 
 #[test]

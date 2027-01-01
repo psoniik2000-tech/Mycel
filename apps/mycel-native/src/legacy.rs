@@ -93,6 +93,32 @@ fn read(db: &mut DB, key: &str) -> Option<String> {
     })
 }
 
+pub(super) fn account_names(
+    root: &Path,
+    spaces: &[crate::spaces::Space],
+) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let mut old = None;
+    for space in spaces
+        .iter()
+        .filter(|s| s.name == "Личные чаты" && !s.archive_only)
+    {
+        let cached = crate::vault::load(root, &space.id).and_then(|pw| {
+            Node::saved_profile_name(&crate::spaces::dir(root, &space.id), &Zeroizing::new(pw))
+                .ok()
+                .flatten()
+        });
+        let name = cached.or_else(|| {
+            let db = old.get_or_insert_with(|| path(root).and_then(|dir| snapshot(&dir).ok()));
+            read(db.as_mut()?, &format!("acct_name:{}", space.id))
+        });
+        if let Some(name) = name.filter(|s| !s.trim().is_empty() && s.len() <= 512) {
+            names.insert(space.id.clone(), name);
+        }
+    }
+    names
+}
+
 pub(crate) fn import(root: &Path, id: &str, n: &Node) -> Result<()> {
     let Some(dir) = path(root) else { return Ok(()) };
     let mut db = snapshot(&dir)?;
@@ -322,5 +348,16 @@ fn check_old_display_storage() -> Result<()> {
     .filter(|k| read(&mut db, k).is_some())
     .count();
     eprintln!("Recognized {count} display settings");
+    let root = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("org.mycel.app");
+    let list = list(&root)?;
+    let names = account_names(&root, &list.spaces);
+    eprintln!(
+        "Account names found: {} / {}",
+        names.len(),
+        list.spaces
+            .iter()
+            .filter(|s| s.name == "Личные чаты")
+            .count()
+    );
     Ok(())
 }

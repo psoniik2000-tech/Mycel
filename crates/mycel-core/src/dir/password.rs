@@ -469,8 +469,8 @@ impl Node {
         password: &str,
     ) -> Result<String> {
         ensure!(
-            (12..=1024).contains(&password.chars().count()),
-            "account password must be 12–1024 characters"
+            (1..=1024).contains(&password.chars().count()),
+            "account password must be 1–1024 characters"
         );
         ensure!(
             self.account() == self.device_id(),
@@ -555,6 +555,48 @@ impl Node {
 mod tests {
     use super::*;
     use crate::Opts;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_character_password_and_profile_lookup() {
+        let server_data = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}");
+        let anchor = crate::spawn_anchor(&url, server_data.path()).await.unwrap();
+        let server = format!("{url}#{}", anchor.dir_id().unwrap());
+        let opts = Opts {
+            extra_relays: vec![url],
+            n0: false,
+            ..Opts::default()
+        };
+        let (n, _rx) = Node::open(data.path(), "7", &opts).await.unwrap();
+        n.create_space().unwrap();
+        n.dir_register(&server, "short_user").await.unwrap();
+        let r = n.dir_name_of(&server, n.account()).await.unwrap().unwrap();
+        assert_eq!(r.username, "short_user");
+        assert!(
+            n.dir_enroll_password(&server, "short_user", "")
+                .await
+                .is_err()
+        );
+        n.dir_enroll_password(&server, "short_user", "7")
+            .await
+            .unwrap();
+        let owner = n.account();
+        n.close().await;
+        let fresh = tempfile::tempdir().unwrap();
+        let (other, _rx) = Node::open(fresh.path(), "7", &opts).await.unwrap();
+        other
+            .dir_password_login(&server, "short_user", "7")
+            .await
+            .unwrap();
+        assert_eq!(other.account(), owner);
+        other.close().await;
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn password_recovers_account_key_from_the_server_with_old_device_offline() {

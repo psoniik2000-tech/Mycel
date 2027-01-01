@@ -75,10 +75,11 @@ impl Traffic {
             }
         }
         let mut out = format!(
-            "Напрямую  {}    Через реле  {}\n{}",
+            "Напрямую  {}    Через реле  {}\n{}\nСинхронизация · попытки отправки  {}",
             info.direct,
             info.relayed,
-            format_usage(&self.last)
+            format_usage(&self.last),
+            bytes(n.bytes_sent())
         );
         if self.unreadable {
             out.push_str("\nИсторию трафика прочитать не удалось.");
@@ -110,6 +111,40 @@ fn format_usage(v: &Counters) -> String {
         pair(6),
         pair(2)
     )
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Reads only aggregate traffic counters of remembered local spaces"]
+fn inspect_daily_usage() -> anyhow::Result<()> {
+    let root = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("org.mycel.app");
+    let today = Local::now().date_naive();
+    let mut total = Counters::default();
+    let mut count = 0;
+    for space in list(&root)?.spaces {
+        if space.archive_only {
+            continue;
+        }
+        let Some(pw) = crate::vault::load(&root, &space.id) else {
+            continue;
+        };
+        let db = mycel_store::Store::open_read_only(
+            &crate::spaces::dir(&root, &space.id),
+            &zeroize::Zeroizing::new(pw),
+        )?;
+        let Some(bytes) = db.meta(&format!("local:{KEY}"))? else {
+            continue;
+        };
+        let days: BTreeMap<NaiveDate, Counters> = serde_json::from_slice(&bytes)?;
+        if let Some(values) = days.get(&today) {
+            count += 1;
+            for (sum, v) in total.iter_mut().zip(values) {
+                *sum += v;
+            }
+        }
+    }
+    eprintln!("{today} spaces={count} bytes={total:?}");
+    Ok(())
 }
 
 #[test]

@@ -455,6 +455,27 @@ impl State {
     }
 
     fn store_event(&self, ev: &Event, chat: &Chat) -> Result<bool> {
+        if let EventBody::ProfilePhoto { changed_ms, image } = &ev.body {
+            ensure!(
+                *changed_ms > 0 && *changed_ms <= ev.timestamp_ms.saturating_add(60_000),
+                "invalid avatar clock"
+            );
+            let digest = image
+                .as_deref()
+                .map_or([255; 32], |b| *blake3::hash(b).as_bytes());
+            let key = format!("profile-photo:{}", hex(&ev.author_device));
+            let old = self
+                .store
+                .meta(&key)?
+                .and_then(|b| postcard::from_bytes::<(u64, [u8; 32], Option<Vec<u8>>)>(&b).ok());
+            if old.is_none_or(|p| (p.0, p.1) < (*changed_ms, digest)) {
+                if let Some(b) = image {
+                    mycel_media::validate_avatar_thumb(b)?;
+                }
+                self.store
+                    .set_meta(&key, &postcard::to_allocvec(&(*changed_ms, digest, image))?)?;
+            }
+        }
         let new = self.store.insert_event(
             &ev.id,
             chat_key(chat),
@@ -632,7 +653,7 @@ pub struct Node {
     active: std::sync::atomic::AtomicBool,
     sync_wake: Arc<tokio::sync::Notify>,
     /// Peers that sent us a `Digest`: they get only that, a full `Have` once digests differ.
-    digest_peers: Mutex<HashSet<[u8; 32]>>,
+    digest_peers: Mutex<HashMap<DeviceId, DigestPeer>>,
     recover_wake: Arc<tokio::sync::Notify>,
 }
 
@@ -708,6 +729,28 @@ impl Mailbox {
 }
 
 impl Node {
+    pub fn saved_profile_name(dir: &Path, password: &str) -> Result<Option<String>> {
+        let store = Store::open_read_only(dir, password)?;
+        let bytes = store.meta("device_key")?.context("missing device key")?;
+        let key = SecretKey::from_bytes(&bytes.try_into().ok().context("bad device key")?);
+        let me = *key.public().as_bytes();
+        let owner = store
+            .meta("account")?
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or(me);
+        store.latest_matching(|data| {
+            let ev = postcard::from_bytes::<Event>(data).ok()?;
+            match ev.body {
+                EventBody::Profile { name, .. }
+                    if ev.author_device == owner || ev.author_device == me =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            }
+        })
+    }
+
     /// Opens the encrypted store (creating the device key on first run), binds the network and
     /// syncs with known peers. Returns the node and a stream of new verified events from peers.
     pub async fn open(
@@ -1851,6 +1894,56 @@ impl Node {
         self.profiles_and_history(None)
     }
 
+    fn my_photo(&self) -> Option<(u64, Option<Vec<u8>>)> {
+        self.cached_profile_photos(&self.devices())
+            .remove(&self.account())
+    }
+
+    pub fn set_profile_photo(&self, image: Option<Vec<u8>>) -> Result<()> {
+        if let Some(raw) = &image {
+            mycel_media::validate_avatar_thumb(raw)?;
+        }
+        let last = self.my_photo();
+        if last.as_ref().map(|(_, b)| b.as_ref()) == Some(image.as_ref()) {
+            return Ok(());
+        }
+        let now = now_ms()?;
+        let changed_ms = last.map_or(now, |(ts, _)| now.max(ts.saturating_add(1)));
+        self.send_everywhere(EventBody::ProfilePhoto { image, changed_ms })?;
+        Ok(())
+    }
+
+    /// Read compact photos kept separately by 0.5.7, including removal tombstones.
+    pub fn cached_profile_photos(
+        &self,
+        devices: &[DeviceId],
+    ) -> HashMap<DeviceId, (u64, Option<Vec<u8>>)> {
+        type Photo = (u64, [u8; 32], Option<Vec<u8>>);
+        let st = self.st.lock().unwrap();
+        let accounts = st.accounts().unwrap_or_default();
+        let mut latest = HashMap::<DeviceId, Photo>::new();
+        for device in devices {
+            let Ok(Some(bytes)) = st.store.meta(&format!("profile-photo:{}", hex(device))) else {
+                continue;
+            };
+            let Ok(photo) = postcard::from_bytes::<Photo>(&bytes) else {
+                continue;
+            };
+            let account = State::account_in(&accounts, device);
+            if photo.2.as_ref().is_none_or(|b| b.len() <= 256 * 1024)
+                && latest
+                    .get(&account)
+                    .is_none_or(|old| (old.0, old.1) < (photo.0, photo.1))
+            {
+                latest.insert(account, photo);
+            }
+        }
+        latest
+            .into_iter()
+            .map(|(id, (ts, _, image))| (id, (ts, image)))
+            .collect()
+    }
+
     pub fn inbox_history(&self) -> Result<InboxHistory> {
         let mut inbox = InboxHistory::default();
         let (profiles, skipped) = self.profiles_and_history(Some(&mut inbox))?;
@@ -1925,6 +2018,9 @@ impl Node {
             && (force || now_ms()?.saturating_sub(timestamp_ms) > 30 * 86_400_000)
         {
             self.set_profile(&name, &avatar, color)?;
+        }
+        if force && let Some((changed_ms, image)) = self.my_photo() {
+            self.send_everywhere(EventBody::ProfilePhoto { changed_ms, image })?;
         }
         Ok(())
     }
@@ -3192,23 +3288,48 @@ impl Node {
             let Some(peer) = peer_addr(&p) else {
                 continue;
             };
-            if (idle && self.net.defer_idle(peer.id)) || only.is_some_and(|o| o != peer.id) {
+            if only.is_some_and(|o| o != peer.id)
+                || (idle && (self.net.defer_idle(peer.id) || !st.knows(peer.id.as_bytes())?))
+            {
                 continue;
             }
             let id = *peer.id.as_bytes();
             let ids = have_ids(&envs, &sees, &id, mine.contains(&id));
-            let to = vec![p];
-            self.broadcast(to.clone(), SyncMsg::Peers(self.peer_list(&st, &id)?));
+            if peer.id == self.net.id() {
+                continue;
+            }
+            let mut messages = vec![SyncMsg::Peers(self.peer_list(&st, &id)?)];
             if let Some(m) = st.presence_msg(&id, me, online)? {
-                self.broadcast(to.clone(), m);
+                messages.push(m);
             }
             // Older apps skip the Digest, so they keep getting the full list.
             let digest = SyncMsg::Digest(digest(&ids));
-            if !self.digest_peers.lock().unwrap().contains(&id) {
+            let known = {
+                let mut peers = self.digest_peers.lock().unwrap();
+                if let Some(state) = peers.get_mut(&id) {
+                    if !idle {
+                        state.mismatch = None;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !known {
                 let ids = [ids, st.dropped(&sees, &id)?].concat();
-                self.broadcast(to.clone(), SyncMsg::Have { ids, reply: true });
+                messages.push(SyncMsg::Have { ids, reply: true });
             }
-            self.broadcast(to, digest);
+            messages.push(digest);
+            if idle {
+                let net = self.net.clone();
+                tokio::spawn(async move {
+                    net.idle_sync(peer, messages).await;
+                });
+            } else {
+                for msg in messages {
+                    self.broadcast(vec![p.clone()], msg);
+                }
+            }
         }
         Ok(())
     }
@@ -3748,7 +3869,6 @@ impl Node {
                 }
             }
             SyncMsg::Digest(theirs) => {
-                self.digest_peers.lock().unwrap().insert(who);
                 let own = st.mine(me)?.contains(&who);
                 let sees = st.audience()?;
                 let ids = have_ids(&st.env_groups()?, &sees, &who, own);
@@ -3759,7 +3879,15 @@ impl Node {
                 if let Some(m) = st.presence_msg(&who, me, online)? {
                     self.broadcast(to.clone(), m);
                 }
-                if digest(&ids) != theirs {
+                let ours = digest(&ids);
+                let request = self
+                    .digest_peers
+                    .lock()
+                    .unwrap()
+                    .entry(who)
+                    .or_default()
+                    .request(ours, theirs, Instant::now());
+                if request {
                     let ids = [ids, st.dropped(&sees, &who)?].concat();
                     self.broadcast(to, SyncMsg::Have { ids, reply: true });
                 }
@@ -4163,6 +4291,41 @@ fn have_ids(
         .filter(|(_, g, v)| sees(g, peer) && (*v != dir::offline::SNAPSHOT_VERSION || own))
         .map(|(i, _, _)| *i)
         .collect()
+}
+
+// Retention differences can leave two peers with permanently different sets.
+// A change on either side or an explicit sync bypasses the idle retry delay.
+#[derive(Default)]
+struct DigestPeer {
+    mismatch: Option<([u8; 32], [u8; 32], Instant)>,
+}
+impl DigestPeer {
+    fn request(&mut self, ours: [u8; 32], theirs: [u8; 32], now: Instant) -> bool {
+        if ours == theirs {
+            self.mismatch = None;
+            return false;
+        }
+        if let Some((a, b, at)) = self.mismatch
+            && (a, b) == (ours, theirs)
+            && now.duration_since(at).as_secs() < 300
+        {
+            return false;
+        }
+        self.mismatch = Some((ours, theirs, now));
+        true
+    }
+}
+
+#[test]
+fn unchanged_digest_mismatch_backs_off_until_either_side_changes() {
+    let mut peer = DigestPeer::default();
+    let now = Instant::now();
+    assert!(peer.request([1; 32], [2; 32], now));
+    assert!(!peer.request([1; 32], [2; 32], now + RESYNC));
+    assert!(peer.request([1; 32], [2; 32], now + RESYNC * 5));
+    assert!(peer.request([1; 32], [3; 32], now + RESYNC * 5));
+    assert!(peer.request([4; 32], [3; 32], now + RESYNC * 5));
+    assert!(!peer.request([3; 32], [3; 32], now + RESYNC * 5));
 }
 
 /// Order-independent summary of an id set (`SyncMsg::Digest`).
@@ -4624,6 +4787,22 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn reads_057_photo_and_removal_without_message_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, _rx) = Node::open(dir.path(), "test", &Opts::default())
+            .await
+            .unwrap();
+        let id = node.device_id();
+        let key = format!("profile-photo:{}", hex(&id));
+        for (ts, data) in [(7u64, Some(vec![1u8, 2, 3])), (8, None)] {
+            let raw = postcard::to_allocvec(&(ts, [0u8; 32], data.clone())).unwrap();
+            node.st.lock().unwrap().store.set_meta(&key, &raw).unwrap();
+            assert_eq!(node.cached_profile_photos(&[id])[&id], (ts, data));
+        }
+        node.close().await;
+    }
+
+    #[tokio::test]
     async fn incompatible_record_does_not_hide_history_or_profiles() {
         let dir = tempfile::tempdir().unwrap();
         let (node, _rx) = Node::open(&dir.path().join("n"), "pa", &Opts::default())
@@ -4631,6 +4810,12 @@ mod tests {
             .unwrap();
         node.create_space().unwrap();
         node.set_profile("Alice", "", 0).unwrap();
+        assert_eq!(
+            Node::saved_profile_name(&dir.path().join("n"), "pa")
+                .unwrap()
+                .as_deref(),
+            Some("Alice")
+        );
         let msg = node.send_text(&None, "before", None).unwrap();
         let mut bytes = postcard::to_allocvec(&msg).unwrap();
         let body = postcard::to_allocvec(&msg.body).unwrap();

@@ -192,8 +192,12 @@ pub fn wait_microphone(stop: &std::sync::atomic::AtomicBool) -> anyhow::Result<(
         }
     }
 }
+pub enum PhotoTarget {
+    Wallpaper(bool),
+    Avatar,
+}
 struct Pending {
-    wallpaper: Option<bool>,
+    wallpaper: Option<PhotoTarget>,
     archive: Option<Pick>,
     token: i64,
     tx: UnboundedSender<Action>,
@@ -211,7 +215,7 @@ pub fn save(tx: UnboundedSender<Action>, id: Id) -> Result<(), String> {
 pub fn archive(tx: UnboundedSender<Action>, pick: Pick) -> Result<(), String> {
     choose(tx, None, None, Some(pick), None)
 }
-pub fn wallpaper(tx: UnboundedSender<Action>, light: bool) -> Result<(), String> {
+pub fn pick_photo(tx: UnboundedSender<Action>, light: PhotoTarget) -> Result<(), String> {
     choose(tx, None, None, None, Some(light))
 }
 fn choose(
@@ -219,7 +223,7 @@ fn choose(
     chat: Chat,
     save: Option<Id>,
     archive: Option<Pick>,
-    wallpaper: Option<bool>,
+    wallpaper: Option<PhotoTarget>,
 ) -> Result<(), String> {
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut p = PENDING.lock().unwrap();
@@ -292,9 +296,12 @@ pub extern "system" fn Java_org_mycel_app_NativeActivity_document(
         if s.is_empty() {
             return;
         }
-        if let Some(light) = p.wallpaper {
+        if let Some(target) = p.wallpaper {
             if p.tx
-                .send(Action::Wallpaper(s.clone().into(), light))
+                .send(match target {
+                    PhotoTarget::Avatar => Action::Avatar(Some(s.clone().into())),
+                    PhotoTarget::Wallpaper(light) => Action::Wallpaper(s.clone().into(), light),
+                })
                 .is_err()
             {
                 let _ = std::fs::remove_file(s);

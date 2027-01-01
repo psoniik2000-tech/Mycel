@@ -347,8 +347,8 @@ impl Sound {
                 CallPeerState::Waiting => (GOLD, "Ожидание ответа…".into()),
                 CallPeerState::Declined => (DIM, "Вызов отклонён".into()),
                 CallPeerState::Left => (DIM, "Собеседник вышел".into()),
-                CallPeerState::Joined if seconds >= 8 => {
-                    (Color32::LIGHT_RED, "Нет голосового маршрута".into())
+                CallPeerState::Joined if seconds >= 15 => {
+                    (Color32::LIGHT_RED, "Голос не подключён".into())
                 }
                 CallPeerState::Joined if l.connected.is_some() => {
                     (GOLD, "Восстановление связи…".into())
@@ -554,6 +554,8 @@ pub struct App {
     find: search::Search,
     drafts: HashMap<Chat, Draft>,
     profile: String,
+    account_names: HashMap<String, String>,
+    names_rx: Option<tokio::sync::oneshot::Receiver<HashMap<String, String>>>,
     link: String,
     sound: Sound,
     focus: bool,
@@ -621,6 +623,8 @@ impl App {
             find: Default::default(),
             drafts: Default::default(),
             profile: String::new(),
+            account_names: Default::default(),
+            names_rx: None,
             link: String::new(),
             sound: Default::default(),
             focus: false,
@@ -633,6 +637,17 @@ impl App {
             last_read: None,
         };
         a.reload();
+        if !a.list.spaces.is_empty() {
+            let root = a.root.clone();
+            let list = a.list.spaces.clone();
+            let ctx = ctx.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            a.names_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(legacy::account_names(&root, &list));
+                ctx.request_repaint();
+            });
+        }
         if a.id.is_some() {
             a.login(ctx)
         }
@@ -778,6 +793,18 @@ impl App {
         }
     }
     fn poll_updates(&mut self, ctx: &Context) {
+        if let Some(rx) = &mut self.names_rx {
+            match rx.try_recv() {
+                Ok(names) => {
+                    for (id, name) in names {
+                        self.account_names.entry(id).or_insert(name);
+                    }
+                    self.names_rx = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => self.names_rx = None,
+                Err(_) => {}
+            }
+        }
         while let Ok(u) = self.rx.try_recv() {
             match u {
                 Update::Open(n) => {
@@ -990,6 +1017,14 @@ impl App {
                         self.tools.look = Some(look.clone());
                     }
 
+                    if let Some(id) = &self.id
+                        && i.name == "Личные чаты"
+                        && !i.profile.trim().is_empty()
+                        && i.profile != short(&i.me)
+                        && self.account_names.get(id) != Some(&i.profile)
+                    {
+                        self.account_names.insert(id.clone(), i.profile.clone());
+                    }
                     if self.profile.is_empty() {
                         self.profile = i.profile.clone();
                         if let Some((avatar, color)) = i.avatars.get(&i.me) {
@@ -1586,7 +1621,7 @@ impl App {
                         } else if l.peer == CallPeerState::Declined {
                             "Вызов отклонён"
                         } else if self.sound.bars() == 0 {
-                            "⚠  Нет голосового маршрута"
+                            "⚠  Голос не подключён"
                         } else if l.stats.is_empty() {
                             "Подключение голоса…"
                         } else {
@@ -1716,6 +1751,7 @@ impl App {
         });
     }
     fn face(&self, p: &Painter, c: Pos2, r: f32, name: &str, id: Chat, online: bool) {
+        let id = id.map(|k| self.inbox.accounts.get(&k).copied().unwrap_or(k));
         if let Some((_, Some(photo))) = id.and_then(|k| self.photos.get(&k)) {
             p.image(
                 photo.id(),
@@ -2223,7 +2259,7 @@ impl App {
                 self.selected = None;
                 self.sound.expanded = false;
             }
-            let (a, _) = ui.allocate_exact_size(vec2(43., 44.), Sense::hover());
+            let (a, photo) = ui.allocate_exact_size(vec2(43., 44.), Sense::click());
             self.face(
                 ui.painter(),
                 a.center(),
@@ -2259,9 +2295,10 @@ impl App {
                             .sense(Sense::click()),
                     )
                     .on_hover_text(&r.title);
-                if title.clicked()
-                    || ui
-                        .interact(a, ui.id().with("header-avatar"), Sense::click())
+                if title.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                    || photo
+                        .on_hover_text("Открыть профиль")
+                        .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                 {
                     if let Some(id) = r.chat {
@@ -2459,7 +2496,11 @@ impl App {
                     let bubble = ui.push_id(m.id, |ui| {
                         ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                             let available = ui.available_width() - 12.;
-                            let mut w = (available * 0.8).min(560.);
+                            let mut w = if m.call.is_some() {
+                                available.min(298.)
+                            } else {
+                                (available * 0.8).min(560.)
+                            };
                             let simple = m.attachment.is_none()
                                 && m.sticker.is_none()
                                 && m.link.is_none()
@@ -2513,16 +2554,26 @@ impl App {
                                 .show(ui, |ui| {
                                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                         ui.set_max_width((w - 22.).max(60.));
-                                        if m.mine {
+                                        if m.mine || m.call.is_some() {
                                             ui.set_min_width((w - 22.).max(60.));
                                         }
                                         ui.spacing_mut().item_spacing.y = 1.;
                                         if !m.mine && r.chat.is_none() {
-                                            ui.label(
-                                                RichText::new(&m.author)
-                                                    .strong()
-                                                    .color(self.colors.label),
-                                            );
+                                            if ui
+                                                .add(
+                                                    Label::new(
+                                                        RichText::new(&m.author)
+                                                            .strong()
+                                                            .color(self.colors.label),
+                                                    )
+                                                    .sense(Sense::click())
+                                                    .selectable(false),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                self.tools.contact = Some(m.author_id);
+                                            }
                                         }
                                         self.message_body(ui, m, r);
                                         if !m.options.is_empty() {
@@ -2592,7 +2643,7 @@ impl App {
                                                     self.colors.muted
                                                 },
                                             ));
-                                            if m.mine {
+                                            if m.mine && m.call.is_none() {
                                                 let (mark, _) = ui.allocate_exact_size(
                                                     vec2(17., 14.),
                                                     Sense::hover(),
@@ -2706,8 +2757,6 @@ impl App {
                 if icon_button(ui, "smile", "Эмодзи и стикеры", false, bg, 38.) {
                     self.extras.picker = !self.extras.picker;
                 }
-                let request_keyboard = keyboard_button
-                    && icon_button(ui, "keyboard", "Открыть клавиатуру", false, bg, 38.);
                 let input = ui
                     .allocate_ui_with_layout(
                         vec2(width, field_height),
@@ -2742,6 +2791,8 @@ impl App {
                         },
                     )
                     .inner;
+                let request_keyboard = keyboard_button
+                    && icon_button(ui, "keyboard", "Открыть клавиатуру", false, bg, 38.);
                 // Include the padding above and below a single-line draft in its tap target.
                 let tap_field = keyboard_button
                     && ui.input(|i| {
@@ -3742,7 +3793,7 @@ async fn phone_and_desktop_show_rejoin_without_ringing() {
     });
     assert_eq!(app.sound.status().1, "Ожидание ответа…");
     app.sound.live.as_mut().unwrap().peer = CallPeerState::Joined;
-    assert_eq!(app.sound.status().1, "Нет голосового маршрута");
+    assert_eq!(app.sound.status().1, "Голос не подключён");
     app.sound.live.as_mut().unwrap().peer = CallPeerState::Left;
     assert_eq!(app.sound.status().1, "Собеседник вышел");
     for size in [vec2(1100., 703.), vec2(820., 475.), vec2(1280., 720.)] {

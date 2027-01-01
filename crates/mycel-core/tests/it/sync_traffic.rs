@@ -89,6 +89,16 @@ async fn idle_group_with_disconnected_peers() {
         sent < 1024 * 1024,
         "idle QUIC usage unexpectedly high: {sent}"
     );
+    // The first window includes force-sync and the lost-link reconnect. Check
+    // steady-state separately so that a permanent retry loop cannot pass.
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    let steady = a.net_info();
+    let delta = steady.sent_bytes - after.sent_bytes;
+    eprintln!(
+        "steady 65s: quic_tx={delta} quic_rx={}",
+        steady.received_bytes - after.received_bytes
+    );
+    assert!(delta < 64 * 1024, "persistent idle retries: {delta} bytes");
     peers[0].0.close().await;
     a.close().await;
 }

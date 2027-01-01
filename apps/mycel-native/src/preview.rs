@@ -23,6 +23,7 @@ const SHOTS: &[(&str, f32, f32)] = &[
     ("emoji", 360., 738.),
     ("draft", 360., 532.),
     ("chat-phone", 320., 591.),
+    ("call-history", 360., 720.),
     ("light", 1100., 703.),
     ("settings", 1100., 703.),
     ("lobby", 392., 796.),
@@ -38,6 +39,7 @@ const SHOTS: &[(&str, f32, f32)] = &[
     ("search", 360., 540.),
     ("short", 360., 354.),
     ("look-phone", 360., 738.),
+    ("threshold", 360., 568.),
     ("voice-small", 360., 716.),
     ("voice-pc", 1160., 810.),
     ("traffic", 392., 740.),
@@ -101,6 +103,9 @@ impl eframe::App for Preview {
             app.tab = Tab::Chats;
             app.files.close_viewer();
             app.tools.contact = name.starts_with("reference-contact").then_some([3; 32]);
+            if let Some(id) = app.tools.contact {
+                app.preview_handle(id, "anna_smirnova");
+            }
             app.tools.row_menu = None;
             app.tools.message_menu = None;
             app.folders.open = false;
@@ -121,6 +126,16 @@ impl eframe::App for Preview {
             app.find.clear();
             app.page = None;
             app.extras.picker = name == "emoji";
+            if name == "call-history" {
+                app.selected = Some(Some([3; 32]));
+                let messages = &mut Arc::get_mut(&mut app.inbox).unwrap().rows[1].messages;
+                messages[0].call = Some([1; 16]);
+                messages[0].text = "Пропущенный вызов".into();
+                messages[1].call = Some([2; 16]);
+                messages[1].text = "Голосовой звонок  ·  06:12".into();
+                messages[2].text =
+                    "Ссылка https://github.com/psoniik2000-tech/Mycel/releases/tag/v0.8.3".into();
+            }
             if name == "draft" {
                 app.drafts.entry(Some([2; 32])).or_default().text = "Первая строка\nВторая строка и ещё несколько слов, чтобы проверить перенос\nГотово".into();
             } else if matches!(name, "thread" | "chat-phone") {
@@ -330,7 +345,21 @@ impl eframe::App for Preview {
         if matches!(name, "settings-pc" | "settings") {
             app.selected = Some(Some([3; 32]));
         }
-        app.draw(ctx);
+        if name == "threshold" {
+            let state = Arc::new(voice::State::default());
+            state.gate_power.store(0.0001_f32.to_bits(), Relaxed);
+            app.sound.test = Some(voice::Test {
+                state,
+                input: true,
+                done: Default::default(),
+            });
+            CentralPanel::default()
+                .frame(Frame::new().fill(app.colors.panel).inner_margin(16))
+                .show(ctx, |ui| app.sound.voice_parameters(ui));
+            app.sound.test = None;
+        } else {
+            app.draw(ctx);
+        }
         self.frames += 1;
         if self.frames == 18 {
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
@@ -413,6 +442,7 @@ async fn render_fixture() {
                         media: None,
                         id: [i as u8 * 10 + j as u8; 32],
                         author: name.to_string(),
+                        author_id: id,
                         mine: j % 2 == 1,
                         ts: now() - (6 - j as u64) * 60500,
                         text: text.into(),

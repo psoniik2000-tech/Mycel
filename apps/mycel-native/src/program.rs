@@ -387,16 +387,16 @@ fn update_accepts_only_native_release_with_digest() {
 #[test]
 fn native_upgrade_from_previous_versions_on_both_platforms() {
     for (android, suffix) in [(true, "arm64-v8a.apk"), (false, "x64-setup.exe")] {
-        let name = format!("Mycel-Native_0.8.2_{suffix}");
-        let mut doc = serde_json::json!({"tag_name":"v0.8.2","assets":[{"name":name,"browser_download_url":format!("{DOWNLOADS}/v0.8.2/{name}"),"digest":format!("sha256:{:x}",Sha256::digest(b"abc")),"size":3}]});
+        let name = format!("Mycel-Native_0.8.3_{suffix}");
+        let mut doc = serde_json::json!({"tag_name":"v0.8.3","assets":[{"name":name,"browser_download_url":format!("{DOWNLOADS}/v0.8.3/{name}"),"digest":format!("sha256:{:x}",Sha256::digest(b"abc")),"size":3}]});
         let data = doc.to_string();
-        for previous in ["0.8.0", "0.8.1"] {
+        for previous in ["0.8.0", "0.8.1", "0.8.2"] {
             assert_eq!(
                 release(&data, previous, android).unwrap().unwrap().name,
                 name
             );
         }
-        assert!(release(&data, "0.8.2", android).unwrap().is_none());
+        assert!(release(&data, "0.8.3", android).unwrap().is_none());
         assert!(release(&data, "0.8.0", !android).unwrap().is_none());
         doc["draft"] = true.into();
         assert!(

@@ -311,6 +311,7 @@ pub struct Message {
     pub media: Option<Media>,
     pub id: EventId,
     pub author: String,
+    pub author_id: Id,
     pub mine: bool,
     pub ts: u64,
     pub text: String,
@@ -393,7 +394,13 @@ pub fn inbox(n: &Node, s: &Space, readonly: bool) -> Result<Inbox> {
     people.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
     people.dedup();
     let mut rows = vec![];
-    let mut photos = HashMap::<Id, (u64, Option<Vec<u8>>)>::new();
+    let mut devices = n.devices();
+    devices.extend(profiles.keys().chain(members.iter()).copied());
+    devices.extend(people.iter().map(|(id, _)| *id));
+    devices.push(me);
+    devices.sort_unstable();
+    devices.dedup();
+    let mut photos = n.cached_profile_photos(&devices);
     let mut accounts = HashMap::new();
     for chat in std::iter::once(None).chain(n.dms()?.into_iter().map(Some)) {
         let key = chat.as_ref().map(short).unwrap_or_default();
@@ -431,7 +438,7 @@ pub fn inbox(n: &Node, s: &Space, readonly: bool) -> Result<Inbox> {
                     && image.as_ref().is_none_or(|b| b.len() <= 256 * 1024)
                 {
                     let entry = photos.entry(n.account_of(&e.author_device)).or_default();
-                    if *changed_ms > entry.0 {
+                    if *changed_ms > entry.0 || (*changed_ms == entry.0 && image.is_none()) {
                         *entry = (*changed_ms, image.clone());
                     }
                 }
@@ -548,14 +555,15 @@ pub fn inbox(n: &Node, s: &Space, readonly: bool) -> Result<Inbox> {
                     albums.insert(e.author_device, (group, head));
                 }
             }
+            let author_id = *accounts
+                .entry(e.author_device)
+                .or_insert_with(|| n.account_of(&e.author_device));
             messages.push(Message {
                 media,
                 id: e.id,
                 author: label(&e.author_device),
-                mine: *accounts
-                    .entry(e.author_device)
-                    .or_insert_with(|| n.account_of(&e.author_device))
-                    == me,
+                author_id,
+                mine: author_id == me,
                 ts: e.timestamp_ms,
                 text,
                 status: *statuses.get(&e.id).unwrap_or(&0),
@@ -761,6 +769,7 @@ pub enum Action {
     Pin(Chat, bool),
     Archive(Chat, bool),
     Profile(String, String, u8),
+    Avatar(Option<PathBuf>),
     Account(account::Directory, account::Command),
     Network(account::Network, bool),
     #[cfg(windows)]
@@ -1048,6 +1057,35 @@ impl Session {
                 n.open_dm(d)?;
                 self.restore_contact(d)?;
                 p.send(Update::Select(Some(d)));
+            }
+            Avatar(path) => {
+                let image = if let Some(path) = path {
+                    Some(
+                        tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                            use std::io::Read;
+                            #[cfg(target_os = "android")]
+                            let _cleanup = tempfile::TempPath::try_from_path(path.clone())?;
+                            let mut raw = Vec::new();
+                            fs::File::open(path)?
+                                .take(mycel_media::MAX_AVATAR_INPUT as u64 + 1)
+                                .read_to_end(&mut raw)?;
+                            mycel_media::avatar_thumb(&raw)
+                        })
+                        .await??,
+                    )
+                } else {
+                    None
+                };
+                let removed = image.is_none();
+                n.set_profile_photo(image)?;
+                p.send(Update::Info(
+                    if removed {
+                        "Фото удалено"
+                    } else {
+                        "Фото профиля обновлено"
+                    }
+                    .into(),
+                ));
             }
             Profile(t, avatar, color) => {
                 ensure!(!t.trim().is_empty(), "Введите имя");
@@ -1426,7 +1464,7 @@ pub async fn serve(login: Login, p: Pipe, mut actions: UnboundedReceiver<Action>
                     visible = *on;
                     if visible{last_net=Instant::now()-Duration::from_secs(10);}
                 }
-                let file=matches!(a,Action::Records(archive::Job::Write(..)|archive::Job::Upload(_))|Action::Group(..)|Action::Join(..)|Action::Account(..)|Action::Speech(_)|Action::Download(..)|Action::Upload(..)|Action::Wallpaper(..)|Action::Load(..)|Action::Note(..)|Action::Sync|Action::Invite(_)|Action::DeviceInvite|Action::Unlink(_));
+                let file=matches!(a,Action::Records(archive::Job::Write(..)|archive::Job::Upload(_))|Action::Group(..)|Action::Join(..)|Action::Account(..)|Action::Speech(_)|Action::Download(..)|Action::Upload(..)|Action::Avatar(..)|Action::Wallpaper(..)|Action::Load(..)|Action::Note(..)|Action::Sync|Action::Invite(_)|Action::DeviceInvite|Action::Unlink(_));
                 #[cfg(target_os="android")]
                 let file=file||matches!(a,Action::Export(..));
                 if file{
@@ -1660,6 +1698,18 @@ async fn real_nodes_decline_join_leave_and_redial() {
         ctx: Default::default(),
     };
     timeout(Duration::from_secs(30), async {
+        let photo = mycel_media::avatar_thumb(include_bytes!("../../mycel-app/src-tauri/icons/StoreLogo.png")).unwrap();
+        for image in [Some(photo), None] {
+            a.set_profile_photo(image.clone()).unwrap();
+            loop {
+                let event = b.events.recv().await.unwrap();
+                if let Body::ProfilePhoto {image: received,..} = event.body {
+                    assert_eq!(received,image);
+                    assert_eq!(node.cached_profile_photos(&[a.device_id()])[&a.account()].1,image);
+                    break;
+                }
+            }
+        }
         for i in 0..2 {
             let (id, _) = a.call_offer(&None, false).unwrap();
             let offer = loop {

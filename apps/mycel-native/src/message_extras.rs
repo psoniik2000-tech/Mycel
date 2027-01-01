@@ -146,7 +146,7 @@ impl App {
         let mut open = true;
         let mut choice = None;
         let anchor = self.extras.anchor;
-        let w = (ctx.screen_rect().right() - anchor.x - 8.).clamp(150., 352.);
+        let w = (ctx.screen_rect().right() - anchor.x - 8.).clamp(150., 500.);
         let panel = Area::new(egui::Id::new("picker"))
             .order(Order::Foreground)
             .movable(false)
@@ -291,8 +291,43 @@ impl App {
                 .lobby
                 .as_ref()
                 .is_some_and(|l| l.id == call && l.until > now());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&m.text).strong());
+            let missed = m.text.starts_with("Пропущенный");
+            let ink = if missed {
+                Color32::from_rgb(240, 98, 97)
+            } else if ongoing {
+                GREEN
+            } else {
+                self.colors.text
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(34.), Sense::hover());
+                ui.painter()
+                    .circle_filled(icon.center(), 17., ink.gamma_multiply(0.13));
+                theme::glyph(
+                    ui.painter(),
+                    icon.center(),
+                    if m.video_call { "camera" } else { "phone" },
+                    18.,
+                    ink,
+                );
+                let width = (ui.available_width() - 62.).max(60.);
+                ui.allocate_ui_with_layout(vec2(width, 38.), Layout::top_down(Align::Min), |ui| {
+                    ui.set_min_width(width);
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    let (title, duration) = m.text.split_once("  ·  ").unwrap_or((&m.text, ""));
+                    ui.label(RichText::new(title).font(theme::medium(14.)).color(ink));
+                    let direction = if m.mine {
+                        "Исходящий"
+                    } else {
+                        "Входящий"
+                    };
+                    ui.small(if duration.is_empty() {
+                        direction.to_owned()
+                    } else {
+                        format!("{direction} · {duration}")
+                    });
+                });
                 if !r.readonly && self.sound.live.is_none() && self.sound.incoming.is_none() {
                     if ongoing {
                         if btn(ui, "Войти", BLUE) {
@@ -304,7 +339,11 @@ impl App {
                             if m.video_call { "camera" } else { "phone" },
                             "Перезвонить",
                             false,
-                            self.colors.field,
+                            if m.mine {
+                                self.colors.mine
+                            } else {
+                                self.colors.theirs
+                            },
                             32.,
                         )
                     {
@@ -313,9 +352,44 @@ impl App {
                 }
             });
         } else {
-            self.extras
-                .emoji
-                .message(ui, &m.text, self.appearance.size as f32);
+            let size = self.appearance.size as f32;
+            if m.text.contains("https://") || m.text.contains("http://") {
+                for line in m.text.split('\n') {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        for part in line.split_inclusive(char::is_whitespace) {
+                            let word = part.trim_end();
+                            let url = word.trim_end_matches(['.', ',', ')', '!', '?', ';']);
+                            if web_url(url) {
+                                if ui
+                                    .add(
+                                        Label::new(
+                                            RichText::new(url)
+                                                .size(size)
+                                                .underline()
+                                                .color(self.colors.text),
+                                        )
+                                        .sense(Sense::click())
+                                        .selectable(false)
+                                        .wrap(),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.open_web(ui.ctx(), url);
+                                }
+                                if part.len() > url.len() {
+                                    ui.label(RichText::new(&part[url.len()..]).size(size));
+                                }
+                            } else {
+                                self.extras.emoji.message(ui, part, size);
+                            }
+                        }
+                    });
+                }
+            } else {
+                self.extras.emoji.message(ui, &m.text, size);
+            }
             for word in m
                 .text
                 .split_whitespace()
@@ -337,7 +411,10 @@ impl App {
                         .ok()
                         .and_then(|u| u.host_str().map(str::to_owned))
                         .unwrap_or_default();
-                    if let Some(link) = m.link.as_ref().filter(|l| l.url == url) {
+                    let Some(link) = m.link.as_ref().filter(|l| l.url == url) else {
+                        continue;
+                    };
+                    let preview = ui.vertical(|ui| {
                         if let Some(bytes) = &link.image {
                             if self.extras.previews.len() >= 32
                                 && !self.extras.previews.contains_key(&m.id)
@@ -360,8 +437,15 @@ impl App {
                         if !link.desc.is_empty() {
                             ui.small(&link.desc);
                         }
-                    }
-                    if ui.link(host).on_hover_text(url).clicked() {
+                        ui.label(RichText::new(host).color(self.colors.label));
+                    });
+                    if preview
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(url)
+                        .clicked()
+                    {
                         self.open_web(ui.ctx(), url);
                     }
                 }

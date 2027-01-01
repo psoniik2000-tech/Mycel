@@ -181,7 +181,7 @@ fn key_label(code: u8) -> String {
     }
 }
 impl Sound {
-    fn voice_parameters(&mut self, ui: &mut Ui) {
+    pub(super) fn voice_parameters(&mut self, ui: &mut Ui) {
         use voice::Noise;
         let v = &mut self.tuning;
         let prev = *v;
@@ -215,8 +215,67 @@ impl Sound {
             }
             ui.small("В звонке можно удерживать кнопку «Говорить».");
         } else {
-            ui.label("Порог активации");
-            ui.add(Slider::new(&mut v.threshold, -100..=0).suffix(" дБ"));
+            let meter = self
+                .audio
+                .as_ref()
+                .filter(|_| self.live.is_some())
+                .map(|a| a.state.meter_db())
+                .or_else(|| {
+                    self.test
+                        .as_ref()
+                        .filter(|t| t.input && !t.done.load(Relaxed))
+                        .map(|t| t.state.meter_db())
+                });
+            ui.horizontal(|ui| {
+                ui.label("Порог активации");
+                if let Some(db) = meter {
+                    ui.weak(format!("Сигнал {db:.0} дБ"));
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                }
+            });
+            ui.horizontal(|ui| {
+                let slider = ui.add(Slider::new(&mut v.threshold, -100..=0).show_value(false));
+                if let Some(db) = meter {
+                    let r = slider.rect;
+                    let radius = r.height() * 0.5;
+                    let x = |db: f32| {
+                        egui::lerp(r.left() + radius..=r.right() - radius, (db + 100.) / 100.)
+                    };
+                    let knob = x(v.threshold as f32);
+                    let color = if db >= v.threshold as f32 {
+                        GREEN
+                    } else {
+                        Color32::from_rgb(231, 163, 61)
+                    };
+                    for (left, right) in
+                        [(r.left(), x(db).min(knob - radius)), (knob + radius, x(db))]
+                    {
+                        if right > left && db > -100. {
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    pos2(left, r.center().y - 3.),
+                                    pos2(right, r.center().y + 3.),
+                                ),
+                                3,
+                                color,
+                            );
+                        }
+                    }
+                }
+                ui.add(
+                    DragValue::new(&mut v.threshold)
+                        .range(-100..=0)
+                        .suffix(" дБ"),
+                );
+            });
+            if meter.is_none()
+                && self.live.is_none()
+                && self.incoming.is_none()
+                && self.test.as_ref().is_none_or(|t| t.done.load(Relaxed))
+                && ui.link("Проверить порог · 8 сек").clicked()
+            {
+                self.test = Some(voice::Test::start(ui.ctx(), self.mic.clone(), true, *v));
+            }
         }
         ui.label("Шумоподавление");
         ui.horizontal_wrapped(|ui| {
@@ -228,6 +287,7 @@ impl Sound {
         });
         ui.checkbox(&mut v.echo, "Подавлять эхо");
         ui.checkbox(&mut v.auto, "Автоусиление микрофона");
+        ui.spacing_mut().slider_width = (ui.available_width() - 112.).clamp(80., 270.);
         ui.label("Битрейт Opus");
         ui.add(Slider::new(&mut v.kbps, 16..=128).suffix(" кбит/с"));
         if ui.button("Вернуть параметры голоса по умолчанию").clicked()
@@ -244,6 +304,9 @@ impl Sound {
             }
         }
         if prev != *v {
+            if let Some(t) = &self.test {
+                *t.state.tuning.lock().unwrap() = *v;
+            }
             self.tuning_dirty = true;
         }
     }

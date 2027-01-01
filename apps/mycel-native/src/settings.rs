@@ -85,12 +85,13 @@ impl App {
                 ui.painter()
                     .rect_filled(r, 12, c.panel.lerp_to_gamma(c.text, 0.08));
             }
-            theme::glyph(
+            self.face(
                 ui.painter(),
                 r.left_center() + vec2(28., 0.),
-                "circle-user-round",
-                36.,
-                c.accent,
+                20.,
+                &self.inbox.profile,
+                Some(self.inbox.me),
+                false,
             );
             theme::glyph(
                 ui.painter(),
@@ -135,7 +136,10 @@ impl App {
                 let label = if space.archive_only {
                     "Копия переписки".into()
                 } else {
-                    format!("Аккаунт {}", i + 1)
+                    self.account_names
+                        .get(&space.id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Аккаунт {}", i + 1))
                 };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 11.;
@@ -162,11 +166,14 @@ impl App {
                         17.,
                         ink,
                     );
-                    p.text(
-                        r.left_center() + vec2(42., 0.),
-                        Align2::LEFT_CENTER,
-                        &label,
-                        theme::medium(15.),
+                    let mut job =
+                        egui::text::LayoutJob::simple_singleline(label, theme::medium(15.), ink);
+                    job.wrap =
+                        egui::text::TextWrapping::truncate_at_width((r.width() - 54.).max(1.));
+                    let galley = p.layout_job(job);
+                    p.galley(
+                        r.left_center() + vec2(42., -galley.size().y * 0.5),
+                        galley,
                         ink,
                     );
                     if !active && res.on_hover_text(space_label(&self.list, space)).clicked() {
@@ -391,7 +398,10 @@ impl App {
                 self.send(Action::Wallpaper(path, light));
             }
             #[cfg(target_os = "android")]
-            if let Err(e) = crate::android::wallpaper(self.tx.clone(), light) {
+            if let Err(e) = crate::android::pick_photo(
+                self.tx.clone(),
+                crate::android::PhotoTarget::Wallpaper(light),
+            ) {
                 self.error = true;
                 self.notice = e;
             }

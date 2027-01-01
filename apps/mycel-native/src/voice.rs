@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
     thread,
@@ -98,6 +98,7 @@ pub struct State {
     pub speaking: Mutex<HashMap<Id, Instant>>,
     pub remote_mics: Mutex<HashMap<Id, (Mic, Instant)>>,
     pub level: AtomicU64,
+    pub gate_power: AtomicU32,
     pub missing_mic: AtomicBool,
     pub missing_output: AtomicBool,
     input_tick: AtomicU64,
@@ -131,6 +132,27 @@ fn remote_mic(packet: &[u8]) -> Option<Mic> {
         None
     }
 }
+impl State {
+    fn meter(&self, samples: &[f32]) {
+        let power = samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32;
+        self.gate_power.store(power.to_bits(), Relaxed);
+    }
+    pub fn meter_db(&self) -> f32 {
+        let power = f32::from_bits(self.gate_power.load(Relaxed));
+        (10. * power.max(1e-10).log10()).clamp(-100., 0.)
+    }
+}
+
+#[test]
+fn meter_sees_quiet_sound_before_gate() {
+    let s = State::default();
+    assert_eq!(s.meter_db(), -100.);
+    s.meter(&[0.001; 960]);
+    assert!((s.meter_db() + 60.).abs() < 0.01);
+    s.meter(&[0.1; 960]);
+    assert!((s.meter_db() + 20.).abs() < 0.01);
+}
+
 fn level(samples: &[f32]) -> u64 {
     let v = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32).sqrt();
     (v * 1000.).min(1000.) as u64
@@ -360,6 +382,7 @@ impl Test {
         }
         let ctx = ctx.clone();
         let state = Arc::new(State::default());
+        *state.tuning.lock().unwrap() = tuning;
         let done = Arc::new(AtomicBool::new(false));
         let this = Self {
             state: state.clone(),
@@ -380,13 +403,15 @@ impl Test {
                         let mut frame = rx
                             .recv_timeout(Duration::from_millis(600))
                             .context("Нет сигнала микрофона")?;
+                        let current = *state.tuning.lock().unwrap();
                         fx.process(
                             Tuning {
                                 echo: false,
-                                ..tuning
+                                ..current
                             },
                             &mut frame,
                         )?;
+                        state.meter(&frame);
                         state.level.store(level(&frame), Relaxed);
                         if last_update.elapsed() >= Duration::from_millis(60) {
                             ctx.request_repaint();
@@ -572,6 +597,7 @@ impl Audio {
                     }
                     if microphone.is_none() && !ring {
                         s.missing_mic.store(true, Relaxed);
+                        s.gate_power.store(0, Relaxed);
                         s.level.store(0, Relaxed);
                     }
                     let mut current = s.error.lock().unwrap();
@@ -594,9 +620,13 @@ impl Audio {
                 if let Ok(frame) = &pcm {
                     s.level.store(level(frame), Relaxed);
                 } else if s.muted.load(Relaxed) {
+                    s.gate_power.store(0, Relaxed);
                     s.level.store(0, Relaxed);
                 }
                 if !node.call_media_ready(*id) {
+                    if let Ok(frame) = &pcm {
+                        s.meter(frame);
+                    }
                     if connected {
                         connected = false;
                         s.echo.store(false, Relaxed);
@@ -661,6 +691,7 @@ impl Audio {
                         let _ = node.call_send_if(*id, AUDIO, &mic_packet(mic));
                         sent_mic = Some((mic, Instant::now()));
                     }
+                    s.gate_power.store(0, Relaxed);
                     s.level.store(0, Relaxed);
                 } else if !was_closed && let Ok(mut pcm) = pcm {
                     sent_mic = None;
@@ -683,6 +714,7 @@ impl Audio {
                         pcm.iter_mut()
                             .for_each(|x| *x = (*x * (tuning.input as f32 / 100.)).clamp(-1., 1.));
                     }
+                    s.meter(&pcm);
                     processing.gate(tuning, &mut pcm);
                     let amplitude = level(&pcm);
                     s.level.store(amplitude, Relaxed);

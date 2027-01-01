@@ -47,6 +47,34 @@ impl Store {
         Ok(Self { db })
     }
 
+    /// Read an existing profile without running migrations or starting a node.
+    pub fn open_read_only(dir: &Path, password: &str) -> Result<Self> {
+        let db = Connection::open_with_flags(
+            dir.join("mycel.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        anyhow::ensure!(dir.join("salt").is_file(), "missing salt");
+        let hex = derive(dir, password)?;
+        db.pragma_update(None, "key", format!("x'{hex}'"))?;
+        Ok(Self { db })
+    }
+
+    pub fn latest_matching<T>(
+        &self,
+        mut select: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Result<Option<T>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT data FROM events ORDER BY ts DESC, lamport DESC, id DESC")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(value) = select(row.get_ref(0)?.as_blob()?) {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
     /// Re-encrypts the database under a new password (the salt stays).
     pub fn rekey(&self, dir: &Path, password: &str) -> Result<()> {
         self.db
