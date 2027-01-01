@@ -40,15 +40,33 @@ class NativeActivity : GameActivity() {
         return runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }.isSuccess
     }
     private external fun back()
+    private external fun imeVisible(visible: Boolean)
+    // Route hardware and three-button Back through the same callback as gestures
+    // before GameActivity can forward the key to its native input queue.
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode != android.view.KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
+        if (event.action == android.view.KeyEvent.ACTION_UP && !event.isCanceled) {
+            onBackPressedDispatcher.onBackPressed()
+        }
+        return true
+    }
     fun backgroundWindow() = runOnUiThread { moveTaskToBack(true) }
     override fun onCreate(state: android.os.Bundle?) {
         super.onCreate(state)
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = back()
+            override fun handleOnBackPressed() {
+                val decor = window.decorView
+                if (ViewCompat.getRootWindowInsets(decor)?.isVisible(Type.ime()) == true) {
+                    WindowCompat.getInsetsController(window, decor).hide(Type.ime())
+                } else {
+                    back()
+                }
+            }
         })
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val content = findViewById<android.view.View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+            imeVisible(insets.isVisible(Type.ime()))
             val safe = insets.getInsets(Type.systemBars() or Type.displayCutout() or Type.ime())
             view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
             insets

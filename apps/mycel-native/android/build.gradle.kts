@@ -12,8 +12,8 @@ android {
         applicationId = "org.mycel.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8001
-        versionName = "0.8.1"
+        versionCode = 8002
+        versionName = "0.8.2"
         ndk { abiFilters.add("arm64-v8a") }
     }
     signingConfigs {

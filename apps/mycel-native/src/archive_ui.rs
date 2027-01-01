@@ -4,6 +4,7 @@ use archive::{Job, Outcome, PHRASE, Pick, Secret};
 #[derive(Default)]
 pub(super) struct Backup {
     pub restore: bool,
+    selected: Option<archive::ImportFile>,
     pub busy: bool,
     server: String,
     remote: bool,
@@ -12,18 +13,18 @@ pub(super) struct Backup {
     repeat: Secret,
     words: Secret,
     saved: bool,
+    has_phrase: Option<bool>,
     text_only: bool,
     all: bool,
     chat: Option<Chat>,
 }
 
 fn password(ui: &mut Ui, v: &mut Secret, hint: &str) {
-    ui.add(
+    theme::field(
+        ui,
         TextEdit::singleline(&mut **v)
-            .hint_text(hint)
-            .password(true)
-            .desired_width(f32::INFINITY)
-            .margin(Margin::symmetric(10, 9)),
+            .hint_text(RichText::new(hint).color(ui.visuals().weak_text_color()))
+            .password(true),
     );
 }
 
@@ -59,12 +60,12 @@ impl App {
         #[cfg(not(target_os = "android"))]
         {
             let dialog = rfd::FileDialog::new();
-            if let Pick::Restore(key) = pick {
+            if let Pick::Restore = pick {
                 if let Some(path) = dialog
                     .add_filter("Копии Mycel", &["mycelbak", "mycel"])
                     .pick_file()
                 {
-                    self.records(ctx, Job::Import(key, path));
+                    self.backup.selected = Some(path);
                 }
             } else if let Some(path) = dialog.set_file_name(pick.filename()).save_file() {
                 match std::fs::File::create_new(path) {
@@ -101,6 +102,8 @@ impl App {
                 }
             }
             #[cfg(target_os = "android")]
+            Ok(Outcome::Selected(path)) => self.backup.selected = Some(path),
+            #[cfg(target_os = "android")]
             Ok(Outcome::Cancelled) => {}
             Err(e) => {
                 self.notice = format!("{e:#}");
@@ -124,19 +127,47 @@ impl App {
         self.notice.clear();
     }
     pub(super) fn restore_form(&mut self, ui: &mut Ui) {
-        ui.strong("Восстановить переписку");
+        theme::section(ui, "Восстановить переписку", self.colors.muted);
         ui.weak("История откроется в отдельном архиве для чтения. Текущие переписки сохранятся.");
         if self.backup.busy {
             ui.spinner();
             ui.label("Открываем копию…");
             return;
         }
-        ui.checkbox(&mut self.backup.remote, "Восстановить текст с сервера");
+        theme::toggle(
+            ui,
+            "Восстановить текст с сервера",
+            &mut self.backup.remote,
+            self.colors,
+        );
         if self.backup.remote {
             ui.label("Сервер копии");
-            ui.add(TextEdit::singleline(&mut self.backup.server).desired_width(f32::INFINITY));
+            theme::field(ui, TextEdit::singleline(&mut self.backup.server));
         } else {
-            ui.checkbox(&mut self.backup.phrase, "По фразе из 24 слов");
+            if theme::wide_button(
+                ui,
+                if self.backup.selected.is_some() {
+                    "Выбрать другой файл"
+                } else {
+                    "Выбрать файл .mycelbak"
+                },
+            ) {
+                self.pick_archive(ui.ctx(), Pick::Restore);
+            }
+            if let Some(name) = self
+                .backup
+                .selected
+                .as_ref()
+                .and_then(|path| path.file_name())
+            {
+                ui.add(Label::new(name.to_string_lossy()).truncate());
+            }
+            theme::toggle(
+                ui,
+                "По фразе из 24 слов",
+                &mut self.backup.phrase,
+                self.colors,
+            );
         }
         let words = self.backup.remote || self.backup.phrase;
         password(
@@ -148,18 +179,9 @@ impl App {
                 "Пароль копии"
             },
         );
-        let prompt = if self.backup.remote {
-            "Получить копию"
-        } else {
-            "Выбрать файл копии"
-        };
-        if ui
-            .add_enabled(
-                !self.backup.key.is_empty(),
-                Button::new(prompt).min_size(vec2(0., 38.)),
-            )
-            .clicked()
-        {
+        let ready =
+            !self.backup.key.is_empty() && (self.backup.remote || self.backup.selected.is_some());
+        if theme::primary(ui, "Восстановить", self.colors, ready) {
             let key = if words {
                 match mycel_core::backup::phrase(&self.backup.key) {
                     Ok(v) => Secret::new(v),
@@ -174,11 +196,11 @@ impl App {
             };
             if self.backup.remote {
                 self.records(ui.ctx(), Job::Download(self.backup.server.clone(), key));
-            } else {
-                self.pick_archive(ui.ctx(), Pick::Restore(key));
+            } else if let Some(file) = self.backup.selected.clone() {
+                self.records(ui.ctx(), Job::Import(key, file));
             }
         }
-        if ui.button("Назад").clicked() {
+        if theme::wide_button(ui, "Отмена") {
             self.backup = Default::default();
         }
     }
@@ -193,34 +215,48 @@ impl App {
             ui.label("Работа с копией…");
             return;
         }
-        ui.weak("В копии сохранятся история и выбранные файлы. Ключи устройства в неё не входят.");
-        if self.list.spaces.len() > 1 {
-            ui.checkbox(
-                &mut self.backup.all,
-                "Включить другие профили с сохранённым паролем",
-            );
-        }
-        ui.checkbox(
-            &mut self.backup.text_only,
-            "Только сообщения без скачанных файлов",
-        );
-        ui.checkbox(
-            &mut self.backup.phrase,
-            "Использовать сохранённую фразу восстановления",
+        let c = self.colors;
+        theme::hint(
+            ui,
+            "Копия содержит историю и скачанные файлы. Ключи устройства в неё не входят. Для продолжения общения понадобится приглашение или привязка устройства.",
+            c,
         );
         if !self.backup.phrase {
-            password(ui, &mut self.backup.key, "Пароль копии");
-            password(ui, &mut self.backup.repeat, "Повторите пароль");
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 9.;
+                password(ui, &mut self.backup.key, "Пароль копии");
+                password(ui, &mut self.backup.repeat, "Повторите пароль");
+            });
+        }
+        let mut media = !self.backup.text_only;
+        if theme::toggle(ui, "Включить скачанные файлы", &mut media, c) {
+            self.backup.text_only = !media;
+        }
+        if self.list.spaces.len() > 1 {
+            theme::toggle(
+                ui,
+                "Включить другие профили с сохранённым паролем",
+                &mut self.backup.all,
+                c,
+            );
+        }
+        if self.backup.phrase
+            || !self.backup.words.is_empty()
+            || *self
+                .backup
+                .has_phrase
+                .get_or_insert_with(|| crate::vault::load(&self.root, PHRASE).is_some())
+        {
+            theme::toggle(
+                ui,
+                "Использовать сохранённую фразу восстановления",
+                &mut self.backup.phrase,
+                c,
+            );
         }
         let valid = self.backup.phrase
             || (!self.backup.key.is_empty() && self.backup.key == self.backup.repeat);
-        if ui
-            .add_enabled(
-                valid,
-                Button::new("Сохранить копию").min_size(vec2(0., 38.)),
-            )
-            .clicked()
-        {
+        if theme::primary(ui, "Создать копию", c, valid) {
             let key = if self.backup.phrase {
                 crate::vault::load(&self.root, PHRASE).map(Secret::new)
             } else {
@@ -240,17 +276,16 @@ impl App {
                 self.notice = "Сначала сохраните фразу восстановления".into();
             }
         }
-        if ui.button("Восстановить из копии").clicked() {
+        if theme::wide_button(ui, "Восстановить из копии") {
             self.open_restore();
             return;
         }
-        ui.separator();
-        ui.strong("Фраза восстановления");
+        theme::section(ui, "Фраза восстановления", c.muted);
         ui.weak(
             "Запишите 24 слова в безопасном месте. Для старых копий понадобится прежняя фраза.",
         );
         if self.backup.words.is_empty() {
-            if ui.button("Создать новую фразу").clicked() {
+            if theme::wide_button(ui, "Создать фразу") {
                 match mycel_core::backup::new_phrase() {
                     Ok(v) => self.backup.words = Secret::new(v),
                     Err(e) => self.records_result(Err(e)),
@@ -282,6 +317,7 @@ impl App {
                     Ok(()) => {
                         self.backup.words = Secret::default();
                         self.backup.saved = false;
+                        self.backup.has_phrase = Some(true);
                         self.backup.phrase = true;
                         self.notice = "Фраза сохранена".into();
                         self.error = false;
@@ -300,7 +336,7 @@ impl App {
         ui.collapsing("Сохранить текст на сервере",|ui|{
             ui.weak("Сохранится зашифрованная текстовая копия открытого аккаунта. Она заменит предыдущую копию на выбранном сервере для этой фразы.");
             if self.backup.server.is_empty(){self.backup.server=self.account.directory.server.split_whitespace().next().unwrap_or(account::DEFAULT_SERVER).to_owned();}
-            ui.add(TextEdit::singleline(&mut self.backup.server).desired_width(f32::INFINITY));
+            theme::field(ui,TextEdit::singleline(&mut self.backup.server));
             if ui.button("Загрузить зашифрованный текст").clicked(){
                 self.records(ui.ctx(),Job::Upload(self.backup.server.clone()));
             }

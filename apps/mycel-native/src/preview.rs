@@ -12,6 +12,12 @@ const SHOTS: &[(&str, f32, f32)] = &[
     ("call", 1100., 703.),
     ("inbox", 1100., 703.),
     ("thread", 1100., 703.),
+    ("row-menu", 392., 796.),
+    ("folders", 392., 796.),
+    ("contact", 392., 796.),
+    ("create-group", 392., 796.),
+    ("poll", 392., 796.),
+    ("chat-settings", 392., 796.),
     ("phone", 392., 796.),
     ("strip", 320., 568.),
     ("emoji", 360., 738.),
@@ -25,6 +31,7 @@ const SHOTS: &[(&str, f32, f32)] = &[
     ("lost", 1100., 703.),
     ("incoming", 365., 718.),
     ("media", 392., 796.),
+    ("photo", 392., 796.),
     ("backup", 392., 796.),
     ("contacts", 1100., 703.),
     ("small", 320., 568.),
@@ -36,8 +43,20 @@ const SHOTS: &[(&str, f32, f32)] = &[
     ("traffic", 392., 740.),
     ("call-more", 340., 566.),
     ("audio-popup", 366., 525.),
+    ("privacy", 392., 796.),
+    ("profile", 392., 796.),
+    ("login-options", 392., 796.),
+    ("notifications", 392., 796.),
     ("settings-list", 392., 796.),
     ("settings-pc", 1100., 703.),
+    ("reference-home", 1100., 703.),
+    ("reference-chat", 1100., 703.),
+    ("reference-settings", 1100., 703.),
+    ("reference-mobile", 392., 796.),
+    ("reference-message", 392., 796.),
+    ("reference-contact", 392., 796.),
+    ("reference-contact-pc", 1100., 703.),
+    ("reference-contact-small", 320., 568.),
     ("welcome", 392., 796.),
     ("login", 1100., 703.),
     ("restore", 392., 796.),
@@ -77,8 +96,27 @@ impl eframe::App for Preview {
             } else {
                 "dark amber"
             });
+            app.appearance.animations = true;
             app.selected = Some(Some([2; 32]));
             app.tab = Tab::Chats;
+            app.files.close_viewer();
+            app.tools.contact = name.starts_with("reference-contact").then_some([3; 32]);
+            app.tools.row_menu = None;
+            app.tools.message_menu = None;
+            app.folders.open = false;
+            app.groups.open = false;
+            app.show_poll = name == "poll";
+            app.tools.chat_settings = name == "chat-settings";
+            app.adding_contact = false;
+            if matches!(name, "row-menu" | "folders" | "contact" | "create-group") {
+                app.selected = None;
+                match name {
+                    "create-group" => app.group_form(""),
+                    "row-menu" => app.tools.row_menu = Some(Some([3; 32])),
+                    "folders" => app.folders.choose(None),
+                    _ => app.adding_contact = true,
+                }
+            }
             app.sound = Default::default();
             app.find.clear();
             app.page = None;
@@ -147,9 +185,105 @@ impl eframe::App for Preview {
             } else if name == "backup" {
                 app.navigate(Tab::Settings);
                 app.page = Some(Page::Backup);
+            } else if name == "photo" {
+                app.preview_photo(ctx);
             } else if name == "media" {
                 app.extras.picker = true;
+            } else if name.starts_with("reference-") {
+                if name == "reference-home" {
+                    let data = Arc::get_mut(&mut app.inbox).expect("fixture data");
+                    data.profile = "Евгений".into();
+                    data.rows.truncate(4);
+                    data.people.truncate(4);
+                    app.online.clear();
+                    for (i, (title, preview, tint, unread, minutes)) in [
+                        ("Мама", "Позвони, как будет время", 7, 2, 2),
+                        ("Анна Смирнова", "В 8 у метро", 6, 1, 5),
+                        ("Олег", "Держи", 4, 0, 100),
+                        (
+                            "Константин Константинопольский",
+                            "Созвон перенесли на четверг, в 15:00 по Москве, ссылка будет позже",
+                            2,
+                            0,
+                            3 * 1440,
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let row = &mut data.rows[i];
+                        row.title = title.into();
+                        row.unread = unread;
+                        row.muted = i == 3;
+                        row.lobby = None;
+                        let id = row.chat.unwrap();
+                        if let Some(p) = data.people.iter_mut().find(|p| p.0 == id) {
+                            p.1 = title.into();
+                        }
+                        data.avatars.insert(id, (String::new(), tint));
+                        if i == 1 {
+                            app.online.insert(
+                                id,
+                                mycel_core::Presence {
+                                    online: true,
+                                    seen: None,
+                                    link: Some(false),
+                                    hidden: false,
+                                },
+                            );
+                        }
+                        row.messages.truncate(if i == 0 { 2 } else { 1 });
+                        for (j, m) in row.messages.iter_mut().enumerate() {
+                            m.mine = false;
+                            m.text = if i == 0 && j == 0 {
+                                "Ты поел?"
+                            } else {
+                                preview
+                            }
+                            .into();
+                            m.ts = now() - (minutes + u64::from(i == 0 && j == 0)) * 60000;
+                        }
+                    }
+                }
+                if name.starts_with("reference-contact") {
+                    app.tab = Tab::People;
+                    let data = Arc::get_mut(&mut app.inbox).unwrap();
+                    data.owner = Some(data.me);
+                    data.members = data.people.iter().map(|p| p.0).collect();
+                    if name == "reference-contact" {
+                        data.people.rotate_left(1);
+                    }
+                    if name == "reference-contact-small" {
+                        app.appearance.set_look("light blue");
+                        data.people.iter_mut().find(|p| p.0 == [3; 32]).unwrap().1 =
+                            "Анна Константинопольская".into();
+                    }
+                }
+                if name == "reference-message" {
+                    let r = &app.inbox.rows[0];
+                    app.tools.message_menu = Some((r.chat, r.messages[0].id));
+                }
+                if matches!(name, "reference-chat" | "reference-settings") {
+                    Arc::get_mut(&mut app.inbox).unwrap().rows[0].unread = 0;
+                }
+                app.selected = if matches!(
+                    name,
+                    "reference-home"
+                        | "reference-mobile"
+                        | "reference-contact"
+                        | "reference-contact-pc"
+                        | "reference-contact-small"
+                ) {
+                    None
+                } else {
+                    Some(Some([2; 32]))
+                };
+                if matches!(name, "reference-settings" | "reference-mobile") {
+                    app.tab = Tab::Settings;
+                }
             } else if matches!(name, "welcome" | "login" | "restore") {
+                app.id = None;
+                app.list.spaces.clear();
                 app.node = None;
                 app.auth.form = name == "login";
                 if name == "restore" {
@@ -171,6 +305,21 @@ impl eframe::App for Preview {
                     "settings-list" | "settings-pc" => None,
                     _ => Some(Page::Audio),
                 };
+            } else if matches!(name, "profile" | "login-options") {
+                app.navigate(Tab::Settings);
+                app.profile = "Евгений".into();
+                app.page = Some(if name == "profile" {
+                    Page::Profile
+                } else {
+                    Page::Access
+                });
+            } else if matches!(name, "notifications" | "privacy") {
+                app.navigate(Tab::Settings);
+                app.page = Some(if name == "notifications" {
+                    Page::Program
+                } else {
+                    Page::Privacy
+                });
             } else if name == "search" {
                 app.find.start("план");
             } else if matches!(name, "settings" | "look-phone") {
@@ -178,9 +327,12 @@ impl eframe::App for Preview {
                 app.page = Some(Page::Look);
             }
         }
+        if matches!(name, "settings-pc" | "settings") {
+            app.selected = Some(Some([3; 32]));
+        }
         app.draw(ctx);
         self.frames += 1;
-        if self.frames == 7 {
+        if self.frames == 18 {
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
         }
         assert!(self.frames < 180, "No output from renderer");
@@ -221,6 +373,11 @@ async fn render_fixture() {
             cc.egui_ctx.set_pixels_per_point(1.);
             let mut app = App::new(tmp.path().join("profiles"), &cc.egui_ctx);
             app.node = Some(demo);
+            app.id = Some("preview".to_owned());
+            app.list.spaces.push(
+                serde_json::from_value(serde_json::json!({"id":"preview","name":"Личные чаты"}))
+                    .unwrap(),
+            );
             app.unlocked = true;
             let mut data = Inbox {
                 profile: "Андрей".into(),
@@ -315,7 +472,14 @@ async fn render_fixture() {
             Ok(Box::new(Preview {
                 app,
                 dir,
-                step: 0,
+                step: if std::env::var_os("MYCEL_PREVIEW_REFERENCE_ONLY").is_some() {
+                    SHOTS
+                        .iter()
+                        .position(|shot| shot.0 == "reference-home")
+                        .unwrap()
+                } else {
+                    0
+                },
                 frames: 0,
             }))
         }),

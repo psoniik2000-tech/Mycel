@@ -807,6 +807,7 @@ pub enum Action {
     Lock,
 }
 pub enum Update {
+    Remembered(bool),
     Open(Arc<Node>),
     #[cfg(windows)]
     Notice(crate::notices::Notice),
@@ -1106,6 +1107,7 @@ impl Session {
                 } else {
                     vault::forget(&self.root, &self.id);
                 }
+                p.send(Update::Remembered(on));
                 p.send(Update::Info(
                     if on {
                         "Пароль сохранён"
@@ -1767,6 +1769,8 @@ async fn backup_import_never_replaces_active_profile() {
     )
     .await
     .unwrap();
+    #[cfg(target_os = "android")]
+    let path = std::sync::Arc::new(tempfile::TempPath::try_from_path(path).unwrap());
     let import = |key: &str| archive::Job::Import(Zeroizing::new(key.into()), path.clone());
     assert!(archive::run(import("wrong"), t.path(), None).await.is_err());
     assert_eq!(list(t.path()).unwrap().spaces.len(), 1);

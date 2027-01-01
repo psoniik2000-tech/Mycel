@@ -21,7 +21,7 @@ fn choice(ui: &mut Ui, label: &str, colors: Palette, primary: bool) -> bool {
         (colors.field, colors.text)
     };
     ui.add_sized(
-        [ui.available_width(), 43.],
+        [ui.available_width(), if primary { 46. } else { 42. }],
         Button::new(RichText::new(label).size(15.).strong().color(fg))
             .corner_radius(12)
             .fill(fill)
@@ -30,7 +30,7 @@ fn choice(ui: &mut Ui, label: &str, colors: Palette, primary: bool) -> bool {
     .clicked()
 }
 fn option(ui: &mut Ui, label: &str, icon: &str, c: Palette) -> bool {
-    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 43.), Sense::click());
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
     let p = ui.painter();
     if response.hovered() || response.has_focus() {
@@ -60,6 +60,19 @@ fn option(ui: &mut Ui, label: &str, icon: &str, c: Palette) -> bool {
 }
 
 impl App {
+    pub(super) fn dismiss_auth(&mut self) -> bool {
+        if self.auth.remove {
+            self.auth.remove = false;
+            self.auth.confirmed = false;
+        } else if self.auth.forgot {
+            self.auth.forgot = false;
+        } else if self.auth.form || self.id.is_some() || self.auth.accounts {
+            self.auth_back(self.id.is_some());
+        } else {
+            return false;
+        }
+        true
+    }
     pub(super) fn auth_back(&mut self, accounts: bool) {
         self.auth = Auth {
             accounts,
@@ -74,7 +87,7 @@ impl App {
     fn welcome(&mut self, ui: &mut Ui) {
         let c = self.colors;
         if self.auth.accounts && !self.list.spaces.is_empty() {
-            ui.heading("Профили на устройстве");
+            ui.label(RichText::new("Аккаунты и группы").font(theme::bold(24.)));
             let mut select = None;
             for space in &self.list.spaces {
                 if choice(ui, &space_label(&self.list, space), c, false) {
@@ -86,24 +99,22 @@ impl App {
                 self.id = Some(id);
                 self.password = Zeroizing::default();
             }
-            if choice(ui, "+  Новый профиль", c, true) {
+            if choice(ui, "+  Добавить аккаунт или группу", c, true) {
                 self.auth_back(false);
             }
         } else {
-            ui.label(RichText::new("Добро пожаловать").size(24.).strong());
+            ui.label(RichText::new("Добро пожаловать").font(theme::bold(24.)));
             ui.add_space(4.);
             for (method, label, join, icon) in [
                 (Method::Register, "Зарегистрироваться", false, ""),
                 (Method::Password, "Войти в аккаунт", false, ""),
                 (Method::Local, "Создать пространство", false, "hash"),
                 (Method::Local, "Вступить по ссылке", true, "link"),
-                (Method::Device, "Привязать устройство", true, "devices"),
-                (Method::Phrase, "Восстановить по 24 словам", false, "lock"),
             ] {
                 if method == Method::Local && !join {
                     ui.add_space(4.);
                     ui.separator();
-                    ui.spacing_mut().item_spacing.y = 3.;
+                    ui.spacing_mut().item_spacing.y = 2.;
                 }
                 let clicked = if icon.is_empty() {
                     choice(ui, label, c, method == Method::Register)
@@ -211,9 +222,9 @@ impl App {
                 return;
             }
             if let Some(s) = self.list.space(&id) {
-                ui.heading(space_label(&self.list, s));
+                ui.label(RichText::new(space_label(&self.list, s)).font(theme::bold(24.)));
             }
-            "Открыть профиль"
+            "Открыть"
         } else {
             let label = match method {
                 Method::Local if self.auth.join => "Принять приглашение",
@@ -223,7 +234,7 @@ impl App {
                 Method::Phrase => "Восстановить аккаунт",
                 Method::Device => "Привязать устройство",
             };
-            ui.heading(label);
+            ui.label(RichText::new(label).font(theme::bold(24.)));
             self.account_fields(ui);
             label
         };
@@ -232,7 +243,7 @@ impl App {
             ui.add(
                 TextEdit::singleline(&mut **text)
                     .password(true)
-                    .hint_text(hint)
+                    .hint_text(RichText::new(hint).color(ui.visuals().weak_text_color()))
                     .margin(Margin::symmetric(12, 10))
                     .desired_width(f32::INFINITY),
             )
@@ -267,6 +278,30 @@ impl App {
                 self.login(ui.ctx());
             }
         }
+        if !existing && method != Method::Local {
+            for (next, title, icon) in [
+                (Method::Password, "Войти по паролю", "lock"),
+                (Method::Device, "Войти по QR или ссылке", "devices"),
+                (Method::Phrase, "Восстановить по 24 словам", "lock"),
+            ] {
+                if next == method || (next == Method::Phrase && method != Method::Password) {
+                    continue;
+                }
+                if option(ui, title, icon, self.colors) {
+                    self.auth = Auth {
+                        form: true,
+                        join: next == Method::Device,
+                        ..Default::default()
+                    };
+                    self.account.credentials.method = next;
+                    self.account.credentials.phrase = Zeroizing::default();
+                    self.invite.clear();
+                    self.password = Zeroizing::default();
+                    self.notice.clear();
+                    return;
+                }
+            }
+        }
         if existing && ui.link("Забыли пароль?").clicked() {
             self.auth.forgot = true;
             self.notice.clear();
@@ -289,17 +324,23 @@ impl App {
         } else {
             ui.available_width().min(420.)
         };
-        let pad = if narrow { 10 } else { 32 };
-        let h = if self.busy {
-            170.
-        } else if self.id.is_some() || self.backup.restore {
-            380.
-        } else if self.auth.form {
-            597.
+        let pad = if narrow {
+            10
         } else {
-            505.
+            (ui.ctx().screen_rect().width() * 0.05).clamp(20., 36.) as i8
         };
-        ui.add_space(((ui.available_height() - h) * 0.48).max(0.));
+        let key = ui.make_persistent_id((
+            "auth-height",
+            self.id.is_some(),
+            self.auth.accounts,
+            self.auth.form,
+            self.auth.forgot,
+            self.backup.restore,
+            self.busy,
+            w.round() as i32,
+        ));
+        let height = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(420.);
+        ui.add_space(((ui.available_height() - height) * 0.5).max(0.));
         ui.vertical_centered(|ui| {
             let mut frame = boxy(self.colors.panel, pad);
             if !narrow {
@@ -307,18 +348,27 @@ impl App {
                     .corner_radius(22)
                     .stroke(Stroke::new(1.0_f32, self.colors.line));
             }
-            frame.show(ui, |ui| {
+            let card = frame.show(ui, |ui| {
                 ui.set_width((w - 2. * pad as f32 - 2.).max(130.));
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 11.;
+                    ui.spacing_mut().item_spacing.y = 12.;
+                    if self.backup.restore {
+                        self.restore_form(ui);
+                        return;
+                    }
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.;
                         self.art.brand(ui, 42.);
-                        ui.label(RichText::new("Mycel").strong().size(19.));
+                        ui.label(RichText::new("Mycel").font(theme::bold(19.)));
                     });
-                    ui.add_space(10.);
                     self.auth_fields(ui);
                 });
             });
+            let measured = card.response.rect.height();
+            if (measured - height).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(key, measured));
+                ui.ctx().request_repaint();
+            }
         });
     }
 }

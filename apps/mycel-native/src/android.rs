@@ -57,6 +57,20 @@ pub fn with_activity<T>(
 }
 
 static BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IME_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_mycel_app_NativeActivity_imeVisible(
+    _: JNIEnv,
+    _: JObject,
+    visible: jni::sys::jboolean,
+) {
+    if IME_VISIBLE.swap(visible != 0, Ordering::AcqRel) != (visible != 0) {
+        repaint();
+    }
+}
+pub fn ime_visible() -> bool {
+    IME_VISIBLE.load(Ordering::Acquire)
+}
 static UI: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 pub fn attach(ctx: Option<eframe::egui::Context>) {
     *UI.lock().unwrap() = ctx;
@@ -81,11 +95,25 @@ pub fn minimize() {
     });
 }
 thread_local! {static COMPOSING:RefCell<Option<zeroize::Zeroizing<String>>>=const{RefCell::new(None)};}
-pub fn keyboard(show: bool) {
+pub fn keyboard(ctx: &eframe::egui::Context, requested: bool) {
+    let show = requested || ctx.output(|o| o.ime.is_some());
+    // Android can dismiss the IME without changing the focused egui text edit.
+    let reopen = show
+        && !ime_visible()
+        && (requested
+            || (ctx.input(|i| i.pointer.any_click())
+                && ctx
+                    .memory(|m| m.focused())
+                    .and_then(|id| ctx.read_response(id))
+                    .is_some_and(|r| r.clicked() || r.contains_pointer())));
     APP.with(|a| {
-        if let Some((app, active)) = &mut *a.borrow_mut()
-            && *active != show
-        {
+        if let Some((app, active)) = &mut *a.borrow_mut() {
+            if *active == show {
+                if reopen {
+                    app.show_soft_input(false);
+                }
+                return;
+            }
             *active = show;
             COMPOSING.with(|v| v.borrow_mut().take());
             if show {
@@ -242,23 +270,21 @@ pub extern "system" fn Java_org_mycel_app_NativeActivity_document(
         return;
     };
     if let Some(pick) = p.archive {
-        let job = if let Pick::Restore(key) = pick {
+        let job = if let Pick::Restore = pick {
             let path: String = env.get_string(&path).map(Into::into).unwrap_or_default();
             if path.is_empty() {
                 Job::Cancelled
             } else {
-                Job::Import(key, path.into())
+                tempfile::TempPath::try_from_path(path)
+                    .map(|p| Job::Selected(std::sync::Arc::new(p)))
+                    .unwrap_or(Job::Cancelled)
             }
         } else if let Some(f) = file {
             Job::Write(pick, f)
         } else {
             Job::Cancelled
         };
-        if let Err(e) = p.tx.send(Action::Records(job))
-            && let Action::Records(Job::Import(_, path)) = e.0
-        {
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = p.tx.send(Action::Records(job));
     } else if let (Some(id), Some(f)) = (p.save, file) {
         let _ = p.tx.send(Action::Export(id, f));
     } else if let Ok(path) = env.get_string(&path) {

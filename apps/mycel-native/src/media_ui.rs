@@ -14,6 +14,7 @@ pub(super) struct Files {
     placeholders: HashMap<Id, Option<TextureHandle>>,
     viewer: Option<(Id, TextureHandle)>,
     zoom: f32,
+    pan: Vec2,
     requested: Option<Id>,
     queued_photo: Option<Id>,
     voice: Option<(Id, u64)>,
@@ -175,71 +176,64 @@ impl App {
         if let Some(b) = &mut self.files.batch {
             let mut add = false;
             let mut send = false;
-            let mut open = true;
             let mut cancel = false;
-            let target = self
-                .inbox
-                .rows
-                .iter()
-                .find(|r| r.chat == b.chat)
-                .map_or("Чат", |r| r.title.as_str());
-            Window::new("Отправить файлы")
-                .open(&mut open)
-                .resizable(false)
-                .collapsible(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_width((ctx.screen_rect().width() - 60.).clamp(210., 410.));
-                    ui.strong(target);
-                    ScrollArea::vertical()
-                        .max_height((ctx.screen_rect().height() * 0.32).min(304.))
-                        .show(ui, |ui| {
-                            let mut remove = None;
-                            for (i, file) in b.files.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    if ui.button("×").on_hover_text("Убрать").clicked() {
-                                        remove = Some(i);
-                                    }
-                                    let kind = match file.kind(b.original) {
-                                        MediaKind::Photo => "Фото",
-                                        MediaKind::Video => "Видео",
-                                        MediaKind::VideoNote => "Кружок",
-                                        _ => "Файл",
-                                    };
-                                    ui.add(
-                                        Label::new(format!("{kind}  ·  {}", file.name()))
-                                            .truncate(),
-                                    );
-                                });
-                            }
-                            if let Some(i) = remove {
-                                b.files.remove(i);
-                            }
-                        });
-                    if b.files
-                        .iter()
-                        .any(|f| matches!(f.kind(false), MediaKind::Photo | MediaKind::Video))
+            let title = if b.files.len() == 1 {
+                "Отправить файл".into()
+            } else {
+                format!("Отправить файлы ({})", b.files.len())
+            };
+            let open = theme::dialog(ctx, "send-files", &title, self.colors, |ui| {
+                ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() * 0.32).min(304.))
+                    .show(ui, |ui| {
+                        let mut remove = None;
+                        for (i, file) in b.files.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if ui.button("×").on_hover_text("Убрать").clicked() {
+                                    remove = Some(i);
+                                }
+                                let kind = match file.kind(b.original) {
+                                    MediaKind::Photo => "Фото",
+                                    MediaKind::Video => "Видео",
+                                    MediaKind::VideoNote => "Кружок",
+                                    _ => "Файл",
+                                };
+                                ui.add(
+                                    Label::new(format!("{kind}  ·  {}", file.name())).truncate(),
+                                );
+                            });
+                        }
+                        if let Some(i) = remove {
+                            b.files.remove(i);
+                        }
+                    });
+                if b.files
+                    .iter()
+                    .any(|f| matches!(f.kind(false), MediaKind::Photo | MediaKind::Video))
+                {
+                    let mut compress = !b.original;
+                    if theme::toggle(ui, "Сжать фото и видео", &mut compress, self.colors)
                     {
-                        ui.checkbox(&mut b.original, "Без сжатия").on_hover_text(
-                            "Оригиналы могут содержать геометки и другие метаданные",
+                        b.original = !compress;
+                    }
+                    if b.original {
+                        theme::hint(
+                            ui,
+                            "Оригиналы могут содержать дату и место съёмки.",
+                            self.colors,
                         );
                     }
-                    ui.add(
-                        TextEdit::multiline(&mut b.caption)
-                            .hint_text("Подпись")
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        add = ui.button("Добавить").clicked();
-                        cancel = ui.button("Отмена").clicked();
-                        send = btn(
-                            ui,
-                            &format!("Отправить ({})", b.files.len()),
-                            self.colors.accent,
-                        );
-                    });
-                });
+                }
+                theme::field(
+                    ui,
+                    TextEdit::multiline(&mut b.caption)
+                        .hint_text(RichText::new("Подпись").color(self.colors.muted))
+                        .desired_rows(1),
+                );
+                send = theme::primary(ui, "Отправить", self.colors, !b.files.is_empty());
+                add = theme::wide_button(ui, "Добавить");
+                cancel = theme::wide_button(ui, "Отмена");
+            });
             let c = b.chat;
             if cancel || !open || b.files.is_empty() || ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.files.batch = None;
@@ -259,12 +253,12 @@ impl App {
         if let Some((c, ref recording, reply)) = self.files.recording {
             let mut send = false;
             let mut cancel = false;
-            Window::new("Голосовое сообщение")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_width(234.);
+            let open = theme::dialog(
+                ctx,
+                "voice-note",
+                "Голосовое сообщение",
+                self.colors,
+                |ui| {
                     let title = self
                         .inbox
                         .rows
@@ -279,11 +273,12 @@ impl App {
                         cancel = ui.button("Отменить").clicked();
                         send = btn(ui, "Отправить", self.colors.accent);
                     });
-                });
+                },
+            );
             if send {
                 let (_, r, _) = self.files.recording.take().unwrap();
                 self.send(Action::Note(c, r, reply));
-            } else if cancel {
+            } else if cancel || !open {
                 self.files.recording = None;
             }
         }
@@ -353,6 +348,7 @@ impl App {
                     return;
                 }
                 self.files.zoom = 1.;
+                self.files.pan = Vec2::ZERO;
                 let small = im.width() <= 420 && im.height() <= 420;
                 let t = ctx.load_texture("photo", im, TextureOptions::LINEAR);
                 self.files.viewer = Some((id, t));
@@ -701,78 +697,182 @@ impl App {
         });
     }
 
+    #[cfg(all(test, windows))]
+    pub(super) fn preview_photo(&mut self, ctx: &Context) {
+        let row = &mut Arc::get_mut(&mut self.inbox).unwrap().rows[0];
+        self.selected = Some(row.chat);
+        for m in row.messages.iter_mut().take(2) {
+            m.attachment = Some(MediaKind::Photo);
+        }
+        let id = row.messages[0].id;
+        self.files.requested = Some(id);
+        self.loaded(
+            ctx,
+            id,
+            Load::Photo,
+            Ok(Loaded::Photo(ColorImage::filled(
+                [540, 320],
+                Color32::from_rgb(44, 91, 114),
+            ))),
+        );
+    }
+
     fn viewer(&mut self, ctx: &Context) {
         let Some((id, t)) = &self.files.viewer else {
             return;
         };
         let id = *id;
-        let mut open = true;
-        let mut step = 0;
+        let data = self.inbox.clone();
+        let photos: Vec<_> = data
+            .rows
+            .iter()
+            .find(|r| Some(r.chat) == self.selected)
+            .into_iter()
+            .flat_map(|r| &r.messages)
+            .filter(|m| {
+                m.attachment == Some(MediaKind::Photo) && m.expires.is_none_or(|t| t > now())
+            })
+            .collect();
+        let Some(index) = photos.iter().position(|m| m.id == id) else {
+            self.files.close_viewer();
+            return;
+        };
+        let m = photos[index];
+        let mut close = false;
         let mut save = false;
-        Window::new("Фото")
-            .collapsible(false)
-            .open(&mut open)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .resizable(false)
+        let mut step = 0;
+        let modal = Modal::new(egui::Id::new("photo-viewer"))
+            .frame(Frame::new().fill(Color32::BLACK))
+            .backdrop_color(Color32::BLACK)
             .show(ctx, |ui| {
-                let available = ctx.screen_rect().size() - vec2(44., 124.);
-                let size = available.max(vec2(185., 94.)).min(vec2(1100., 820.));
-                ui.set_width(size.x);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("←").clicked() || ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
-                        step = -1;
+                let size = ctx.screen_rect().size();
+                let (r, drag) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                let p = ui.painter();
+                let ratio = (size.x / t.size_vec2().x)
+                    .min(size.y / t.size_vec2().y)
+                    .min(1.);
+                let zoom = &mut self.files.zoom;
+                *zoom = (*zoom
+                    * ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta.y * 0.003).exp()))
+                .clamp(1., 5.);
+                if drag.double_clicked() {
+                    *zoom = if *zoom > 1. { 1. } else { 2. };
+                }
+                let extent = t.size_vec2() * ratio * *zoom;
+                let limit = ((extent - size) * 0.5).max(Vec2::ZERO);
+                self.files.pan = (self.files.pan + drag.drag_delta()).clamp(-limit, limit);
+                p.image(
+                    t.id(),
+                    Rect::from_center_size(r.center() + self.files.pan, extent),
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+                let bar = Color32::from_black_alpha(115);
+                let header = Rect::from_min_size(r.min, vec2(size.x, 56.));
+                p.rect_filled(header, 0, bar);
+                let button = |point: Pos2, icon: &str, title: &str| {
+                    let rect = Rect::from_center_size(point, Vec2::splat(44.));
+                    let response = ui
+                        .interact(rect, ui.id().with(title), Sense::click())
+                        .on_hover_text(title);
+                    if response.hovered() {
+                        p.rect_filled(rect, 22, Color32::from_white_alpha(32));
                     }
-                    if ui.button("→").clicked() || ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
-                        step = 1;
-                    }
-                    if ui.button("−").clicked() {
-                        self.files.zoom = (self.files.zoom / 1.35).max(0.4);
-                    }
-                    if ui.button("+").clicked() {
-                        self.files.zoom = (self.files.zoom * 1.35).min(5.);
-                    }
-                    if ui.button("Сохранить").clicked() {
-                        save = true;
-                    }
-                });
-                let scale =
-                    (size.x / t.size_vec2().x).min(size.y / t.size_vec2().y) * self.files.zoom;
-                ScrollArea::both()
-                    .max_width(size.x)
-                    .max_height(size.y)
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add(Image::new(t).fit_to_exact_size(t.size_vec2() * scale))
-                        });
-                    });
+                    theme::glyph(p, point, icon, 22., Color32::WHITE);
+                    response.clicked()
+                };
+                close = button(header.left_center() + vec2(28., 0.), "back", "Закрыть");
+                let info = p.with_clip_rect(Rect::from_min_max(
+                    header.min + vec2(57., 0.),
+                    header.max - vec2(118., 0.),
+                ));
+                info.text(
+                    header.min + vec2(57., 7.),
+                    Align2::LEFT_TOP,
+                    &m.author,
+                    theme::bold(15.),
+                    Color32::WHITE,
+                );
+                info.text(
+                    header.min + vec2(57., 29.),
+                    Align2::LEFT_TOP,
+                    time(m.ts),
+                    FontId::proportional(12.),
+                    Color32::LIGHT_GRAY,
+                );
+                p.text(
+                    header.right_center() - vec2(53., 0.),
+                    Align2::RIGHT_CENTER,
+                    format!("{} из {}", index + 1, photos.len()),
+                    FontId::proportional(14.),
+                    Color32::WHITE,
+                );
+                let download = header.right_center() - vec2(26., 0.);
+                let hit = ui.interact(
+                    Rect::from_center_size(download, Vec2::splat(44.)),
+                    ui.id().with("save-photo"),
+                    Sense::click(),
+                );
+                save = hit.on_hover_text("Сохранить").clicked();
+                let pen = Stroke::new(1.8_f32, Color32::WHITE);
+                p.line_segment([download - vec2(0., 9.), download + vec2(0., 4.)], pen);
+                p.add(Shape::line(
+                    vec![
+                        download + vec2(-5., -1.),
+                        download + vec2(0., 4.),
+                        download + vec2(5., -1.),
+                    ],
+                    pen,
+                ));
+                p.line_segment([download + vec2(-8., 9.), download + vec2(8., 9.)], pen);
+                let swipe = if drag.drag_stopped() && *zoom == 1. {
+                    ctx.input(|i| i.pointer.velocity().x)
+                } else {
+                    0.
+                };
+                if index > 0
+                    && (button(r.left_center() + vec2(28., 0.), "‹", "Предыдущее фото")
+                        || ctx.input(|i| i.key_pressed(Key::ArrowLeft))
+                        || swipe > 300.)
+                {
+                    step = -1;
+                }
+                if index + 1 < photos.len()
+                    && (button(r.right_center() - vec2(28., 0.), "next", "Следующее фото")
+                        || ctx.input(|i| i.key_pressed(Key::ArrowRight))
+                        || swipe < -300.)
+                {
+                    step = 1;
+                }
+                if let Some(media) = &m.media
+                    && !media.caption.is_empty()
+                {
+                    let caption = p.layout(
+                        media.caption.clone(),
+                        FontId::proportional(15.),
+                        Color32::WHITE,
+                        (size.x - 32.).max(40.),
+                    );
+                    let h = (caption.size().y + 20.).min(size.y * 0.3);
+                    let foot = Rect::from_min_size(r.left_bottom() - vec2(0., h), vec2(size.x, h));
+                    p.rect_filled(foot, 0, bar);
+                    ui.scope_builder(
+                        UiBuilder::new().max_rect(foot.shrink2(vec2(16., 10.))),
+                        |ui| {
+                            ScrollArea::vertical().id_salt(id).show(ui, |ui| {
+                                ui.vertical_centered(|ui| ui.label(caption));
+                            });
+                        },
+                    );
+                }
             });
         if save {
             self.save_file(id);
         }
-        if !open || ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.files.viewer = None;
-            self.files.requested = None;
-        } else if step != 0
-            && let Some(r) = self
-                .inbox
-                .rows
-                .iter()
-                .find(|r| r.chat == self.selected.unwrap_or_default())
-        {
-            let ids: Vec<_> = r
-                .messages
-                .iter()
-                .filter(|m| {
-                    m.attachment == Some(MediaKind::Photo) && m.expires.is_none_or(|t| t > now())
-                })
-                .map(|m| m.id)
-                .collect();
-            if let Some(i) = ids.iter().position(|k| *k == id)
-                && ids.len() > 1
-            {
-                let target = ids[(i as isize + step).rem_euclid(ids.len() as isize) as usize];
-                self.request_media(target, Load::Photo);
-            }
+        if close || modal.should_close() {
+            self.files.close_viewer();
+        } else if step != 0 {
+            self.request_media(photos[(index as isize + step) as usize].id, Load::Photo);
         }
     }
 }
@@ -782,15 +882,13 @@ impl App {
         let Some(c) = self.files.attach else {
             return;
         };
-        let mut open = true;
         let mut done = false;
-        Window::new("Вложение")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_BOTTOM, vec2(0., -72.))
-            .show(ctx, |ui| {
-                ui.set_width((ctx.screen_rect().width() - 60.).clamp(210., 298.));
+        let open = theme::dialog(
+            ctx,
+            "attach-actions",
+            "Вложение",
+            self.colors,
+            |ui| {
                 if ui
                     .add_sized(
                         [ui.available_width(), 40.],
@@ -837,7 +935,8 @@ impl App {
                     self.show_poll = true;
                     done = true;
                 }
-            });
+            },
+        );
         if !open || done || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.files.attach = None;
         }

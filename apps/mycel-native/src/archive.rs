@@ -5,29 +5,37 @@ use std::io::{BufWriter, Write};
 
 pub const PHRASE: &str = "recovery-phrase";
 pub type Secret = Zeroizing<String>;
+#[cfg(target_os = "android")]
+pub type ImportFile = std::sync::Arc<tempfile::TempPath>;
+#[cfg(not(target_os = "android"))]
+pub type ImportFile = PathBuf;
 pub enum Pick {
     Save { key: Secret, media: bool, all: bool },
-    Restore(Secret),
+    Restore,
     Html(Chat),
 }
 impl Pick {
     pub fn filename(&self) -> &'static str {
         match self {
             Self::Save { .. } => "Mycel.mycelbak",
-            Self::Restore(_) => "",
+            Self::Restore => "",
             Self::Html(_) => "Mycel.html",
         }
     }
 }
 pub enum Job {
+    #[cfg(target_os = "android")]
+    Selected(ImportFile),
     Write(Pick, fs::File),
-    Import(Secret, PathBuf),
+    Import(Secret, ImportFile),
     Upload(String),
     Download(String, Secret),
     #[cfg(target_os = "android")]
     Cancelled,
 }
 pub enum Outcome {
+    #[cfg(target_os = "android")]
+    Selected(ImportFile),
     Saved(String),
     Added(String),
     #[cfg(target_os = "android")]
@@ -45,13 +53,10 @@ pub async fn run(job: Job, root: &Path, session: Option<&Session>) -> Result<Out
     match job {
         #[cfg(target_os = "android")]
         Job::Cancelled => Ok(Outcome::Cancelled),
+        #[cfg(target_os = "android")]
+        Job::Selected(file) => Ok(Outcome::Selected(file)),
         Job::Import(key, path) => {
-            tokio::task::spawn_blocking(move || {
-                #[cfg(target_os = "android")]
-                let _cleanup = tempfile::TempPath::try_from_path(path.clone())?;
-                import(&root, &key, &path)
-            })
-            .await?
+            tokio::task::spawn_blocking(move || import(&root, &key, &path)).await?
         }
         Job::Download(address, words) => {
             let phrase =
@@ -156,7 +161,7 @@ pub async fn run(job: Job, root: &Path, session: Option<&Session>) -> Result<Out
                         html(&mut dest, &node, row)?;
                         "Переписка экспортирована в HTML".into()
                     }
-                    Pick::Restore(_) => anyhow::bail!("Неверное назначение файла"),
+                    Pick::Restore => anyhow::bail!("Неверное назначение файла"),
                 };
                 dest.sync_all()?;
                 Ok(Outcome::Saved(info))

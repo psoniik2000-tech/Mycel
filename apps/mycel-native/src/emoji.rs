@@ -7,7 +7,7 @@ const GLYPHS: &[(&str, usize, usize)] = include!(concat!(env!("OUT_DIR"), "/emoj
 const SVG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/emoji.bin"));
 const RECENT: &str = "native-emoji-recent";
 
-fn index(g: &str) -> Option<usize> {
+pub(super) fn index(g: &str) -> Option<usize> {
     // Match emoji.ts: plain ©/®/arrows stay text, ZWJ filenames keep selectors.
     if g.chars().next()? < '\u{2300}' && !g.contains(['\u{fe0f}', '\u{20e3}']) {
         return None;

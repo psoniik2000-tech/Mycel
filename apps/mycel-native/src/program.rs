@@ -270,20 +270,14 @@ impl App {
         }
     }
     pub(super) fn program_page(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            self.art.brand(ui, 56.);
-            ui.vertical(|ui| {
-                ui.heading("Mycel");
-                ui.weak(format!("Версия {CURRENT} · {}", std::env::consts::OS));
-            });
-        });
-        ui.separator();
         #[cfg(windows)]
         if let Some(shell) = self.shell.as_mut() {
-            if ui
-                .checkbox(&mut shell.startup, "Запускать вместе с Windows")
-                .changed()
-                && let Err(e) = crate::shell::startup(shell.startup)
+            if theme::toggle(
+                ui,
+                "Запускать вместе с Windows",
+                &mut shell.startup,
+                self.colors,
+            ) && let Err(e) = crate::shell::startup(shell.startup)
             {
                 shell.startup = !shell.startup;
                 self.notice = e.to_string();
@@ -292,13 +286,14 @@ impl App {
             if shell.has_tray() {
                 ui.weak("Закрытие окна сворачивает Mycel в трей. Для полного выхода откройте меню значка рядом с часами.");
             }
-            ui.separator();
         }
+        self.speech_settings(ui);
+        theme::section(ui, &format!("Mycel {CURRENT}"), self.colors.muted);
         let p = &mut self.program;
 
         if p.rx.is_some() {
             ui.spinner();
-        } else if ui.button("Проверить обновления").clicked() {
+        } else if theme::wide_button(ui, "Проверить обновления") {
             p.check(ui.ctx().clone());
         }
         if !p.status.is_empty() {
@@ -390,16 +385,18 @@ fn update_accepts_only_native_release_with_digest() {
 }
 
 #[test]
-fn native_upgrade_from_080_on_both_platforms() {
+fn native_upgrade_from_previous_versions_on_both_platforms() {
     for (android, suffix) in [(true, "arm64-v8a.apk"), (false, "x64-setup.exe")] {
-        let name = format!("Mycel-Native_0.8.1_{suffix}");
-        let mut doc = serde_json::json!({"tag_name":"v0.8.1","assets":[{"name":name,"browser_download_url":format!("{DOWNLOADS}/v0.8.1/{name}"),"digest":format!("sha256:{:x}",Sha256::digest(b"abc")),"size":3}]});
+        let name = format!("Mycel-Native_0.8.2_{suffix}");
+        let mut doc = serde_json::json!({"tag_name":"v0.8.2","assets":[{"name":name,"browser_download_url":format!("{DOWNLOADS}/v0.8.2/{name}"),"digest":format!("sha256:{:x}",Sha256::digest(b"abc")),"size":3}]});
         let data = doc.to_string();
-        assert_eq!(
-            release(&data, "0.8.0", android).unwrap().unwrap().name,
-            name
-        );
-        assert!(release(&data, "0.8.1", android).unwrap().is_none());
+        for previous in ["0.8.0", "0.8.1"] {
+            assert_eq!(
+                release(&data, previous, android).unwrap().unwrap().name,
+                name
+            );
+        }
+        assert!(release(&data, "0.8.2", android).unwrap().is_none());
         assert!(release(&data, "0.8.0", !android).unwrap().is_none());
         doc["draft"] = true.into();
         assert!(

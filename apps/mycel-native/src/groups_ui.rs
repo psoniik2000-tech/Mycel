@@ -94,105 +94,89 @@ impl App {
         }
     }
     pub(super) fn group_sidebar(&mut self, ui: &mut Ui) {
-        let q = self.search.to_lowercase();
-        let other: Vec<_> = self
-            .list
-            .spaces
-            .iter()
-            .filter(|s| Some(&s.id) != self.id.as_ref() && s.name.to_lowercase().contains(&q))
-            .cloned()
-            .collect();
-        if !other.is_empty() {
-            ScrollArea::vertical()
-                .id_salt("others")
-                .max_height((ui.available_height() - 132.).max(60.))
-                .show(ui, |ui| {
-                    for s in other {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 54.), Sense::click());
-                        let p = ui.painter();
-                        if resp.hovered() {
-                            p.rect_filled(rect, 14, self.colors.selected);
-                        }
-                        theme::glyph(
-                            p,
-                            rect.left_center() + vec2(23., 0.),
-                            "people",
-                            20.,
-                            self.colors.muted,
-                        );
-                        let mut job = egui::text::LayoutJob::simple_singleline(
-                            s.name.clone(),
-                            theme::bold(15.),
-                            self.colors.text,
-                        );
-                        job.wrap = egui::text::TextWrapping::truncate_at_width(
-                            (rect.width() - 51.).max(10.),
-                        );
-                        let text = p.layout_job(job);
-                        p.galley(
-                            rect.left_center() + vec2(48., -text.size().y * 0.5),
-                            text,
-                            self.colors.text,
-                        );
-                        if resp.clicked() {
-                            self.switch_to(
-                                Created {
-                                    id: s.id,
-                                    password: Zeroizing::default(),
-                                    warning: None,
-                                },
-                                true,
-                            );
-                        }
-                    }
-                });
-            ui.separator();
-        }
-        if self.inbox.owner.is_some()
-            && self.inbox.admins.contains(&self.inbox.me)
-            && ui.button("Пригласить в текущую группу").clicked()
-        {
-            self.send(Action::Invite(true));
-            self.navigate(Tab::People);
+        let mut target = None;
+        ScrollArea::vertical().id_salt("spaces").show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            for space in &self.list.spaces {
+                let current = self.id.as_ref() == Some(&space.id);
+                let (r, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::click());
+                if !ui.is_rect_visible(r) {
+                    continue;
+                }
+                let p = ui.painter();
+                if response.hovered() {
+                    p.rect_filled(r, 14, self.colors.selected);
+                }
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    space.name.clone(),
+                    theme::medium(15.),
+                    self.colors.text,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - 52.).max(10.));
+                let text = p.layout_job(job);
+                let left = r.center() - vec2((text.size().x + 32.) * 0.5, 0.);
+                theme::glyph(p, left + vec2(10., 0.), "people", 20., self.colors.text);
+                p.galley(
+                    left + vec2(32., -text.size().y * 0.5),
+                    text,
+                    self.colors.text,
+                );
+                if response.clicked() {
+                    target = Some((current, space.id.clone()));
+                }
+            }
+        });
+        if let Some((current, id)) = target {
+            if current {
+                self.select(None);
+            } else {
+                self.switch_to(
+                    Created {
+                        id,
+                        password: Zeroizing::default(),
+                        warning: None,
+                    },
+                    true,
+                );
+            }
         }
     }
     pub(super) fn group_windows(&mut self, ctx: &Context) {
-        let width = (ctx.screen_rect().width() - 60.).clamp(210., 410.);
         let height = (ctx.screen_rect().height() * 0.4).max(85.);
         if self.groups.switcher {
-            let mut open = true;
             let mut target = None;
             let mut add = false;
-            Window::new(if self.groups.spaces_mode {
-                "Пространства"
-            } else {
-                "Группы и профили"
-            })
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                    for space in &self.list.spaces {
-                        let current = self.id.as_ref() == Some(&space.id);
-                        let title = space_label(&self.list, space);
-                        if ui
-                            .add_sized(
-                                [width - 12., 40.],
-                                Button::new(title).selected(current).truncate(),
-                            )
-                            .clicked()
-                            && !current
-                        {
-                            target = Some(space.id.clone());
+            let open = theme::dialog(
+                ctx,
+                "space-switcher",
+                if self.groups.spaces_mode {
+                    "Пространства"
+                } else {
+                    "Группы и профили"
+                },
+                self.colors,
+                |ui| {
+                    let width = ui.available_width();
+                    ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                        for space in &self.list.spaces {
+                            let current = self.id.as_ref() == Some(&space.id);
+                            let title = space_label(&self.list, space);
+                            if ui
+                                .add_sized(
+                                    [width - 12., 40.],
+                                    Button::new(title).selected(current).truncate(),
+                                )
+                                .clicked()
+                                && !current
+                            {
+                                target = Some(space.id.clone());
+                            }
                         }
-                    }
-                });
-                add = ui.button("+  Добавить профиль").clicked();
-            });
+                    });
+                    add = theme::wide_button(ui, "Добавить аккаунт или группу");
+                },
+            );
             self.groups.switcher = open;
             if let Some(id) = target {
                 self.switch_to(
@@ -209,20 +193,22 @@ impl App {
             }
         }
         if let Some(title) = &mut self.groups.rename {
-            let mut open = true;
             let mut save = false;
-            Window::new("Название группы")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_width(width);
-                    ui.add(TextEdit::singleline(title).char_limit(96));
-                    save = ui
-                        .add_enabled(!title.trim().is_empty(), Button::new("Сохранить"))
-                        .clicked();
-                });
+            let open = theme::dialog(
+                ctx,
+                "group-title",
+                "Название группы",
+                self.colors,
+                |ui| {
+                    theme::field(
+                        ui,
+                        TextEdit::singleline(title)
+                            .char_limit(96)
+                            .hint_text("Название группы"),
+                    );
+                    save = theme::primary(ui, "Сохранить", self.colors, !title.trim().is_empty());
+                },
+            );
             if save {
                 let name = title.trim().to_owned();
                 self.send(Action::RenameGroup(name));
@@ -235,71 +221,59 @@ impl App {
             return;
         }
         let g = &mut self.groups;
-        let mut open = true;
         let mut submit = false;
-        Window::new("Группа")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                if g.busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Открываем группу…");
-                    });
-                    return;
-                }
+        let mut invite = false;
+        let open = theme::dialog(ctx, "group-create", "Группа", self.colors, |ui| {
+            if g.busy {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut g.joining, false, "Создать");
-                    ui.selectable_value(&mut g.joining, true, "Вступить");
+                    ui.spinner();
+                    ui.label("Открываем группу…");
                 });
-                ui.add(
+                return;
+            }
+            if !g.joining {
+                theme::field(
+                    ui,
                     TextEdit::singleline(&mut g.name)
-                        .desired_width(f32::INFINITY)
                         .char_limit(96)
-                        .hint_text("Название группы"),
+                        .hint_text(RichText::new("Название группы").color(self.colors.muted)),
                 );
-                if !g.joining {
-                    ui.strong("Пригласить участников");
-                    ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                        for (id, name) in &self.inbox.people {
-                            let mut has = g.members.contains(id);
-                            if ui.checkbox(&mut has, name).changed() {
-                                if has {
-                                    g.members.insert(*id);
-                                } else {
-                                    g.members.remove(id);
-                                }
+                ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                    for (id, name) in &self.inbox.people {
+                        let mut has = g.members.contains(id);
+                        if theme::form_check(ui, name, &mut has, self.colors) {
+                            if has {
+                                g.members.insert(*id);
+                            } else {
+                                g.members.remove(id);
                             }
                         }
-                    });
-                    let text = if g.members.is_empty() {
-                        "Создать группу".into()
-                    } else {
-                        format!("Создать и пригласить ({})", g.members.len())
-                    };
-                    submit = ui
-                        .add_enabled(
-                            !g.name.trim().is_empty(),
-                            Button::new(text).min_size(vec2(180., 40.)),
-                        )
-                        .clicked();
-                } else {
-                    ui.add(
-                        TextEdit::singleline(&mut g.link)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Ссылка mycel://join/…"),
-                    );
-                    submit = ui
-                        .add_enabled(
-                            g.link.trim().starts_with("mycel://join/"),
-                            Button::new("Вступить в группу").min_size(vec2(180., 40.)),
-                        )
-                        .clicked();
-                }
-            });
+                    }
+                });
+                submit =
+                    theme::primary(ui, "Создать группу", self.colors, !g.name.trim().is_empty());
+                invite = theme::wide_button(ui, "Пригласить по ссылке");
+            }
+            theme::field(
+                ui,
+                TextEdit::singleline(&mut g.link)
+                    .hint_text(RichText::new("mycel://…").color(self.colors.muted)),
+            );
+            if theme::wide_button(ui, "Присоединиться")
+                && g.link.trim().starts_with("mycel://join/")
+            {
+                g.joining = true;
+                submit = true;
+            }
+        });
+        if invite {
+            self.groups.open = false;
+            self.adding_contact = true;
+            self.send(Action::Invite(
+                self.inbox.owner.is_some() && self.inbox.admins.contains(&self.inbox.me),
+            ));
+            return;
+        }
         self.groups.open = open || self.groups.busy;
         if submit && self.can_switch() {
             let g = &mut self.groups;

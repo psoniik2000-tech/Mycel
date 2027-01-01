@@ -73,10 +73,28 @@ pub(super) fn install(ctx: &Context) {
         include_bytes!("../assets/fonts/lucide.ttf"),
         FontFamily::Name("Lucide".into()),
     );
+    for (name, data) in [
+        (
+            "inter-500-latin",
+            include_bytes!("../assets/fonts/inter-latin-500-normal.ttf").as_slice(),
+        ),
+        (
+            "inter-500-cyrillic",
+            include_bytes!("../assets/fonts/inter-cyrillic-500-normal.ttf").as_slice(),
+        ),
+    ] {
+        add(name, data, FontFamily::Name("Medium".into()));
+    }
     let fallbacks = fonts.families[&FontFamily::Proportional].clone();
     fonts
         .families
         .get_mut(&FontFamily::Name("Semibold".into()))
+        .unwrap()
+        .extend(fallbacks);
+    let fallbacks = fonts.families[&FontFamily::Proportional].clone();
+    fonts
+        .families
+        .get_mut(&FontFamily::Name("Medium".into()))
         .unwrap()
         .extend(fallbacks);
     ctx.set_fonts(fonts);
@@ -183,6 +201,7 @@ impl Palette {
         v.window_fill = self.panel;
         v.extreme_bg_color = self.field;
         v.override_text_color = Some(self.text);
+        v.weak_text_color = Some(self.muted);
         v.selection.bg_fill = self.mine;
         v.selection.stroke = Stroke::new(1.0_f32, self.label);
         v.hyperlink_color = self.label;
@@ -199,11 +218,12 @@ impl Palette {
             w.corner_radius = 10.into();
             w.bg_stroke = Stroke::new(1.0_f32, self.line);
         }
+        ctx.style_mut(|style| style.spacing.window_margin = Margin::same(14));
         ctx.set_visuals(v);
     }
 }
 const THEMES: [(&str, &str); 4] = [
-    ("system", "Системная"),
+    ("system", "Как в системе"),
     ("light", "Светлая"),
     ("dark", "Тёмная"),
     ("amoled", "Чёрная"),
@@ -403,13 +423,24 @@ pub(super) fn nav(
     let (r, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
     let p = ui.painter();
-    let c = r.center_top() + vec2(0., 16.);
-    if selected || response.hovered() {
+    let c = r.center_top() + vec2(0., 23.);
+    let progress = transition(ui, ("nav-press", label), selected, 0.28);
+    let scale = if selected {
+        0.75 + 0.25 * bezier(progress, [0.2, 0.9, 0.3, 1.2])
+    } else {
+        1.
+    };
+    if selected {
         p.rect_filled(
-            Rect::from_center_size(c, vec2(w.min(56.), 31.)),
+            Rect::from_center_size(c, vec2(w.min(54.), 30.) * scale),
             16,
             if selected {
-                palette.rail.lerp_to_gamma(palette.accent, 0.2)
+                if ui.ctx().screen_rect().width() < 900. {
+                    palette.panel
+                } else {
+                    palette.rail
+                }
+                .lerp_to_gamma(palette.accent, 0.18)
             } else {
                 palette.selected
             },
@@ -417,6 +448,8 @@ pub(super) fn nav(
     }
     let ink = if selected {
         palette.label
+    } else if response.hovered() {
+        palette.text
     } else {
         palette.muted
     };
@@ -428,16 +461,12 @@ pub(super) fn nav(
         Tab::Settings => "gear",
         Tab::Archive => "archive",
     };
-    glyph(p, c, name, 22., ink);
+    glyph(p, c, name, 22. * scale, ink);
     p.text(
-        r.center_bottom() - vec2(0., 2.),
-        Align2::CENTER_BOTTOM,
+        r.center_top() + vec2(0., 49.5),
+        Align2::CENTER_CENTER,
         label,
-        if selected {
-            bold(11.5)
-        } else {
-            FontId::proportional(11.5)
-        },
+        if selected { bold(11.5) } else { medium(11.5) },
         ink,
     );
     response.clicked()
@@ -468,10 +497,10 @@ pub(super) struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
-            theme: if cfg!(target_os = "android") { 0 } else { 2 },
+            theme: 0,
             accent: 0,
             light_wall: Wallpaper::Plain,
-            wall: Wallpaper::Mycel,
+            wall: Wallpaper::Plain,
             size: 16,
             animations: true,
         }
@@ -509,30 +538,13 @@ impl Appearance {
         }
     }
     pub fn choose(&mut self, ui: &mut Ui, art: &Art) {
-        ui.horizontal_wrapped(|ui| {
-            for (i, (_, name)) in THEMES.iter().enumerate() {
-                ui.selectable_value(&mut self.theme, i, *name);
-            }
-        });
-        ui.label("Цвет акцента");
-        ui.horizontal_wrapped(|ui| {
-            for (i, (_, name, c)) in ACCENTS.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(Vec2::splat(33.), Sense::click());
-                resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, *name));
-                ui.painter().circle_filled(r.center(), 12., *c);
-                if i == self.accent {
-                    ui.painter()
-                        .circle_stroke(r.center(), 15., Stroke::new(2.0_f32, *c));
-                }
-                if resp.on_hover_text(*name).clicked() {
-                    self.accent = i;
-                }
-            }
-        });
+        let themes = THEMES.map(|v| v.1);
+        let accents = ACCENTS.map(|v| v.1);
+        choice(ui, "Тема", &mut self.theme, &themes);
+        choice(ui, "Цвет акцента", &mut self.accent, &accents);
         let palette = self.palette(ui.ctx());
-        ui.checkbox(&mut self.animations, "Анимации");
-        ui.label(format!("Размер сообщений · {} px", self.size));
-        ui.add(Slider::new(&mut self.size, 12..=24).show_value(false));
+        toggle(ui, "Анимации", &mut self.animations, palette);
+        section(ui, "Размер текста", palette.muted);
         let width = ui.available_width();
         let size = FontId::proportional(self.size as f32);
         let sample = ["Как тебе новые обои?", "Отлично, и читать удобно!"].map(|text| {
@@ -543,77 +555,110 @@ impl Appearance {
                 (width - 54.).max(40.),
             )
         });
-        let h = sample[0].size().y + sample[1].size().y + 60.;
+        let h = sample[0].size().y + sample[1].size().y + 72.;
         let (r, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
         let current = self.wallpaper(palette.light);
-        art.wall(ui.painter(), r, *current, palette);
-        let mut y = r.top() + 10.;
+        if *current == Wallpaper::Plain {
+            ui.painter().rect_filled(r, 14, palette.background);
+        } else {
+            art.wall(ui.painter(), r, *current, palette);
+        }
+        let mut y = r.top() + 12.;
         for (i, body) in sample.into_iter().enumerate() {
-            let size = body.size() + vec2(22., 16.);
+            let size = body.size() + vec2(22., 20.);
             let x = if i == 0 {
-                r.left() + 10.
+                r.left() + 12.
             } else {
-                r.right() - size.x - 10.
+                r.right() - size.x - 12.
             };
             let bubble = Rect::from_min_size(pos2(x, y), size);
             ui.painter().rect_filled(
                 bubble,
                 12,
-                if i == 0 { palette.theirs } else { palette.mine },
+                if i == 0 {
+                    palette.panel
+                } else {
+                    palette.panel.lerp_to_gamma(palette.accent, 0.25)
+                },
             );
             ui.painter()
-                .galley(bubble.min + vec2(11., 8.), body, palette.text);
+                .galley(bubble.min + vec2(11., 10.), body, palette.text);
             y += size.y + 8.;
         }
-        use Wallpaper::*;
-        ui.label(if palette.light {
-            "Обои светлой темы"
-        } else {
-            "Обои тёмной темы"
-        });
-        ui.horizontal_wrapped(|ui| {
-            for (wall, name) in [
-                (Mycel, "Грибница"),
-                (Plain, "Стандартный"),
-                (Sage, "Шалфей"),
-                (Sky, "Небо"),
-                (Mint, "Мята"),
-                (Dawn, "Рассвет"),
-                (Lilac, "Сирень"),
-                (Dots, "Точки"),
-                (Photo, "Фото"),
-            ] {
-                if wall == Photo && art.photo[palette.light as usize].is_none() {
-                    continue;
-                }
-                let (r, response) = ui.allocate_exact_size(vec2(76., 53.), Sense::click());
-                response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
-                art.wall(ui.painter(), r, wall, palette);
-                ui.painter().rect_stroke(
-                    r,
-                    3,
-                    Stroke::new(
-                        1.5_f32,
-                        if *current == wall {
-                            palette.accent
-                        } else {
-                            palette.line
-                        },
-                    ),
-                    StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    name,
-                    FontId::proportional(11.),
-                    palette.text,
-                );
-                if response.clicked() {
-                    *current = wall;
-                }
+        let mut wall = *current;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 9.;
+            ui.label(RichText::new(format!("Размер сообщений · {} px", self.size)).size(14.));
+            let (r, resp) = ui.allocate_exact_size(vec2(width, 44.), Sense::click_and_drag());
+            let track = r.shrink2(vec2(3., 18.));
+            if let Some(pos) = resp.interact_pointer_pos() {
+                self.size =
+                    remap_clamp(pos.x, track.left() + 7.5..=track.right() - 7.5, 12.0..=24.0)
+                        .round() as u8;
+                resp.request_focus();
             }
+            if resp.has_focus() {
+                let delta = ui.input(|i| {
+                    i.key_pressed(Key::ArrowRight) as i32 - i.key_pressed(Key::ArrowLeft) as i32
+                });
+                self.size = (self.size as i32 + delta).clamp(12, 24) as u8;
+            }
+            let x = remap_clamp(
+                self.size as f32,
+                12.0..=24.0,
+                track.left() + 7.5..=track.right() - 7.5,
+            );
+            let p = ui.painter();
+            p.rect(
+                track,
+                4,
+                Color32::from_gray(if palette.light { 230 } else { 59 }),
+                Stroke::new(1.0_f32, palette.muted),
+                StrokeKind::Inside,
+            );
+            p.rect_filled(
+                Rect::from_min_max(track.min, pos2(x, track.bottom())),
+                4,
+                palette.accent,
+            );
+            p.circle_filled(pos2(x, r.center().y), 7.5, palette.accent);
+            resp.widget_info(|| WidgetInfo::slider(true, self.size as f64, "Размер сообщений"));
         });
+        use Wallpaper::*;
+        section(
+            ui,
+            if palette.light {
+                "Обои светлой темы"
+            } else {
+                "Обои тёмной темы"
+            },
+            palette.muted,
+        );
+        let walls = [Plain, Sage, Sky, Dawn, Mint, Lilac, Dots, Mycel, Photo];
+        let labels = [
+            "Стандартные",
+            "Шалфей",
+            "Небо",
+            "Рассвет",
+            "Мята",
+            "Сирень",
+            "Точки",
+            "Грибница",
+            "Фото",
+        ];
+        let len = if art.photo[palette.light as usize].is_some() {
+            9
+        } else {
+            8
+        };
+        let mut index = walls
+            .iter()
+            .position(|v| *v == wall)
+            .unwrap_or_default()
+            .min(len - 1);
+        choice(ui, "Фон чата", &mut index, &labels[..len]);
+        wall = walls[index];
+        *self.wallpaper(palette.light) = wall;
     }
 }
 
@@ -622,6 +667,13 @@ pub(super) fn bold(size: f32) -> FontId {
 }
 pub(super) fn glyph(p: &Painter, c: Pos2, name: &str, size: f32, ink: Color32) {
     let ch = match name {
+        "circle-user-round" => '\u{e462}',
+        "trash-2" => '\u{e18e}',
+        "smartphone" => '\u{e163}',
+        "shield-check" => '\u{e1ff}',
+        "layers" => '\u{e529}',
+        "database" => '\u{e0ad}',
+
         "chat" => '\u{e116}',
         "people" => '\u{e1a4}',
         "groups" => '\u{e40d}',
@@ -676,4 +728,491 @@ pub(super) fn glyph(p: &Painter, c: Pos2, name: &str, size: f32, ink: Color32) {
         FontId::new(size, FontFamily::Name("Lucide".into())),
         ink,
     );
+}
+
+pub(super) fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Medium".into()))
+}
+
+// CSS cubic-bezier uses x for elapsed time, not the curve parameter.
+fn bezier(x: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
+    if x <= 0. || x >= 1. {
+        return x;
+    }
+    let sample = |t: f32, a: f32, b: f32| {
+        let v = 1. - t;
+        3. * v * v * t * a + 3. * v * t * t * b + t * t * t
+    };
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..12 {
+        let t = (lo + hi) * 0.5;
+        if sample(t, x1, x2) < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    sample((lo + hi) * 0.5, y1, y2)
+}
+
+fn transition(
+    ui: &Ui,
+    key: impl std::hash::Hash,
+    state: impl std::hash::Hash,
+    seconds: f32,
+) -> f32 {
+    let id = ui.make_persistent_id(key);
+    let state = egui::Id::new(state);
+    let now = ui.input(|i| i.time);
+    let enabled = ui.style().animation_time > 0.;
+    let start = ui.data_mut(|d| {
+        let previous = d.get_temp_mut_or_insert_with(id, || (state, now - 1.));
+        if previous.0 != state {
+            *previous = (state, now);
+        }
+        if !enabled {
+            previous.1 = now - 1.;
+        }
+        previous.1
+    });
+    let t = ((now - start) as f32 / seconds).clamp(0., 1.);
+    if t < 1. {
+        ui.ctx().request_repaint();
+    }
+    t
+}
+
+pub(super) fn screen(
+    ui: &mut Ui,
+    state: impl std::hash::Hash,
+    dx: f32,
+    duration: f32,
+    draw: impl FnOnce(&mut Ui),
+) {
+    let t = transition(ui, "screen", state, duration);
+    let k = if dx == 0. {
+        bezier(t, [0., 0., 0.58, 1.])
+    } else {
+        bezier(t, [0.2, 0.8, 0.2, 1.])
+    };
+    let rect = ui.available_rect_before_wrap();
+    let mut child =
+        ui.new_child(UiBuilder::new().max_rect(rect.translate(vec2(dx * (1. - k), 0.))));
+    child.set_clip_rect(ui.clip_rect().intersect(rect.expand(10.)));
+    child.set_opacity(if dx < 0. { 0.4 + 0.6 * k } else { k });
+    draw(&mut child);
+}
+
+pub(super) fn wide_button(ui: &mut Ui, label: &str) -> bool {
+    ui.add_sized(
+        [ui.available_width(), 44.],
+        Button::new(RichText::new(label).font(medium(15.))).corner_radius(12),
+    )
+    .clicked()
+}
+
+pub(super) fn section(ui: &mut Ui, label: &str, ink: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.), Sense::hover());
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_uppercase(), medium(12.5), ink);
+    job.sections[0].format.extra_letter_spacing = 0.65;
+    let g = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(r.min + vec2(2., 35. - g.size().y * 0.5), g, ink);
+}
+
+pub(super) fn form_check(ui: &mut Ui, label: &str, value: &mut bool, c: Palette) -> bool {
+    let width = ui.available_width();
+    let text = ui.painter().layout(
+        label.to_owned(),
+        FontId::proportional(14.),
+        c.text,
+        (width - 38.).max(40.),
+    );
+    let (r, mut response) =
+        ui.allocate_exact_size(vec2(width, (text.size().y + 8.).max(36.)), Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+
+    let box_rect = Rect::from_center_size(r.left_center() + vec2(12., 0.), Vec2::splat(18.));
+    ui.painter().galley(
+        r.left_center() + vec2(34., -text.size().y * 0.5),
+        text,
+        c.text,
+    );
+    ui.painter().rect_filled(
+        box_rect,
+        2,
+        if *value {
+            c.accent
+        } else {
+            c.field.lerp_to_gamma(c.muted, 0.22)
+        },
+    );
+    if *value {
+        glyph(ui.painter(), box_rect.center(), "check", 13., RAIL);
+    } else {
+        ui.painter().rect_stroke(
+            box_rect,
+            2,
+            Stroke::new(1.0_f32, c.muted),
+            StrokeKind::Inside,
+        );
+    }
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *value, label));
+    response.changed()
+}
+
+pub(super) fn toggle(ui: &mut Ui, label: &str, value: &mut bool, c: Palette) -> bool {
+    let w = ui.available_width();
+    let text = ui.painter().layout(
+        label.to_owned(),
+        FontId::proportional(14.),
+        c.text,
+        (w - 40.).max(60.),
+    );
+    let (r, mut resp) =
+        ui.allocate_exact_size(vec2(w, 40.0_f32.max(text.size().y)), Sense::click());
+    if resp.clicked() {
+        *value = !*value;
+        resp.mark_changed();
+    }
+    ui.painter().galley(
+        r.left_center() - vec2(0., text.size().y * 0.5),
+        text,
+        c.text,
+    );
+    let box_rect = Rect::from_center_size(r.right_center() - vec2(13., 0.), Vec2::splat(19.));
+    if *value {
+        ui.painter().rect_filled(box_rect, 2, c.accent);
+        glyph(ui.painter(), box_rect.center(), "check", 18., RAIL);
+    } else {
+        ui.painter()
+            .rect_filled(box_rect, 2, c.field.lerp_to_gamma(c.muted, 0.22));
+        ui.painter().rect_stroke(
+            box_rect,
+            2,
+            Stroke::new(1.0_f32, c.muted),
+            StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *value, label));
+    resp.changed()
+}
+
+pub(super) fn choice(ui: &mut Ui, label: &str, index: &mut usize, labels: &[&str]) {
+    let mobile = ui.ctx().screen_rect().width() < 900.;
+    ui.scope(|ui| {
+        let w = ui.available_width();
+        ui.spacing_mut().item_spacing.y = 6.;
+        ui.label(RichText::new(label).size(14.));
+        ui.spacing_mut().button_padding = vec2(12., 6.);
+        ui.spacing_mut().interact_size.y = if mobile { 44. } else { 38. };
+        let font = FontId::proportional(15.);
+        ComboBox::from_id_salt(label)
+            .width(w)
+            .truncate()
+            .selected_text(RichText::new(labels[*index]).font(font))
+            .show_ui(ui, |ui| {
+                for (i, name) in labels.iter().enumerate() {
+                    ui.selectable_value(index, i, *name);
+                }
+            });
+    });
+}
+
+pub(super) fn field(ui: &mut Ui, edit: TextEdit<'_>) -> Response {
+    ui.add(
+        edit.desired_width(f32::INFINITY)
+            .font(FontId::proportional(16.))
+            .margin(Margin::symmetric(14, 13)),
+    )
+}
+pub(super) fn primary(ui: &mut Ui, label: &str, c: Palette, enabled: bool) -> bool {
+    let ink = if c.accent == GOLD { RAIL } else { WHITE };
+    let (r, resp) = ui.allocate_exact_size(
+        vec2(ui.available_width(), 42.),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let shadow = epaint::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: c.accent.gamma_multiply(0.30),
+    };
+    ui.painter().add(shadow.as_shape(r, CornerRadius::same(12)));
+    let bg = if resp.hovered() && enabled {
+        c.accent.lerp_to_gamma(WHITE, 0.12)
+    } else {
+        c.accent
+    };
+    ui.painter().rect_filled(r, 12, bg);
+    ui.painter()
+        .text(r.center(), Align2::CENTER_CENTER, label, medium(14.), ink);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    enabled && resp.clicked()
+}
+pub(super) fn hint(ui: &mut Ui, label: &str, c: Palette) {
+    ui.label(RichText::new(label).size(13.).color(c.muted));
+}
+
+// The backdrop and panel have independent timings in 0.6.3.
+pub(super) fn dialog(
+    ctx: &Context,
+    key: &'static str,
+    title: &str,
+    c: Palette,
+    draw: impl FnOnce(&mut Ui),
+) -> bool {
+    let id = egui::Id::new(key);
+    let time = ctx.input(|i| i.time);
+    let frame = ctx.cumulative_frame_nr();
+    let animate = ctx.style().animation_time > 0.;
+    let elapsed = ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_insert_with(id.with("opened"), || (time, frame));
+        if state.1 + 1 < frame {
+            state.0 = time;
+        }
+        state.1 = frame;
+        if !animate {
+            1.
+        } else {
+            (time - state.0) as f32
+        }
+    });
+    let opacity = bezier((elapsed / 0.18).clamp(0., 1.), [0., 0., 0.58, 1.]);
+    let progress = bezier((elapsed / 0.22).clamp(0., 1.), [0.2, 0.9, 0.3, 1.]);
+    if progress < 1. {
+        ctx.request_repaint();
+    }
+    let mut close = false;
+    if opacity > 0. {
+        ctx.layer_painter(LayerId::background()).add(PaintCallback {
+            rect: ctx.screen_rect(),
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(blur_backdrop)),
+        });
+    }
+    let screen = ctx.screen_rect();
+    let width = (screen.width() - 32.).clamp(160., 440.);
+    let pad = if width < 340. { 14 } else { 20 };
+    let height = (screen.height() - 32.).min(screen.height() * 0.9).max(100.);
+    let response = Modal::new(id)
+        .backdrop_color(Color32::from_rgba_unmultiplied(
+            10,
+            10,
+            16,
+            (opacity * 107.) as u8,
+        ))
+        .frame(
+            Frame::new()
+                .inner_margin(Margin {
+                    left: pad,
+                    right: pad,
+                    top: 8,
+                    bottom: pad,
+                })
+                .fill(c.panel.gamma_multiply(progress))
+                .stroke(Stroke::new(1.0_f32, c.line.gamma_multiply(progress)))
+                .corner_radius(20)
+                .shadow(ctx.style().visuals.window_shadow),
+        )
+        .show(ctx, |ui| {
+            ui.set_opacity(progress);
+            let body_height = (height - pad as f32 - 64.).max(36.);
+            ui.set_max_height(body_height + 54.);
+            ui.set_width(width - 2. * pad as f32 - 2.);
+            ui.spacing_mut().item_spacing.y = 10.;
+            let (header, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
+            let x = Rect::from_center_size(header.right_center() - vec2(13., 0.), Vec2::splat(42.));
+            let hit = ui
+                .interact(x, id.with("close"), Sense::click())
+                .on_hover_text("Закрыть");
+            if hit.hovered() {
+                ui.painter().circle_filled(x.center(), 16., c.field);
+            }
+            glyph(ui.painter(), x.center(), "close", 18., c.muted);
+            close = hit.clicked();
+            let mut job = egui::text::LayoutJob::simple_singleline(title.into(), bold(17.), c.text);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((header.width() - 42.).max(40.));
+            let text = ui.painter().layout_job(job);
+            ui.painter().galley(
+                header.left_center() - vec2(0., text.size().y * 0.5),
+                text,
+                c.text,
+            );
+            ScrollArea::vertical()
+                .id_salt(key)
+                .max_height(body_height)
+                .show(ui, draw);
+        });
+    if progress < 1. {
+        let scale = 0.94 + 0.06 * progress;
+        ctx.transform_layer_shapes(
+            response.response.layer_id,
+            egui::emath::TSTransform::new(
+                response.response.rect.center().to_vec2() * (1. - scale),
+                scale,
+            ),
+        );
+    }
+    !close && !response.should_close()
+}
+
+// Only while a modal is visible. Downsample on the GPU, then interpolate back.
+// No desktop capture, CPU pixel copies or texture state shared between contexts.
+fn blur_backdrop(info: egui::PaintCallbackInfo, painter: &eframe::egui_glow::Painter) {
+    use eframe::glow::{self, HasContext};
+    let gl = painter.gl();
+    let [w, h] = info.screen_size_px.map(|v| v as i32);
+    if w < 32 || h < 32 || gl.version().major < 3 {
+        return;
+    }
+    let original = painter.intermediate_fbo();
+    // SAFETY: egui calls this on its render thread with the current GL context.
+    // Keep the original framebuffer bound on exit, even if an allocation fails.
+    unsafe {
+        if gl.get_parameter_i32(glow::SAMPLES) > 1 {
+            return;
+        }
+        let mut buffers = Vec::new();
+        gl.disable(glow::SCISSOR_TEST);
+        let mut previous = (original, w, h);
+        let levels = if info.pixels_per_point > 1.8 { 4 } else { 3 };
+        for level in 1..=levels {
+            let Ok(fb) = gl.create_framebuffer() else {
+                break;
+            };
+            let Ok(rb) = gl.create_renderbuffer() else {
+                gl.delete_framebuffer(fb);
+                break;
+            };
+            buffers.push((fb, rb));
+            let (x, y) = (w >> level, h >> level);
+            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
+            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, x, y);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fb));
+            gl.framebuffer_renderbuffer(
+                glow::DRAW_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::RENDERBUFFER,
+                Some(rb),
+            );
+            if gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                break;
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous.0);
+            gl.blit_framebuffer(
+                0,
+                0,
+                previous.1,
+                previous.2,
+                0,
+                0,
+                x,
+                y,
+                glow::COLOR_BUFFER_BIT,
+                glow::LINEAR,
+            );
+            previous = (Some(fb), x, y);
+        }
+        if previous.0 != original {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous.0);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, original);
+            gl.blit_framebuffer(
+                0,
+                0,
+                previous.1,
+                previous.2,
+                0,
+                0,
+                w,
+                h,
+                glow::COLOR_BUFFER_BIT,
+                glow::LINEAR,
+            );
+        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, original);
+        gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+        gl.enable(glow::SCISSOR_TEST);
+        for (fb, rb) in buffers {
+            gl.delete_framebuffer(fb);
+            gl.delete_renderbuffer(rb);
+        }
+    }
+}
+
+#[test]
+fn legacy_motion_stops_and_respects_disabled_setting() {
+    let ctx = Context::default();
+    let draw = |time: f64, selected: bool| {
+        let mut result = 0.;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    result = transition(ui, "tab", selected, 0.28);
+                });
+            },
+        );
+        result
+    };
+    assert_eq!(draw(0., false), 1.);
+    assert_eq!(draw(0.1, true), 0.);
+    assert!((draw(0.24, true) - 0.5).abs() < 0.001);
+    assert_eq!(draw(0.4, true), 1.);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    assert_eq!(draw(0.5, false), 1.);
+    assert_eq!(bezier(1., [0.2, 0.8, 0.2, 1.]), 1.);
+}
+
+#[test]
+fn form_check_wraps_and_toggles_once_on_small_screens() {
+    let ctx = Context::default();
+    install(&ctx);
+    let mut value = false;
+    let mut rect = Rect::NOTHING;
+    for frame in 0..4 {
+        let pos = rect.center();
+        let events = if frame == 1 || frame == 2 {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: frame == 1,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        } else {
+            vec![]
+        };
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 568.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let c = Appearance::default().palette(ctx);
+                    let out = ui.scope(|ui| {
+                        form_check(ui, "Константин Константинопольский", &mut value, c)
+                    });
+                    rect = out.response.rect;
+                    assert!(rect.right() <= ui.max_rect().right() + 1.);
+                    assert!(rect.height() > 22.);
+                });
+            },
+        );
+        assert_eq!(value, frame >= 2);
+    }
 }

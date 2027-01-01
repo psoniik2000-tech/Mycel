@@ -85,30 +85,22 @@ impl App {
         }
     }
     pub(super) fn speech_settings(&mut self, ui: &mut Ui) {
-        ui.strong("Расшифровка голосовых");
+        theme::section(ui, "Расшифровка голосовых", self.colors.muted);
         let before = self.speech.prefs;
         ui.add_enabled_ui(!self.speech.busy, |ui| {
             let p = &mut self.speech.prefs;
-            ui.horizontal_wrapped(|ui| {
-                for (value, label) in [
-                    (Mode::Off, "Выкл."),
-                    (Mode::Manual, "По нажатию"),
-                    (Mode::Auto, "Авто"),
-                ] {
-                    ui.selectable_value(&mut p.mode, value, label);
-                }
-            });
-            if p.mode == Mode::Auto {
-                ui.weak("Автоматически только для записей на устройстве, пока открыт чат.");
-            }
-            for (value, label) in [
-                (Model::Auto, "Vosk для русского, Whisper для остальных"),
-                (Model::Fast, "Whisper Base · быстрее"),
-                (Model::Accurate, "Whisper Small · точнее"),
-            ] {
-                ui.radio_value(&mut p.model, value, label);
-            }
-            ui.checkbox(&mut p.compact, "Сворачивать длинный текст");
+            let modes=[Mode::Manual,Mode::Auto,Mode::Off];
+            let mut mode=modes.iter().position(|v|*v==p.mode).unwrap_or_default();
+            theme::choice(ui,"Когда расшифровывать",&mut mode,&["По кнопке «В текст»","Автоматически","Никогда"]);
+            p.mode=modes[mode];
+            let mut compact=usize::from(p.compact);
+            theme::choice(ui,"Показывать текст",&mut compact,&["Целиком","Две строки"]);
+            p.compact=compact==1;
+            let models=[Model::Auto,Model::Fast,Model::Accurate];
+            let mut model=models.iter().position(|v|*v==p.model).unwrap_or_default();
+            theme::choice(ui,"Модель",&mut model,&["Авто · Vosk и Whisper","Whisper base","Whisper small"]);
+            p.model=models[model];
+            ui.label(RichText::new("Автоматический режим использует только скачанные модели. Речь обрабатывается на устройстве.").size(13.).color(self.colors.muted));
         });
         if before != self.speech.prefs {
             self.check_models();

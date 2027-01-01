@@ -100,7 +100,6 @@ impl App {
         if !self.folders.open {
             return;
         }
-        let mut open = true;
         let mut save = false;
         let mut archive = false;
         let mut close = false;
@@ -110,37 +109,19 @@ impl App {
         } else {
             "Папки и архив"
         };
-        Window::new(title)
-            .open(&mut open)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.set_width((ctx.screen_rect().width() - 60.).clamp(220., 370.));
-                if f.edit.is_none() {
-                    for (name, key) in [("Все чаты", 0), ("Непрочитанные", 1), ("Архив", 2)]
-                    {
-                        let n = self
-                            .inbox
-                            .rows
-                            .iter()
-                            .filter(|r| r.archived == (key == 2) && (key != 1 || r.unread > 0))
-                            .count();
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 34.],
-                                Button::new(format!("{name}  ·  {n}")),
-                            )
-                            .clicked()
-                        {
-                            f.reset();
-                            f.unread = key == 1;
-                            archive = key == 2;
-                            close = true;
-                        }
+        let open = theme::dialog(ctx, "folders-dialog", title, self.colors, |ui| {
+            if f.edit.is_none() {
+                for (name, key) in [("Все чаты", 0), ("Архив", 2), ("Непрочитанные", 1)]
+                {
+                    if theme::wide_button(ui, name) {
+                        f.reset();
+                        f.unread = key == 1;
+                        archive = key == 2;
+                        close = true;
                     }
-                    ui.separator();
                 }
+            }
+            if !f.items.is_empty() {
                 ScrollArea::vertical()
                     .max_height(ctx.screen_rect().height() * 0.32)
                     .show(ui, |ui| {
@@ -181,50 +162,50 @@ impl App {
                             });
                         }
                     });
-                if let Some(i) = f.delete {
-                    ui.label("Удалить папку? Переписки останутся.");
-                    ui.horizontal(|ui| {
-                        if btn(ui, "Удалить", RED) {
-                            f.items.remove(i);
-                            f.reset();
-                            f.delete = None;
-                            save = true;
-                        }
-                        if ui.button("Отмена").clicked() {
-                            f.delete = None;
-                        }
-                    });
-                }
-                ui.separator();
+            }
+            if let Some(i) = f.delete {
+                ui.label("Удалить папку? Переписки останутся.");
                 ui.horizontal(|ui| {
-                    let edit = ui.add(
-                        TextEdit::singleline(&mut f.name)
-                            .char_limit(48)
-                            .hint_text("Новая папка")
-                            .desired_width(ui.available_width() - 89.),
-                    );
-                    let title = f.name.trim();
-                    let allowed = !title.is_empty()
-                        && !f
-                            .items
-                            .iter()
-                            .any(|existing| existing.title.to_lowercase() == title.to_lowercase());
-                    if (ui.add_enabled(allowed, Button::new("Создать")).clicked()
-                        || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
-                        && allowed
-                    {
-                        f.items.push(Folder {
-                            title: title.into(),
-                            chats: f.edit.into_iter().collect(),
-                        });
-                        f.name.clear();
+                    if btn(ui, "Удалить", RED) {
+                        f.items.remove(i);
+                        f.reset();
+                        f.delete = None;
                         save = true;
                     }
+                    if ui.button("Отмена").clicked() {
+                        f.delete = None;
+                    }
                 });
-                if f.edit.is_some() && btn(ui, "Готово", self.colors.accent) {
-                    close = true;
+            }
+            {
+                let edit = theme::field(
+                    ui,
+                    TextEdit::singleline(&mut f.name)
+                        .char_limit(48)
+                        .hint_text(RichText::new("Новая папка").color(self.colors.muted)),
+                );
+                let title = f.name.trim();
+                let allowed = !title.is_empty()
+                    && !f
+                        .items
+                        .iter()
+                        .any(|existing| existing.title.to_lowercase() == title.to_lowercase());
+                if (theme::wide_button(ui, "Создать")
+                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+                    && allowed
+                {
+                    f.items.push(Folder {
+                        title: title.into(),
+                        chats: f.edit.into_iter().collect(),
+                    });
+                    f.name.clear();
+                    save = true;
                 }
-            });
+            }
+            if f.edit.is_some() && btn(ui, "Готово", self.colors.accent) {
+                close = true;
+            }
+        });
         if save
             && let Some(n) = &self.node
             && let Err(e) = n.local_set("native-folders", &serde_json::to_vec(&f.items).unwrap())

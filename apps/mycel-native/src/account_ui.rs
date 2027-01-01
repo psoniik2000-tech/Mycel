@@ -7,6 +7,8 @@ pub(super) struct Account {
     pub anchor: anchor::Config,
     pub credentials: Credentials,
     pub net: Network,
+    new_relay: String,
+    mailbox_edit: Option<String>,
     pub directory: Directory,
     pub avatar: String,
     pub color: u8,
@@ -23,23 +25,22 @@ pub(super) struct Account {
     diagnostics: String,
 }
 pub(super) const TINTS: [Color32; 8] = [
-    Color32::from_rgb(77, 138, 197),
-    Color32::from_rgb(196, 77, 77),
-    Color32::from_rgb(197, 119, 76),
-    Color32::from_rgb(195, 153, 49),
-    Color32::from_rgb(59, 157, 86),
-    Color32::from_rgb(41, 143, 134),
-    Color32::from_rgb(129, 85, 200),
-    Color32::from_rgb(188, 70, 153),
+    Color32::from_rgb(64, 122, 181),
+    Color32::from_rgb(181, 64, 64),
+    Color32::from_rgb(181, 113, 64),
+    Color32::from_rgb(181, 152, 64),
+    Color32::from_rgb(64, 181, 83),
+    Color32::from_rgb(64, 181, 171),
+    Color32::from_rgb(113, 64, 181),
+    Color32::from_rgb(181, 64, 142),
 ];
 
 fn password(ui: &mut Ui, secret: &mut String, label: &str) {
-    ui.add(
+    theme::field(
+        ui,
         TextEdit::singleline(secret)
             .password(true)
-            .hint_text(label)
-            .desired_width(f32::INFINITY)
-            .margin(Margin::symmetric(10, 9)),
+            .hint_text(RichText::new(label).color(ui.visuals().weak_text_color())),
     );
 }
 impl Account {
@@ -88,7 +89,7 @@ impl App {
         let field = |ui: &mut Ui, t: &mut String, label: &str| {
             ui.add(
                 TextEdit::singleline(t)
-                    .hint_text(label)
+                    .hint_text(RichText::new(label).color(ui.visuals().weak_text_color()))
                     .desired_width(f32::INFINITY)
                     .margin(Margin::symmetric(12, 10)),
             );
@@ -129,6 +130,12 @@ impl App {
     }
     pub(super) fn people_directory(&mut self, ui: &mut Ui) {
         let q = self.contact_search.trim().to_owned();
+        if theme::wide_button(ui, "Найти контакт")
+            && !self.account.pending
+            && q.trim_start_matches('@').len() >= 2
+        {
+            self.account_request(Command::Search(q.clone()));
+        }
         if q.trim_start_matches('@').len() < 2 {
             return;
         }
@@ -136,9 +143,7 @@ impl App {
             ui.spinner();
             return;
         }
-        if ui.button("Найти по имени на сервере").clicked() {
-            self.account_request(Command::Search(q.clone()));
-        }
+
         let mut add = None;
         if let Some((prev, list)) = &self.account.results
             && *prev == q
@@ -171,30 +176,32 @@ impl App {
         ui.separator();
     }
     pub(super) fn profile_page(&mut self, ui: &mut Ui) {
-        ui.label("Отображаемое имя");
-        ui.add(
-            TextEdit::singleline(&mut self.profile)
-                .char_limit(64)
-                .desired_width(f32::INFINITY),
-        );
-        ui.label("Аватар");
-        ui.add(
+        let c = self.colors;
+        ui.spacing_mut().item_spacing.y = 9.;
+        ui.label(RichText::new("Имя").size(14.));
+        theme::field(ui, TextEdit::singleline(&mut self.profile).char_limit(64));
+        ui.label(RichText::new("Аватар").size(14.));
+        theme::field(
+            ui,
             TextEdit::singleline(&mut self.account.avatar)
                 .char_limit(2)
-                .hint_text("Буква или эмодзи"),
+                .hint_text(RichText::new("Буква или эмодзи").color(c.muted)),
         );
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            let w = ((ui.available_width() - 7. * 6.) / 8.).clamp(20., 32.);
+            ui.spacing_mut().item_spacing.x = ((ui.available_width() - w * 8.) / 7.).max(0.);
             for (i, color) in TINTS.iter().enumerate() {
-                let (r, response) = ui.allocate_exact_size(Vec2::splat(27.), Sense::click());
+                let (r, response) = ui.allocate_exact_size(vec2(w, 27.), Sense::click());
                 response.widget_info(|| {
                     WidgetInfo::labeled(WidgetType::Button, true, format!("Цвет {}", i + 1))
                 });
-                ui.painter().circle_filled(r.center(), 11., *color);
+                ui.painter().rect_filled(r, 14, *color);
                 if self.account.color == i as u8 {
-                    ui.painter().circle_stroke(
-                        r.center(),
-                        13.,
-                        Stroke::new(1.5_f32, self.colors.text),
+                    ui.painter().rect_stroke(
+                        r.expand(3.),
+                        17,
+                        Stroke::new(2.0_f32, c.text),
+                        StrokeKind::Middle,
                     );
                 }
                 if response.clicked() {
@@ -202,76 +209,78 @@ impl App {
                 }
             }
         });
-        if btn(ui, "Сохранить профиль", self.colors.accent) {
+        if theme::primary(ui, "Сохранить профиль", c, !self.profile.trim().is_empty())
+        {
             self.send(Action::Profile(
                 self.profile.clone(),
                 self.account.avatar.clone(),
                 self.account.color,
             ));
         }
-        ui.separator();
-        ui.strong("Имя пользователя");
-        ui.add(
+        theme::section(ui, "Имя пользователя", c.muted);
+        theme::field(
+            ui,
             TextEdit::singleline(&mut self.account.name)
-                .hint_text("@username")
+                .hint_text(RichText::new("@username").color(c.muted))
                 .char_limit(33),
         );
-        ui.weak("От 5 до 32 латинских букв, цифр и знаков подчёркивания.");
+        theme::hint(
+            ui,
+            "От 5 до 32 латинских букв, цифр и знаков подчёркивания.",
+            c,
+        );
         ui.add_enabled_ui(!self.account.pending, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Сохранить имя").clicked() {
-                    self.account_request(Command::Register(self.account.name.clone()));
-                }
-                if ui.button("Найти моё имя").clicked() {
-                    self.account_request(Command::Identify);
-                }
-            });
+            if theme::wide_button(ui, "Сохранить имя") {
+                self.account_request(Command::Register(self.account.name.clone()));
+            }
         });
+        theme::section(ui, "Сервер имён", c.muted);
+        theme::field(
+            ui,
+            TextEdit::multiline(&mut self.account.directory.server).desired_rows(3),
+        );
+        if theme::wide_button(ui, "Сохранить адрес") {
+            self.account_request(Command::SaveServer);
+        }
+        if !self.account.pending && theme::wide_button(ui, "Найти моё имя") {
+            self.account_request(Command::Identify);
+        }
         if self.account.pending {
             ui.spinner();
         }
-        ui.weak(format!(
-            "Сервер  {}",
-            self.account
-                .directory
-                .server
-                .split('#')
-                .next()
-                .unwrap_or_default()
-        ));
     }
     pub(super) fn access_page(&mut self, ui: &mut Ui) {
-        ui.strong("Пароль на этом устройстве");
+        let mut ask = !self.remember;
+        if theme::toggle(ui, "Запрашивать пароль при входе", &mut ask, self.colors)
+        {
+            self.send(Action::Remember(!ask));
+        }
+        theme::section(ui, "Сменить локальный пароль", self.colors.muted);
+        ui.spacing_mut().item_spacing.y = 9.;
         password(ui, &mut self.account.old, "Текущий пароль");
         password(ui, &mut self.account.secret, "Новый пароль");
-        password(ui, &mut self.account.repeat, "Повторите пароль");
+        password(ui, &mut self.account.repeat, "Повторите новый пароль");
         let equal = !self.account.secret.is_empty() && self.account.secret == self.account.repeat;
-        if ui
-            .add_enabled(
-                equal && !self.account.old.is_empty(),
-                Button::new("Изменить пароль"),
-            )
-            .clicked()
-        {
+        if theme::primary(
+            ui,
+            "Сменить пароль",
+            self.colors,
+            equal && !self.account.old.is_empty(),
+        ) {
             let old = std::mem::take(&mut self.account.old);
             let new = std::mem::take(&mut self.account.secret);
             self.account.repeat = Zeroizing::default();
             self.send(Action::Password(old, new));
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Запомнить пароль").clicked() {
-                self.send(Action::Remember(true));
-            }
-            if ui.button("Забыть пароль").clicked() {
-                self.send(Action::Remember(false));
-            }
-        });
-        ui.separator();
-        ui.strong("Вход на новом устройстве");
+
         let link = self
             .node
             .as_ref()
             .and_then(|n| n.account_link_state().ok().flatten());
+        if link.is_none() && self.account.directory.username.is_empty() {
+            return;
+        }
+        theme::section(ui, "Вход на новом устройстве", self.colors.muted);
         if link == Some("pending") {
             ui.label("Синхронизация начнётся, когда исходное устройство выйдет в сеть.");
         } else if self.account.directory.username.is_empty() {
@@ -336,6 +345,203 @@ impl App {
         }
     }
     pub(super) fn network_page(&mut self, ui: &mut Ui) {
+        let c = self.colors;
+        if let Some(n) = &self.node {
+            let info = n.net_info();
+            let fill = c.panel.lerp_to_gamma(c.text, 0.06);
+            boxy(fill, 12).corner_radius(14).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(if info.direct + info.relayed == 0 {
+                        "Нет активных соединений"
+                    } else {
+                        "Связь установлена"
+                    })
+                    .font(theme::bold(14.)),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Напрямую {} · Через сервер {}",
+                        info.direct, info.relayed
+                    ))
+                    .size(14.),
+                );
+            });
+            theme::section(ui, "Трафик за сеанс", c.muted);
+            boxy(fill, 12).corner_radius(14).show(ui, |ui| {
+                let width = ui.available_width();
+                ui.spacing_mut().item_spacing.y = 5.;
+                for (i, (label, rx, tx)) in [
+                    ("Канал", 0, 0),
+                    ("P2P", info.received_bytes, info.sent_bytes),
+                    (
+                        "Почта",
+                        info.mailbox_received_bytes,
+                        info.mailbox_sent_bytes,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (r, _) = ui.allocate_exact_size(vec2(width, 21.), Sense::hover());
+                    let font = if i == 0 {
+                        theme::bold(13.)
+                    } else {
+                        FontId::proportional(13.)
+                    };
+                    ui.painter().text(
+                        r.left_center(),
+                        Align2::LEFT_CENTER,
+                        label,
+                        font.clone(),
+                        c.text,
+                    );
+                    for (x, v, title) in [(0.56, rx, "Получено"), (1., tx, "Отправлено")]
+                    {
+                        ui.painter().text(
+                            r.left_center() + vec2(width * x, 0.),
+                            Align2::RIGHT_CENTER,
+                            if i == 0 {
+                                title.to_owned()
+                            } else {
+                                traffic::bytes(v)
+                            },
+                            font.clone(),
+                            c.text,
+                        );
+                    }
+                }
+            });
+            theme::hint(
+                ui,
+                "С открытия пространства. P2P включает звонки, сообщения и файлы напрямую и через relay. Почта учитывает полезные данные. Обновления и чужой трафик через ваш якорь сюда не входят.",
+                c,
+            );
+            if theme::wide_button(ui, "Обновить показатели") {
+                ui.ctx().request_repaint();
+            }
+        }
+        let colors = self.colors;
+        let mut save = theme::toggle(
+            ui,
+            "Запасные публичные серверы n0",
+            &mut self.account.net.n0,
+            colors,
+        );
+        theme::section(ui, "Резервные серверы", colors.muted);
+        theme::hint(
+            ui,
+            "Помогают установить соединение, если прямой путь недоступен. Адреса включаются в приглашения.",
+            colors,
+        );
+        let mut remove = None;
+        for (i, address) in self.account.net.relays.split_whitespace().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    vec2((ui.available_width() - 50.).max(40.), 38.),
+                    Label::new(RichText::new(address).monospace().size(12.)).truncate(),
+                )
+                .on_hover_text(address);
+                if icon_button(ui, "trash-2", "Удалить сервер", false, colors.panel, 34.)
+                {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            self.account.net.relays = self
+                .account
+                .net
+                .relays
+                .split_whitespace()
+                .enumerate()
+                .filter_map(|(j, s)| (j != i).then_some(s))
+                .collect::<Vec<_>>()
+                .join("\n");
+            save = true;
+        }
+        theme::field(
+            ui,
+            TextEdit::singleline(&mut self.account.new_relay)
+                .hint_text(RichText::new("https://relay.example.com").color(colors.muted)),
+        );
+        if theme::wide_button(ui, "Добавить сервер") {
+            match account::addresses(&self.account.new_relay, false) {
+                Ok(urls) if urls.len() == 1 => {
+                    if !self
+                        .account
+                        .net
+                        .relays
+                        .split_whitespace()
+                        .any(|a| a == urls[0])
+                    {
+                        self.account.net.relays.push('\n');
+                        self.account.net.relays.push_str(&urls[0]);
+                        save = true;
+                    }
+                    self.account.new_relay.clear();
+                }
+                _ => {
+                    self.error = true;
+                    self.notice = "Проверьте адрес сервера".into();
+                }
+            }
+        }
+        if theme::wide_button(ui, "Проверить серверы") {
+            let mut net = self.account.net.clone();
+            net.mailbox.clear();
+            self.account_request(Command::Check(net));
+        }
+        if theme::wide_button(ui, "Вернуть стандартный список") {
+            self.account.net.relays = Network::default().relays;
+            save = true;
+        }
+        theme::section(ui, "Почтовый ящик", colors.muted);
+        theme::hint(
+            ui,
+            "Хранит зашифрованные сообщения до 30 дней. Пустое поле отключает дополнительный ящик.",
+            colors,
+        );
+        let mailbox = self
+            .account
+            .mailbox_edit
+            .get_or_insert_with(|| self.account.net.mailbox.clone());
+        theme::field(
+            ui,
+            TextEdit::multiline(mailbox)
+                .desired_rows(1)
+                .hint_text(RichText::new("https://example.workers.dev").color(colors.muted)),
+        );
+        let save_box = theme::wide_button(ui, "Сохранить ящик");
+        let check_box = !mailbox.trim().is_empty() && theme::wide_button(ui, "Проверить ящик");
+        theme::hint(ui, "Для всех профилей со следующего входа.", colors);
+        let reconnect = theme::wide_button(ui, "Применить и переподключиться");
+        if save_box || reconnect {
+            match account::addresses(mailbox, false) {
+                Ok(items) => {
+                    self.account.net.mailbox = items.join("\n");
+                    save = true;
+                }
+                Err(e) => {
+                    self.notice = e.to_string();
+                    self.error = true;
+                    return;
+                }
+            }
+        }
+        if check_box {
+            let mut net = self.account.net.clone();
+            net.mailbox = mailbox.clone();
+            net.relays.clear();
+            self.account_request(Command::Check(net));
+        }
+        if save && (!reconnect || self.can_switch()) {
+            self.send(Action::Network(self.account.net.clone(), reconnect));
+        }
+        ui.collapsing("Сегодня и за 30 дней", |ui| {
+            ui.label(&self.net);
+        });
+        ui.collapsing("Экономия трафика",|ui|{
         let before = self.notifications;
         if ui
             .checkbox(&mut self.notifications.data_saver, "Экономия трафика")
@@ -352,10 +558,7 @@ impl App {
             }
         }
         ui.weak("Фото по нажатию, голос до 24 кбит/с, камера и экран с меньшим битрейтом при следующем включении. Файлы загружаются до первого успешного ответа почты. Если этот сервер отключится, файлы могут быть доступны только у участников.");
-        ui.separator();
-        ui.strong("Трафик за сеанс");
-        ui.label(&self.net);
-        ui.weak("Счётчики этого профиля с момента установки версии со статистикой. Голос и видео входят в P2P. Почта учитывает полезные данные. Трафик отдельного сервера сюда не входит.");
+        });
         ui.collapsing("Состояние соединения", |ui| {
             if let Some(n) = &self.node {
                 let net = n.net_info();
@@ -377,31 +580,6 @@ impl App {
         if ui.button("Синхронизировать").clicked() {
             self.send(Action::Sync);
         }
-        ui.separator();
-        ui.strong("Сервер имён");
-        ui.add(
-            TextEdit::multiline(&mut self.account.directory.server)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY),
-        );
-        if ui.button("Сохранить адрес").clicked() {
-            self.account_request(Command::SaveServer);
-        }
-        ui.separator();
-        network_fields(ui, &mut self.account.net);
-        ui.weak("Для всех профилей со следующего входа.");
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Сохранить сеть").clicked() {
-                self.send(Action::Network(self.account.net.clone(), false));
-            }
-            if ui.button("Применить и переподключиться").clicked() && self.can_switch()
-            {
-                self.send(Action::Network(self.account.net.clone(), true));
-            }
-            if ui.button("Проверить серверы").clicked() {
-                self.account_request(Command::Check(self.account.net.clone()));
-            }
-        });
         if self.account.pending {
             ui.spinner();
         }

@@ -6,6 +6,7 @@ const STICKERS: &[Sticker] = include!(concat!(env!("OUT_DIR"), "/stickers.rs"));
 #[derive(Default)]
 pub(super) struct Extras {
     pub picker: bool,
+    pub anchor: Pos2,
     stickers: bool,
     pub emoji: emoji::Emoji,
     group: Option<&'static str>,
@@ -144,74 +145,104 @@ impl App {
         };
         let mut open = true;
         let mut choice = None;
-        let w = (ctx.screen_rect().width() - 50.).clamp(195., 380.);
-        Window::new("Эмодзи и стикеры")
-            .id(egui::Id::new("picker"))
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_width(w)
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-10., -68.))
+        let anchor = self.extras.anchor;
+        let w = (ctx.screen_rect().right() - anchor.x - 8.).clamp(150., 352.);
+        let panel = Area::new(egui::Id::new("picker"))
+            .order(Order::Foreground)
+            .movable(false)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(anchor)
             .show(ctx, |ui| {
-                ui.set_width(w);
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.extras.stickers, false, "Эмодзи");
-                    ui.selectable_value(&mut self.extras.stickers, true, "Стикеры");
-                });
-                if !self.extras.stickers {
-                    if let Some(g) =
-                        self.extras
-                            .emoji
-                            .picker(ui, self.node.as_deref(), self.colors.field)
-                    {
-                        self.drafts.entry(chat).or_default().text.push_str(&g);
-                        self.folders.changed();
-                    }
-                    return;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    let mut last = "";
-                    let current = self.extras.group.get_or_insert(STICKERS[0].0);
-                    for &(group, ..) in STICKERS {
-                        if group != last {
-                            ui.selectable_value(current, group, group);
-                            last = group;
-                        }
-                    }
-                });
-                ui.separator();
-                let size = 62.;
-                let group = self.extras.group.unwrap_or(STICKERS[0].0);
-                ScrollArea::vertical()
-                    .id_salt(group)
-                    .max_height((ctx.screen_rect().height() * 0.38).min(304.))
+                Frame::new()
+                    .fill(self.colors.panel)
+                    .corner_radius(18)
+                    .shadow(ctx.style().visuals.window_shadow)
+                    .inner_margin(8)
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(4., 4.);
-                            for &item in STICKERS.iter().filter(|s| s.0 == group) {
-                                let (rect, response) =
-                                    ui.allocate_exact_size(Vec2::splat(size + 4.), Sense::click());
-                                if response.hovered() {
-                                    ui.painter().rect_filled(rect, 7, self.colors.field);
-                                }
-                                if ui.is_rect_visible(rect)
-                                    && let Some(t) = self.extras.sticker(ctx, item)
-                                {
-                                    Image::new(t).paint_at(ui, rect.shrink(2.));
-                                }
-                                response.widget_info(|| {
-                                    WidgetInfo::labeled(WidgetType::Button, true, item.2)
+                        ui.set_width(w - 16.);
+                        ScrollArea::vertical()
+                            .id_salt("picker-scroll")
+                            .max_height((anchor.y - 28.).max(104.))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut self.extras.stickers, false, "Эмодзи");
+                                    ui.selectable_value(&mut self.extras.stickers, true, "Стикеры");
                                 });
-                                if response.clicked() {
-                                    choice = Some(item);
+                                if !self.extras.stickers {
+                                    if let Some(g) = self.extras.emoji.picker(
+                                        ui,
+                                        self.node.as_deref(),
+                                        self.colors.field,
+                                    ) {
+                                        self.drafts.entry(chat).or_default().text.push_str(&g);
+                                        self.folders.changed();
+                                    }
+                                    return;
                                 }
-                            }
-                        });
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut last = "";
+                                    let current = self.extras.group.get_or_insert(STICKERS[0].0);
+                                    for &(group, ..) in STICKERS {
+                                        if group != last {
+                                            ui.selectable_value(current, group, group);
+                                            last = group;
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                let size = 62.;
+                                let group = self.extras.group.unwrap_or(STICKERS[0].0);
+                                ScrollArea::vertical()
+                                    .id_salt(group)
+                                    .max_height((ctx.screen_rect().height() * 0.38).min(304.))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4., 4.);
+                                            for &item in STICKERS.iter().filter(|s| s.0 == group) {
+                                                let (rect, response) = ui.allocate_exact_size(
+                                                    Vec2::splat(size + 4.),
+                                                    Sense::click(),
+                                                );
+                                                if response.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        rect,
+                                                        7,
+                                                        self.colors.field,
+                                                    );
+                                                }
+                                                if ui.is_rect_visible(rect)
+                                                    && let Some(t) = self.extras.sticker(ctx, item)
+                                                {
+                                                    Image::new(t).paint_at(ui, rect.shrink(2.));
+                                                }
+                                                response.widget_info(|| {
+                                                    WidgetInfo::labeled(
+                                                        WidgetType::Button,
+                                                        true,
+                                                        item.2,
+                                                    )
+                                                });
+                                                if response.clicked() {
+                                                    choice = Some(item);
+                                                }
+                                            }
+                                        });
+                                    });
+                                ui.collapsing("Fluent Emoji · Microsoft", |ui| {
+                                    ui.small(include_str!(
+                                        "../../mycel-app/public/stickers/LICENSE.txt"
+                                    ));
+                                });
+                            });
                     });
-                ui.collapsing("Fluent Emoji · Microsoft", |ui| {
-                    ui.small(include_str!("../../mycel-app/public/stickers/LICENSE.txt"));
-                });
             });
+        if panel.response.clicked_elsewhere()
+            && ctx
+                .pointer_latest_pos()
+                .is_some_and(|p| p.y < anchor.y || p.x < anchor.x || p.x > anchor.x + 86.)
+        {
+            open = false;
+        }
         if let Some((_, id, emoji, _)) = choice {
             let d = self.drafts.entry(chat).or_default();
             if self.extras.stickers && d.edit.is_none() {
